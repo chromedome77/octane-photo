@@ -518,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
                     if rid not in ai.RUNTIMES:raise ValueError('Unknown runtime')
                     job=ai.start_job('install','Setting up '+ai.RUNTIMES[rid]['title'],lambda j:ai.install_runtime(rid,j))
                     return self.send(job.public())
-                ids=body.get('models') or list(ai.MODELS)
+                ids=body.get('models') or list(ai.STANDARD_MODELS)  # optional models install only on request
                 if not isinstance(ids,list) or any(m not in ai.MODELS for m in ids):raise ValueError('Unknown model')
                 job=ai.start_job('install','Setting up AI models',lambda j:ai.install_models(ids,j))
                 return self.send(job.public())

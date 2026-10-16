@@ -179,10 +179,12 @@ Numba and its CPU kernels are gone.
 Detail enhance, AI noise reduction, AI enlarge (2x/4x), camera-shake removal, haze removal, AI sharpen and Remove area
 live in Essentials > **AI tools**. The header **AI** button opens setup: it downloads the models (about 280 MB, once),
 verifies them, benchmarks every DirectML GPU and the CPU, and picks the fastest. Models go to `%LOCALAPPDATA%\Octane\Models`.
+*AI enlarge · faithful* is an optional extra (53 MB) with its own Install button in setup.
 
 | Tool | Model | Runs on |
 |---|---|---|
 | Detail enhance, AI enlarge | Real-ESRGAN x4plus (BSD-3) | GPU via DirectML (FP16), or NVIDIA TensorRT for RTX (optional) |
+| AI enlarge · faithful (optional) | 4xNomos2_hq_dat2 by Philip Hofmann (CC BY 4.0) | GPU via DirectML (FP16), or NVIDIA TensorRT for RTX (optional) |
 | AI noise reduction, AI sharpen | Real-ESRGAN general x4v3 (BSD-3) | GPU via DirectML |
 | Remove camera shake | NAFNet GoPro deblur (MIT) | GPU via DirectML |
 | Remove haze | PGL-Net-S, RUDB weights (Apache-2.0) | GPU via DirectML |
@@ -192,28 +194,49 @@ Each tool stores its result as a non-destructive base layer (`ai_base.png` besid
 strip); your edits, crop and exports apply on top, and **Revert AI edits** deletes it. The AI layer is stored in
 display range, so highlight detail above sensor white is clipped in it. **Limit AI results to N px long edge**
 (default 3000) shrinks stored results; *Natural texture* restores fine texture after GAN upscaling.
-Models are pinned to exact Hugging Face revisions and checked by SHA-256.
+Models are pinned to exact Hugging Face revisions (the optional faithful model to its GitHub release asset) and
+checked by size and SHA-256.
 
 **AI enlarge is pluggable.** `ai.register_enlarge_backend(name, label, run, available, note, visible)` adds a model
 or engine behind the same tool (size limit, natural texture and new photo from a crop stay shared); a *Model* menu
 appears in AI enlarge once more than one is shown. The models this PC's Ollama serves (127.0.0.1:11434) return text,
 not images, so Ollama cannot enlarge.
 
+**AI enlarge · faithful (optional).** Real-ESRGAN x4plus paints new detail: crisp hair strands where the photo has
+only background blur, drawn-on lashes, airbrushed skin. *Faithful · 4xNomos2 DAT2* in the AI enlarge model menu keeps
+the photo's own skin, hair and fabric detail and colour instead. It is a DAT transformer, several times slower than
+Real-ESRGAN, so Real-ESRGAN stays the default and the menu remembers your choice.
+- **Model:** [4xNomos2_hq_dat2](https://github.com/Phhofm/models/releases/tag/4xNomos2_hq_dat2) by Philip Hofmann,
+  licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) (the release text's "CC-BY-0.4" is a typo;
+  OpenModelDB lists CC-BY-4.0). Octane downloads the author's `4xNomos2_hq_dat2_fp32.onnx` (52,855,546 bytes, SHA-256
+  `f5b0b05f…5df5ca`) and converts it to FP16 on this PC; that FP16 copy is the only change made to it.
+- **Setup:** AI setup lists it as *Optional*. *Download & set up everything* leaves it out; its own *Install* adds it
+  and *Remove* deletes the model, its FP16 copy and its compiled TensorRT engine.
+- **Scales:** 4x natively; 2x is the 4x result area-downsized per tile, as with Real-ESRGAN.
+- **Why this model:** in a side-by-side comparison on A7C portrait crops (skin, hair, lace, sequins, fur), a 2x model
+  (2xPublic_realplksr_dysample_layernorm_real_nn, Apache-2.0) was much faster but smoothed skin to a plastic look,
+  shifted colour and drew cartoon eyes at 4x. Real-ESRGAN invented hair strands. Nomos2 stayed closest to the
+  originals. Upscalers under non-commercial licences (4x-UltraSharp, Remacri, ClearRealityV1) were not considered.
+
 **FP16 on the GPU.** Real-ESRGAN x4plus runs with half-precision weights on DirectML. The FP16 copy
 (`realesrgan-x4plus.<sha>.fp16v1.onnx`) is converted on this PC from the verified FP32 download the first time the
 model is used. `ai.convert_fp16` edits the ONNX protobuf directly, so the `onnx` package is not needed. Inputs and
 outputs stay float32, and so do Resize's roi/scales. The result is visually identical to FP32 (about 60 dB PSNR).
+The faithful model is converted the same way. Its exported shape arithmetic needs two more rules: Casts to float and
+float ConstantOfShape fills become float16, and integer and bool Casts are left alone. Its FP16 result is 63–72 dB
+PSNR against FP32. Real-ESRGAN's FP16 file is byte-identical to before.
 The next tile is inferred while the previous one is stored, so the CPU work overlaps the GPU. CPU sessions keep FP32.
 
 **NVIDIA TensorRT for RTX (optional).** On PCs with an NVIDIA GPU, AI setup lists *GPU acceleration*. *Install*
 downloads NVIDIA's ONNX Runtime plugin with the TensorRT for RTX runtime. The source is
 `TensorRT-RTX-EP-ABI-v0.4.2-cu13.zip` from github.com/NVIDIA/TensorRT-RTX-EP-ABI, 105 MB, pinned by SHA-256. Only the
 expected files are unpacked into `%LOCALAPPDATA%\Octane\Runtimes\tensorrt-rtx-0.4.2`.
-- **What it adds:** *Real-ESRGAN x4plus · NVIDIA TensorRT* in the AI enlarge model menu. DirectML stays the default.
+- **What it adds:** *Real-ESRGAN x4plus · NVIDIA TensorRT* in the AI enlarge model menu, and *Faithful · 4xNomos2
+  DAT2 · NVIDIA TensorRT* once the faithful model is installed. DirectML stays the default.
 - **How it loads:** the plugin goes into the onnxruntime-directml build Octane already ships, so there is no CUDA
   install and no helper process. It needs an RTX 30-series or newer GPU.
-- **First use:** the FP16 model is compiled for the GPU (a few seconds) and saved as an EP-context model in
-  `...\cache`, so later sessions load it in under a second.
+- **First use:** the FP16 model is compiled for the GPU (a few seconds; a few minutes for the faithful model) and
+  saved as an EP-context model in `...\cache`, so later sessions load it quickly.
 - **Fallback:** if TensorRT cannot start (driver, GPU), the job falls back to DirectML and the provider note says so.
 - **Removal:** the plugin keeps its DLLs loaded until Octane exits, so removing it after use deletes the folder at the
   next start.
@@ -460,5 +483,18 @@ AI enlarge engines (scratch library and scratch `OCTANE_HOME`, DSC04090.ARW on t
 - A simulated TensorRT failure falls back to DirectML. Removal while loaded deletes the folder on the next start.
 - In the browser UI, the GPU acceleration section and the model menu render, and the menu remembers its choice.
 - The real GitHub download was used once for evaluation; the in-app Install button was not clicked.
+AI enlarge · faithful (scratch library and scratch `OCTANE_HOME`, A7C portrait ARWs on the RTX 5080):
+- Install went through `ai.install_models` from a file copy of the pinned asset, checking size and SHA-256. A wrong
+  hash is refused and leaves nothing behind. A HEAD request confirmed the GitHub URL serves the same size.
+- The FP16 conversion passes `onnx.checker` (full check), with no NaNs.
+- Through the HTTP API, crop → AI enlarge 2x and 4x gave the right sizes with `nomos2`, `nomos2-tensorrt` and
+  `realesrgan`, with the engine in the job result and the model in the history.
+- The TensorRT engine compiles once, with its message shown, and a fresh server process reuses it.
+- *Remove* deleted the model, its FP16 copy and its engine and left Real-ESRGAN's alone.
+- In the browser UI:
+  - Setup lists the model as Optional, and *set up missing models* leaves it out.
+  - The menu lists both faithful entries.
+  - With Real-ESRGAN missing, Enlarge follows the chosen model.
+- The in-app Install button was not clicked against GitHub.
 Not exercised: USB camera import, drag-and-drop from Explorer, the Save dialog on export, other camera brands.
 Existing edits load unchanged, but photos render differently than before (AgX tone mapping, Oklab colour tools).

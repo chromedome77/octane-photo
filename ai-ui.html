@@ -30,7 +30,7 @@
 <aside class="drawer" id="aiDialog" role="dialog" aria-label="AI tools setup">
   <div class="dialog-head"><h2>AI tools · setup</h2><button id="aiClose" aria-label="Close AI setup">×</button></div>
   <p class="ai-help">The AI tools run <b>entirely on this PC</b> using open models.
-    The models are downloaded once from Hugging Face (pinned to an exact version and checked with SHA-256). Your photos are never uploaded.</p>
+    The models are downloaded once from Hugging Face, or for optional models from the author's GitHub release (pinned to an exact file and checked with SHA-256). Your photos are never uploaded.</p>
   <div id="aiModels"></div>
   <div class="ai-actions" style="margin-top:14px">
     <button class="primary" id="aiInstall">Download &amp; set up everything</button>
@@ -107,7 +107,7 @@ function render(){
       row.innerHTML=`<div><strong></strong><br><span class="about"></span><br><span class="meta"></span></div><div class="ai-actions"><span class="ai-chip"></span><button type="button"></button></div>`;
       row.querySelector('strong').textContent=m.title+' · '+m.name;
       row.querySelector('.about').textContent=m.about;
-      row.querySelector('.meta').textContent=fmtMB(m.bytes)+' · '+m.license+(id==='inpaint'?' · runs on CPU':'');
+      row.querySelector('.meta').textContent=(m.optional?'Optional · ':'')+fmtMB(m.bytes)+' · '+m.license+(id==='inpaint'?' · runs on CPU':'');
       const chip=row.querySelector('.ai-chip');chip.textContent=m.installed?'INSTALLED':'NOT INSTALLED';chip.classList.toggle('on',m.installed);
       const b=row.querySelector('button');b.textContent=m.installed?'Remove':'Install';b.disabled=busy;
       b.onclick=m.installed?async()=>{if(!await nativeConfirm('Remove '+m.name+'? You can install it again later.',{title:'AI models'}))return;try{await jsonPost('/api/ai/remove-model',{model:id});}catch(e){nativeAlert(e.message,{level:'error',title:'AI models'})}refresh()}:()=>install([id]);
@@ -127,8 +127,8 @@ function render(){
       b.onclick=r.installed?async()=>{if(!await nativeConfirm('Remove '+r.title+'? AI enlarge goes back to DirectML. If it was used since Octane started, its files are deleted the next time Octane starts.',{title:'GPU acceleration'}))return;try{await jsonPost('/api/ai/remove-model',{model:id})}catch(e){nativeAlert(e.message,{level:'error',title:'GPU acceleration'})}refresh()}:()=>installRuntime(id,r);
       rl.append(row);
     }
-    const missing=Object.values(ai.models).filter(m=>!m.installed);
-    $$('aiInstall').hidden=!missing.length;$$('aiInstall').textContent='Download & set up '+(missing.length===Object.keys(ai.models).length?'everything':'missing models')+' ('+fmtMB(missing.reduce((s,m)=>s+m.bytes,0))+')';
+    const standard=Object.values(ai.models).filter(m=>!m.optional),missing=standard.filter(m=>!m.installed);  // optional models have their own Install
+    $$('aiInstall').hidden=!missing.length;$$('aiInstall').textContent='Download & set up '+(missing.length===standard.length?'everything':'missing models')+' ('+fmtMB(missing.reduce((s,m)=>s+m.bytes,0))+')';
     $$('aiInstall').disabled=busy;
     $$('aiDevice').value=ai.device;
     const cal=(ai.calibration||[]).map(r=>(r.device==='dml'?'GPU adapter '+r.index:'CPU')+': '+r.ms+' ms/tile').join(' · ');
@@ -140,7 +140,9 @@ function render(){
 function gate(){
   const ready=!!(ai&&ai.ready),has=!!current&&connected;
   const inst=m=>!!(ai&&ai.models[m]&&ai.models[m].installed);
-  for(const [id,model] of [['aiRunDetail','enhance'],['aiRunEnlarge','enhance'],['aiRunDenoise','denoise'],['aiRunDeblur','deblur'],['aiRunDehaze','dehaze'],['aiRunSharpen','denoise'],['aiRunRemove','inpaint'],['aiPaint','inpaint'],['aiClearMask','inpaint'],['aiRevert',null]])$$(id).disabled=!(model?inst(model):ai&&ai.runtime)||!has||busy;
+  for(const [id,model] of [['aiRunDetail','enhance'],['aiRunDenoise','denoise'],['aiRunDeblur','deblur'],['aiRunDehaze','dehaze'],['aiRunSharpen','denoise'],['aiRunRemove','inpaint'],['aiPaint','inpaint'],['aiClearMask','inpaint'],['aiRevert',null]])$$(id).disabled=!(model?inst(model):ai&&ai.runtime)||!has||busy;
+  const eb=(ai&&ai.enlargeBackends)||[],sel=eb.find(b=>b.name===$$('aiEnlargeModel').value);
+  $$('aiRunEnlarge').disabled=!(sel&&sel.available)||!has||busy;  // the chosen enlarge model must be set up
   const c=current;
   if(c){
     const cr=c.edit&&c.edit.crop,w=Math.round((c.width||0)*(cr?cr.w:1)),h=Math.round((c.height||0)*(cr?cr.h:1)),s=+$$('aiScale').value,lim=limitValue();
@@ -231,7 +233,7 @@ $$('aiRunDenoise').onclick=()=>run('denoise',{strength:$$('aiDenoise').value});
 $$('aiRunEnlarge').onclick=async()=>{const s=+$$('aiScale').value;if(!await nativeConfirm('Enlarge this photo '+s+'× with AI? This can take a minute or more. It can be reverted afterwards.',{title:'AI enlarge'}))return;run('enlarge',{scale:s,strength:$$('aiEnlargeTex').value,model:$$('aiEnlargeModel').value||'realesrgan'})};
 $$('aiScale').onchange=gate;
 function lsGet(k){try{return localStorage.getItem(k)||''}catch{return ''}}
-$$('aiEnlargeModel').onchange=e=>{try{localStorage.setItem('octaneAiEnlargeModel',e.target.value)}catch{}};
+$$('aiEnlargeModel').onchange=e=>{try{localStorage.setItem('octaneAiEnlargeModel',e.target.value)}catch{}gate()};
 for(const [s,o] of [['aiDehaze','aiDehazeV'],['aiSharpen','aiSharpenV'],['aiDeblur','aiDeblurV'],['aiDetail','aiDetailV'],['aiEnlargeTex','aiEnlargeTexV'],['aiDenoise','aiDenoiseV'],['aiBrush','aiBrushV']])$$(s).oninput=e=>{$$(o).textContent=e.target.value};
 $$('aiRevert').onclick=async()=>{
   if(!current||!await nativeConfirm('Remove all AI edits from this photo and return to the original RAW decode?',{title:'Revert AI edits'}))return;

@@ -65,7 +65,19 @@ MODELS = {
         url=f'https://huggingface.co/Carve/LaMa-ONNX/resolve/{_LAMA_REV}/lama_fp32.onnx',
         cpu_only=True, bytes=208044816, sha256='1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6', license='Apache-2.0',
         about='Fills a painted-over area with plausible background, e.g. to remove people or objects.'),
+    # Optional models are not part of "set up everything"; each has its own Install button.
+    # 4xNomos2_hq_dat2 by Philip Hofmann (github.com/Phhofm/models), CC BY 4.0; Octane converts it to FP16 on this PC.
+    # The release asset is pinned by size and SHA-256 (the hash OpenModelDB lists for it).
+    'faithful': dict(
+        title='AI enlarge · faithful', name='4xNomos2_hq_dat2 by Philip Hofmann', file='4xNomos2_hq_dat2_fp32.onnx',
+        url='https://github.com/Phhofm/models/releases/download/4xNomos2_hq_dat2/4xNomos2_hq_dat2_fp32.onnx',
+        bytes=52855546, sha256='f5b0b05f767ebc4b85431df6743f52995824eb3f965a8b9b97d94e5b896df5ca', license='CC BY 4.0',
+        fp16=True, optional=True,
+        about='Optional. Enlarges 2x or 4x while keeping the photo\'s own skin, hair and fabric detail instead of '
+              'painting new detail. Several times slower than Real-ESRGAN. Downloaded from the author\'s GitHub '
+              'release.'),
 }
+STANDARD_MODELS = [m for m in MODELS if not MODELS[m].get('optional')]   # what "set up everything" installs
 
 
 class AiError(Exception):
@@ -254,8 +266,13 @@ def install_models(model_ids, job):
 
 def remove_model(model_id):
     model_path(model_id).unlink(missing_ok=True)
-    for derived in MODELS_DIR.glob(Path(MODELS[model_id]['file']).stem + '.*.fp16v*.onnx'):
-        derived.unlink(missing_ok=True)
+    stem = Path(MODELS[model_id]['file']).stem
+    for derived in [*MODELS_DIR.glob(stem + '.*.fp16v*.onnx'),  # FP16 copy, and its compiled TensorRT engine
+                    *(p for r in RUNTIMES for p in (runtime_dir(r) / 'cache').glob(stem + '.*.ctx.onnx'))]:
+        try:
+            derived.unlink(missing_ok=True)
+        except OSError:
+            pass  # an engine still loaded this session; the next compile replaces it
 
 
 # ------------------------------------------------------------------ FP16 weights
@@ -313,24 +330,32 @@ def _half(tensor):
 
 def convert_fp16(src, dst):
     """Write an FP16 copy of a single-input, single-output ONNX model. Float32 inputs and outputs are kept (a Cast at
-    each end), and so are Resize's roi/scales, which ONNX requires to be float32."""
+    each end), and so are Resize's roi/scales, which ONNX requires to be float32. Graphs exported with shape arithmetic
+    (the DAT transformer behind AI enlarge · faithful) also hold float ConstantOfShape fills and Casts to float: those
+    become float16, and Casts to integer or bool types are left alone."""
     model = _onnx_model_class()()
     model.ParseFromString(Path(src).read_bytes())
     g = model.graph
     if len(g.input) != 1 or len(g.output) != 1 or len(g.value_info):
         raise ValueError('unexpected model interface')
     for n in g.node:
-        if n.op_type in ('Cast', 'CastLike', 'If', 'Loop', 'Scan') or any(a.name in ('value_float', 'value_floats') for a in n.attribute):
+        if n.op_type in ('CastLike', 'If', 'Loop', 'Scan') or any(a.name in ('value_float', 'value_floats') for a in n.attribute):
             raise ValueError('unsupported node ' + n.op_type)
     keep32 = {n.input[i] for n in g.node if n.op_type == 'Resize' for i in (1, 2) if i < len(n.input)}
     for t in g.initializer:
         if t.name not in keep32:
             _half(t)
     for n in g.node:
-        if n.op_type == 'Constant' and n.output[0] not in keep32:
+        if n.output[0] in keep32:
+            continue
+        if n.op_type in ('Constant', 'ConstantOfShape'):
             for a in n.attribute:
                 if a.name == 'value' and a.HasField('t'):
                     _half(a.t)
+        elif n.op_type == 'Cast':
+            for a in n.attribute:
+                if a.name == 'to' and a.i == _FLOAT:
+                    a.i = _FLOAT16
     x, y = g.input[0].name, g.output[0].name
     for n in g.node:
         n.input[:] = [{x: x + '_fp16', y: y + '_fp16'}.get(v, v) for v in n.input]
@@ -427,7 +452,8 @@ def calibrate(job=None):
     """Time one 256x256 tile on every DirectML adapter and the CPU; remember the fastest.
     Matters on PCs with an integrated or secondary GPU, where adapter 0 is not the fast one."""
     ort = _ort()
-    model_id = 'denoise' if is_installed('denoise') else next((m for m in MODELS if is_installed(m) and m != 'inpaint'), None)
+    model_id = 'denoise' if is_installed('denoise') else next(
+        (m for m in MODELS if is_installed(m) and m != 'inpaint' and not MODELS[m].get('optional')), None)
     results = []
     if model_id and 'DmlExecutionProvider' in ort.get_available_providers():
         probe = np.random.default_rng(1).random((1, 3, 256, 256), dtype=np.float32)
@@ -813,8 +839,9 @@ _gpu_cache = []
 
 # ------------------------------------------------------------------ AI enlarge backends
 # AI enlarge is pluggable: a backend turns an sRGB image into a larger one, and everything around it (size limit,
-# natural texture, new photo from a crop) is shared. Real-ESRGAN (ONNX) ships today. A local model served by Ollama
-# (127.0.0.1:11434) can register here once it returns images; it then appears in the AI enlarge model menu.
+# natural texture, new photo from a crop) is shared. Real-ESRGAN and the optional Nomos2 (both ONNX) ship today. A
+# local model served by Ollama (127.0.0.1:11434) can register here once it returns images; it then appears in the AI
+# enlarge model menu.
 ENLARGE_BACKENDS = {}
 
 
@@ -825,11 +852,22 @@ def register_enlarge_backend(name, label, run, available=lambda: True, note='', 
     ENLARGE_BACKENDS[name] = {'label': label, 'run': run, 'available': available, 'note': note, 'visible': visible}
 
 
-def _esrgan_enlarge(srgb, scale, max_edge, job, engine=None):
+def _tiled_enlarge(model_id, srgb, scale, max_edge, job, engine=None):
+    """Enlarge with one of the 4x models in MODELS (2x = the 4x result area-downsized per tile)."""
     h, w = srgb.shape[:2]
+    if engine is None and model_id not in _sessions:
+        job.message = f"Loading {MODELS[model_id]['name']}…"
     if max_edge and max_edge <= max(h, w):
-        return super_resolve(srgb, 'enhance', 1, 1.0, job, engine)  # no room to grow: enhance at 1x
-    return super_resolve(srgb, 'enhance', min(scale, max_edge / max(h, w)) if max_edge else scale, 1.0, job, engine)
+        return super_resolve(srgb, model_id, 1, 1.0, job, engine)  # no room to grow: enhance at 1x
+    return super_resolve(srgb, model_id, min(scale, max_edge / max(h, w)) if max_edge else scale, 1.0, job, engine)
+
+
+def _esrgan_enlarge(srgb, scale, max_edge, job, engine=None):
+    return _tiled_enlarge('enhance', srgb, scale, max_edge, job, engine)
+
+
+def _faithful_enlarge(srgb, scale, max_edge, job, engine=None):
+    return _tiled_enlarge('faithful', srgb, scale, max_edge, job, engine)
 
 
 register_enlarge_backend('realesrgan', 'Real-ESRGAN x4plus', _esrgan_enlarge, lambda: is_installed('enhance'),
@@ -947,9 +985,9 @@ def remove_runtime(runtime_id):
         _removal_marker(runtime_id).touch()
 
 
-def _rtx_engine(job=None):
-    """(session, label) for the FP16 enlarge model on TensorRT for RTX, built once per process."""
-    key = 'enhance@tensorrt'
+def _rtx_engine(job=None, model_id='enhance'):
+    """(session, label) for an enlarge model's FP16 copy on TensorRT for RTX, built once per process."""
+    key = model_id + '@tensorrt'
     with _session_lock:
         if key in _sessions:
             return _sessions[key]
@@ -967,7 +1005,7 @@ def _rtx_engine(job=None):
         if device is None:
             raise AiError('NVIDIA TensorRT for RTX needs an RTX 30-series or newer GPU with a current driver.')
         gpu = dict(device.device.metadata).get('Description') or 'NVIDIA GPU'
-        fp16 = ensure_fp16('enhance')
+        fp16 = ensure_fp16(model_id)
         cache = folder / 'cache'
         cache.mkdir(exist_ok=True)
         ctx = cache / f"{fp16.stem}.{hashlib.sha256(gpu.encode()).hexdigest()[:8]}.ctx.onnx"
@@ -990,8 +1028,8 @@ def _rtx_engine(job=None):
             except Exception:
                 ctx.unlink(missing_ok=True)  # e.g. after a driver or runtime change: compile again
         if session is None:
-            if job:
-                job.message = 'Preparing NVIDIA TensorRT for this GPU (first use only)…'
+            if job:  # Real-ESRGAN takes seconds; the larger DAT transformer a few minutes
+                job.message = 'Preparing NVIDIA TensorRT for this GPU (first use only, up to a few minutes)…'
             tmp = ctx.with_name(ctx.stem + '.tmp.onnx')
             try:
                 session = ort.InferenceSession(str(fp16), sess_options=options(tmp))
@@ -1007,20 +1045,35 @@ def _rtx_engine(job=None):
         return _sessions[key]
 
 
-def _rtx_enlarge(srgb, scale, max_edge, job):
+def _rtx_tiled_enlarge(model_id, srgb, scale, max_edge, job):
     try:
-        engine = _rtx_engine(job)
+        engine = _rtx_engine(job, model_id)
     except Exception as e:  # DirectML is the fallback
-        out = _esrgan_enlarge(srgb, scale, max_edge, job)
+        out = _tiled_enlarge(model_id, srgb, scale, max_edge, job)
         job.provider += f' (TensorRT unavailable: {e})'
         return out
-    return _esrgan_enlarge(srgb, scale, max_edge, job, engine)
+    return _tiled_enlarge(model_id, srgb, scale, max_edge, job, engine)
+
+
+def _rtx_enlarge(srgb, scale, max_edge, job):
+    return _rtx_tiled_enlarge('enhance', srgb, scale, max_edge, job)
+
+
+def _rtx_faithful_enlarge(srgb, scale, max_edge, job):
+    return _rtx_tiled_enlarge('faithful', srgb, scale, max_edge, job)
 
 
 register_enlarge_backend('realesrgan-tensorrt', 'Real-ESRGAN x4plus · NVIDIA TensorRT', _rtx_enlarge,
                          lambda: is_installed('enhance') and is_runtime_installed('tensorrt'),
                          'FP16 on NVIDIA TensorRT for RTX (RTX 30-series or newer); falls back to DirectML',
                          visible=lambda: nvidia_gpu() or is_runtime_installed('tensorrt'))
+# Nomos2 (DAT) keeps the photo's real texture where Real-ESRGAN paints new detail; as a transformer it is slower.
+register_enlarge_backend('nomos2', 'Faithful · 4xNomos2 DAT2', _faithful_enlarge, lambda: is_installed('faithful'),
+                         'Keeps real skin, hair and fabric detail; several times slower (DirectML, FP16)')
+register_enlarge_backend('nomos2-tensorrt', 'Faithful · 4xNomos2 DAT2 · NVIDIA TensorRT', _rtx_faithful_enlarge,
+                         lambda: is_installed('faithful') and is_runtime_installed('tensorrt'),
+                         'FP16 on NVIDIA TensorRT for RTX; first use takes a few minutes; falls back to DirectML',
+                         visible=lambda: is_installed('faithful') and (nvidia_gpu() or is_runtime_installed('tensorrt')))
 
 
 def status():
@@ -1032,12 +1085,13 @@ def status():
     for model_id, spec in MODELS.items():
         models[model_id] = {k: spec[k] for k in ('title', 'name', 'license', 'about', 'bytes')}
         models[model_id]['installed'] = is_installed(model_id)
+        models[model_id]['optional'] = bool(spec.get('optional'))
     active = None
     for model_id, (_s, provider) in list(_sessions.items()):
         active = provider
     return {'runtime': bool(providers), 'directml': 'DmlExecutionProvider' in providers, 'device': s['device'],
             'dmlDevice': s['dmlDevice'], 'calibration': s['calibration'], 'gpus': list(_gpu_cache), 'active': active,
-            'models': models, 'folder': str(MODELS_DIR), 'ready': all(is_installed(m) for m in MODELS),
+            'models': models, 'folder': str(MODELS_DIR), 'ready': all(is_installed(m) for m in STANDARD_MODELS),
             'runtimes': {k: {**{f: r[f] for f in ('title', 'name', 'license', 'about', 'bytes')},
                              'installed': is_runtime_installed(k), 'removing': _removal_marker(k).exists(),
                              'supported': nvidia_gpu()} for k, r in RUNTIMES.items()},
