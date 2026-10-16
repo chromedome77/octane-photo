@@ -294,8 +294,8 @@ def _explain(code, sub) -> tuple[str, str]:
     if sub == 2207051:
         return "rate", "Instagram has paused publishing for this account to protect against spam. Try again later."
     if sub == 2207042 or code in (4, 17, 32, 613):
-        return "rate", ("Instagram's API limit is reached (50 posts in 24 hours, plus a limit on calls per hour). "
-                        "Try again later, or post on instagram.com.")
+        return "rate", ("Instagram's API limit is reached: its cap on posts in 24 hours (--account shows it), or its "
+                        "limit on calls per hour. Try again later, or post on instagram.com.")
     if code in (10, 200) or (isinstance(code, int) and 200 < code < 300):
         return "permission", ("The token doesn't allow publishing. Generate it with the instagram_business_basic "
                               "and instagram_business_content_publish permissions, then Connect again.")
@@ -820,23 +820,27 @@ class Published:
     downloads: int  # slide downloads served through the tunnel
 
 
-_POLL = (1, 1, 2, 3, 5, 5, 10, 10, 15, 15, 30)
+_POLL = (1, 1, 2, 3, 5, 5, 10, 10, 15, 15, 30)  # images are usually FINISHED at once, so start quickly
+POLL_LIMIT = 300  # Meta: poll a container for no more than 5 minutes
 
 
 def _wait(graph: Graph, container: str, what: str, sleep, deadline: float, log) -> None:
-    """Poll status_code until FINISHED."""
+    """Poll status_code until FINISHED, for at most POLL_LIMIT seconds (and never past the publish deadline)."""
+    waited = 0
     for i in range(10_000):
         code, detail = graph.status(container)
         if code in ("FINISHED", "PUBLISHED"):
             return
         if code in ("ERROR", "EXPIRED"):
             raise ApiError(f"Instagram couldn't process {what}: {_clean(detail or code, 300)}", "media")
-        if time.monotonic() > deadline:
+        if waited >= POLL_LIMIT or time.monotonic() > deadline:
             raise ApiError(f"Instagram was still processing {what} when the time ran out; nothing was posted",
                            "timeout")
         if i == 1:
             log(f"Waiting for Instagram to process {what}…")
-        sleep(_POLL[min(i, len(_POLL) - 1)])
+        delay = min(_POLL[min(i, len(_POLL) - 1)], POLL_LIMIT - waited)
+        sleep(delay)
+        waited += delay
 
 
 def publish(account: Account, files, caption: str = "", *, log=print, base: str | None = None, tunnel=None,

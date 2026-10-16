@@ -64,7 +64,7 @@ class MockGraph:
 
     def __init__(self):
         self.tokens = {TOKEN, FRESH}
-        self.quota_used = 0
+        self.quota_used, self.quota_total = 0, 50
         self.requests: list[tuple[str, str, dict, dict]] = []
         self.containers: dict[str, dict] = {}
         self.fetched: list[bytes] = []
@@ -130,7 +130,7 @@ class MockGraph:
         if rest == "me" and params.get("fields") == "user_id,username":
             return 200, {"user_id": IG_ID, "username": "octane_test", "id": "26000000000000001"}
         if rest == f"{IG_ID}/content_publishing_limit":
-            return 200, {"data": [{"quota_usage": self.quota_used, "config": {"quota_total": 50,
+            return 200, {"data": [{"quota_usage": self.quota_used, "config": {"quota_total": self.quota_total,
                                                                                "quota_duration": 86400}}]}
         if rest == f"{IG_ID}/media" and method == "POST":
             if params.get("media_type") == "CAROUSEL":
@@ -460,12 +460,15 @@ class PublishTests(ApiTestCase):
         self.assertEqual(caught.exception.kind, "rate")
         self.assertIn("all 50 API posts", str(caught.exception))
         self.assertEqual(self.mock.posts(), [])  # stopped before any container
+        self.mock.quota_total = 100  # Meta's docs give 50 and 100; the tool goes by what the API reports
+        self.publish(self.slides(2, name="hundred"))
+        self.assertIn("Publishing limit: 50 of 100 API posts", "\n".join(self.lines))
         self.mock.quota_used = 0
         self.mock.publish_error = error(9, "You reached maximum number of posts", 2207042)
         with self.assertRaises(api.ApiError) as caught:
             self.publish(self.slides(2, name="again"))
         self.assertEqual(caught.exception.kind, "rate")
-        self.assertIn("50 posts in 24 hours", str(caught.exception))
+        self.assertIn("cap on posts in 24 hours", str(caught.exception))
 
     def test_unreachable_url(self):
         self.mock.instagram_cant_fetch = True
@@ -500,6 +503,16 @@ class PublishTests(ApiTestCase):
         carousel = next(c for c in self.mock.containers.values() if c["kind"] == "carousel")
         self.assertEqual(carousel["polls"], 4)
         self.assertEqual(delays[:3], [1, 1, 2])
+
+    def test_polling_stops_after_five_minutes(self):
+        self.mock.in_progress_polls = 10 ** 6
+        delays = []
+        with self.assertRaises(api.ApiError) as caught:
+            self.publish(self.slides(2), sleep=delays.append)
+        self.assertEqual(caught.exception.kind, "timeout")
+        self.assertEqual(sum(delays), api.POLL_LIMIT)  # Meta: no more than 5 minutes per container
+        self.assertLessEqual(max(delays), 30)
+        self.assertEqual(self.mock.published, [])
 
     def test_processing_error_and_timeout(self):
         self.mock.status_override = "ERROR"

@@ -42,7 +42,7 @@ it never automates instagram.com or the Meta dashboard.
   | Command | What it does |
   | --- | --- |
   | `--connect` | Paste an access token (hidden while you paste). The tool shows whose it is, then saves it encrypted if you say yes. |
-  | `--account` | The connected account and how many of the 50 API posts in 24 hours are used. |
+  | `--account` | The connected account, and how many of its API posts in 24 hours are used. |
   | `--forget-token` | Delete the saved token from this PC. |
   | `--get-cloudflared [--yes]` | Show, then download, Cloudflare's `cloudflared.exe` for the tunnel. |
 
@@ -135,8 +135,8 @@ on 2026-10-16; the tool calls API version **v25.0** on `graph.instagram.com`.
 
 ### What happens when you publish
 
-1. **Limit check:** the tool checks `content_publishing_limit`. Instagram allows 50 API posts per account in
-   24 hours.
+1. **Limit check:** the tool checks `content_publishing_limit` and goes by the cap it reports. Meta's guide gives
+   50 posts per account in 24 hours in one place and 100 in another; carousels count as one post.
 2. **Slide server:** a small web server starts on `127.0.0.1` only, on a random port.
    - It serves the slides at `/<key>/01.jpg`, `/<key>/02.jpg`, …, where the key is 32 random bytes, new for every
      post.
@@ -153,6 +153,8 @@ on 2026-10-16; the tool calls API version **v25.0** on `graph.instagram.com`.
    `caption`. A single slide is posted as a plain photo post instead.
 7. **Processing:** the tool polls `status_code` until it's `FINISHED`, then calls
    `POST /{ig-user-id}/media_publish` with `creation_id`.
+   - Photos are usually ready at once, so it polls quickly at first, then less often.
+   - It stops after 5 minutes per container, as Meta recommends.
 8. **Shutdown:** the tunnel and the server shut down as soon as that ends, whether it worked, failed or timed out
    (after 10 minutes at most). Then the tool shows the post's permalink.
 
@@ -166,7 +168,7 @@ The window and the command line check these before anything is sent:
 | Shapes | 4:5, 3:4, 1:1, 1.91:1 | 4:5, 1:1, 1.91:1 (from 4:5 to 1.91:1, so not 3:4) |
 | Files | | JPEG only, 8 MB at most (slides are about 0.3–1.5 MB) |
 | Caption | typed on instagram.com | 2,200 characters, 30 hashtags, 20 @ mentions |
-| Posts | | 50 per account in 24 hours |
+| Posts | | the cap `content_publishing_limit` reports per 24 hours (50, or 100 in parts of Meta's guide) |
 
 ### Privacy trade-off
 
@@ -217,7 +219,8 @@ The tool says what went wrong, and nothing is posted unless the last step succee
 | --- | --- |
 | The access token is no longer valid | Generate a new token in the Meta dashboard and Connect again. |
 | The token doesn't allow publishing | Add `instagram_business_content_publish` to the app, generate a new token and Connect again. |
-| Instagram's API limit is reached | Wait. Instagram allows 50 API posts per account in 24 hours. Or post on instagram.com. |
+| Instagram's API limit is reached | Wait. `--account` shows the cap and how much is used. Or post on instagram.com. |
+| Page Publishing Authorization (PPA) | If the Instagram account is linked to a Facebook Page that needs PPA, Instagram refuses API posts until PPA is done. Complete [PPA](https://www.facebook.com/business/m/one-sheeters/page-publishing-authorization) for that Page, then try again. |
 | Instagram couldn't download the slides | Instagram couldn't reach the tunnel. A firewall may block cloudflared's outgoing connections (port 7844); try again, or use Open Instagram. |
 | This PC's DNS doesn't resolve … trycloudflare.com | Only the tool's self-check failed. Instagram uses its own DNS and still tries. A DNS filter such as NextDNS, a VPN's blocker or Pi-hole may block `trycloudflare.com`; allowing that domain makes the self-check work. |
 

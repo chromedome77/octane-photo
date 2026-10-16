@@ -419,7 +419,7 @@ Login, v25.0 on `graph.instagram.com`).
 - **Confirming:** every publish asks first, naming the account, the number of slides and the caption. The command
   line needs `--yes`.
 - **Limits:** 1–10 slides, shapes from 4:5 to 1.91:1, JPEG, a caption of up to 2,200 characters, 30 hashtags and
-  20 @ mentions, and 50 posts per 24 hours.
+  20 @ mentions, and the API's cap on posts per 24 hours (50, or 100 in parts of Meta's guide).
 - **The privacy trade-off:** Instagram only takes photos from a public URL.
   - While publishing, a server on 127.0.0.1 serves only the slides, under a random 32-byte key, through a temporary
     Cloudflare quick tunnel (`cloudflared`).
