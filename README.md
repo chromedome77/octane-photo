@@ -359,6 +359,37 @@ in as you with your Apple ID password and two-factor code, which Octane won't ha
 Apple's own app or website. Details and command-line options are in
 [tools/icloud-uploader/README.md](tools/icloud-uploader/README.md).
 
+## Instagram carousel
+
+**Quick Windows 11 Instagram Carousel** (`tools\instagram-carousel\`) is another small separate tool. It turns
+exports into an Instagram carousel ready to post. Run `Instagram Carousel.bat` and drop photos or folders on it or on
+its window, in carousel order.
+
+What it makes:
+- Up to 20 slides in one shape, because Instagram crops every slide to the first one's shape:
+  - **4:5** (1080 × 1350), the default; it works everywhere;
+  - **3:4** (1080 × 1440), which matches the profile grid;
+  - **1:1** (1080 × 1080);
+  - **1.91:1** (1080 × 566).
+- **Fit:** *Fill* crops to the shape from the centre. *White border* or *Black border* keeps the whole photo, with an
+  optional 3% or 6% margin.
+- **Panorama:** one wide photo is split seamlessly across 2–20 slides.
+- A live preview of the slides; Up and Down set the order.
+- **Output:** numbered `01.jpg`, `02.jpg`, … as sRGB JPEGs. Display P3 HEIC/PNG exports are converted to sRGB, and
+  black-and-white exports stay neutral.
+  - Location, camera and other EXIF data are left out.
+  - The slides go into a new folder, `Pictures\Instagram carousels\<date and time>`. Your photos are only read.
+
+**Posting:** *Open Instagram* opens instagram.com in your browser and shows the slides in Explorer, already selected.
+Sign in, click **Create** (+), then drag the slides in, starting the drag on `01.jpg`. You can reorder them in
+Instagram before you post.
+
+**Why there's no direct upload:** Instagram's publishing API only takes photos from a public web server, and it needs
+a Meta developer app and a Professional account. That would mean putting your photos online first, which breaks
+Octane's privacy rule. Unofficial tools log in with your Instagram password and break Instagram's terms. So the tool
+never logs in or uploads; you post on Instagram yourself. Details and command-line options are in
+[tools/instagram-carousel/README.md](tools/instagram-carousel/README.md).
+
 ## Dialogs
 
 No browser pop-ups: confirmations and alerts are real Windows message boxes (`/api/ui/message`), file and folder
@@ -372,7 +403,7 @@ scanner · `ai.py` neural tools · `Octane.html` editor · `gpu-preview.html` We
 shell · `profile-ui.html` Camera Profile tool, chart grid and Output Check · `display_color.py` ICC profiles, export
 tagging and output check · `advisor.py` optional AI suggestions (local Ollama or Codex) · `presets.py` user presets ·
 `mono.py` grayscale export for black & white photos · `ai-ui.html`, `app-ui.html` panels · `tools\icloud-uploader\` the
-separate iCloud Photos upload tool.
+separate iCloud Photos upload tool · `tools\instagram-carousel\` the separate Instagram carousel tool.
 
 ## Verified (2026-10-16)
 

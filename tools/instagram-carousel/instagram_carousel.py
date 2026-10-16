@@ -1,0 +1,676 @@
+"""Make an Instagram carousel from photos and hand it to instagram.com. See README.md.
+
+    pythonw instagram_carousel.py [photos or folders]          open the window (drop more photos on it)
+    python instagram_carousel.py --make [photos] [--open]       make the slides without the window
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import queue
+import sys
+import threading
+from ctypes import wintypes
+from pathlib import Path
+
+import carousel as cr
+
+FIT_LABELS = {"crop": "Fill (crop)", "white": "White border", "black": "Black border"}
+MARGINS = {0.0: "None", 0.03: "3%", 0.06: "6%"}
+PREVIEW_SOURCE_SIDE = 720
+
+
+# ---------------------------------------------------------------- command line
+
+def main(argv=None) -> int:
+    if sys.stdout is None:  # pythonw has no console
+        sys.stdout = sys.stderr = open(os.devnull, "w")
+    ap = argparse.ArgumentParser(prog="instagram_carousel", description="Make Instagram carousel slides (one shape, "
+                                 "1080 px sRGB JPEGs) from HEIC/HEIF, JPEG or PNG photos and open instagram.com. "
+                                 "Nothing is uploaded by this tool.")
+    ap.add_argument("paths", nargs="*", help="photos or folders, in carousel order")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--make", action="store_true", help="make the slides without opening the window")
+    mode.add_argument("--install-sendto", action="store_true", help="add this tool to Explorer's Send to menu")
+    mode.add_argument("--uninstall-sendto", action="store_true", help="remove it from Send to again")
+    ap.add_argument("--aspect", choices=list(cr.SHAPES), default="4:5", help="slide shape (default 4:5)")
+    ap.add_argument("--fit", choices=list(cr.FITS), default="crop", help="fill and crop, or fit inside a border")
+    ap.add_argument("--margin", type=float, default=0, metavar="PERCENT",
+                    help="with a border: space around the photo, in percent of the slide width")
+    ap.add_argument("--panorama", type=int, nargs="?", const=0, metavar="N",
+                    help="split one wide photo into N seamless slides (no N: as many as its width fills)")
+    ap.add_argument("--out", type=Path, help="save into this new or empty folder (default: a new dated folder in "
+                    "Pictures\\Instagram carousels)")
+    ap.add_argument("--open", action="store_true", help="with --make: open instagram.com and the slides afterwards")
+    ap.add_argument("--sendto-dir", type=Path, help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+
+    if args.install_sendto:
+        print(f"Added to Send to: {cr.install_sendto(args.sendto_dir)}")
+        return 0
+    if args.uninstall_sendto:
+        print("Removed from Send to." if cr.uninstall_sendto(args.sendto_dir) else "It wasn't in Send to.")
+        return 0
+    if args.make:
+        return cli_make(args)
+    return run_window(args.paths)
+
+
+def cli_make(args) -> int:
+    photos, notes = cr.collect(args.paths)
+    for note in notes:
+        print(f"warning: {note}")
+    if not photos:
+        print("Nothing to make: give HEIC/HEIF, JPEG or PNG photos, or folders of them.")
+        return 1
+    settings = cr.Settings(args.aspect, args.fit, max(0.0, min(args.margin, 20)) / 100, args.panorama)
+    try:
+        result = cr.make(photos, settings, args.out, progress=print)
+    except (OSError, ValueError) as e:
+        print(f"Nothing was saved: {e}")
+        return 1
+    for note in result.notes:
+        print(f"note: {note}")
+    w, h = settings.size
+    print(f"Made {len(result.files)} slide(s), {w} x {h} px, in {result.folder}")
+    if args.open:
+        cr.open_instagram(result.files)
+        print(f"Opened {cr.INSTAGRAM_URL} and the slides in Explorer. Sign in, click Create, then drag the slides in.")
+    return 0
+
+
+# ---------------------------------------------------------------- window
+
+BG, BAR, PANEL, LINE, SEP = "#1c1c1c", "#1f1f1f", "#282828", "#151515", "#3a3a3a"
+TEXT, DIM, FAINT, ACCENT, WARN = "#d4d4d4", "#9c9c9c", "#6f6f6f", "#e2453c", "#e0773a"
+BOX, BOX_LINE, GOOD = "#1a1a1a", "#3c3c3c", "#7cc47f"
+
+
+def settings_path() -> Path:
+    """Remembered window choices (shape, fit, margin, output folder). OCTANE_IG_HOME overrides it (tests)."""
+    base = os.environ.get("OCTANE_IG_HOME") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or str(Path.home()), "Octane Instagram Carousel")
+    return Path(base) / "settings.json"
+
+
+def run_window(paths) -> int:
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    app = App()
+    if paths:
+        app.add_paths(paths)
+    app.mainloop()
+    return 0
+
+
+class DropTarget:
+    """Files dropped from Explorer, through WM_DROPFILES on the window's frame. The window procedure only queues
+    the paths; the Tk loop picks them up, so no Tk call happens inside the hook."""
+
+    def __init__(self, window):
+        user32, self.shell32 = ctypes.WinDLL("user32"), ctypes.WinDLL("shell32")
+        self.queue: list[list[str]] = []
+        proc_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                       wintypes.LPARAM)
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                           wintypes.LPARAM]
+        user32.CallWindowProcW.restype = ctypes.c_ssize_t
+        self.shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+        self.shell32.DragQueryFileW.restype = wintypes.UINT
+        self.shell32.DragFinish.argtypes = [ctypes.c_void_p]
+        self.shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+        self.user32 = user32
+        self.hwnd = int(window.wm_frame(), 16)
+        self._proc = proc_type(self._wndproc)  # kept alive for as long as the window
+        self.shell32.DragAcceptFiles(self.hwnd, True)
+        self._old = user32.SetWindowLongPtrW(self.hwnd, -4, ctypes.cast(self._proc, ctypes.c_void_p))  # GWLP_WNDPROC
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == 0x0233:  # WM_DROPFILES
+            try:
+                paths = []
+                for i in range(self.shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)):
+                    size = self.shell32.DragQueryFileW(wparam, i, None, 0) + 1
+                    buf = ctypes.create_unicode_buffer(size)
+                    self.shell32.DragQueryFileW(wparam, i, buf, size)
+                    paths.append(buf.value)
+                self.queue.append(paths)
+            finally:
+                self.shell32.DragFinish(wparam)
+            return 0
+        return self.user32.CallWindowProcW(self._old, hwnd, msg, wparam, lparam)
+
+
+class App:
+    def __init__(self):
+        import tkinter as tk
+        from tkinter import font as tkfont, ttk
+        self.tk, self.ttk = tk, ttk
+        self.root = root = tk.Tk()
+        self.s = root.winfo_fpixels("1i") / 96
+        root.title("Quick Windows 11 Instagram Carousel")
+        root.configure(bg=BG)
+        icon = cr.TOOL_DIR.parents[1] / "assets" / "octane.ico"
+        if icon.exists():
+            try:
+                root.iconbitmap(default=str(icon))
+            except tk.TclError:
+                pass
+        root.geometry(f"{self.px(880)}x{self.px(840)}")
+        root.minsize(self.px(720), self.px(720))
+        families = set(tkfont.families(root))
+        ui = next((f for f in ("Segoe UI Variable Text", "Segoe UI") if f in families), "TkDefaultFont")
+        display = "Bahnschrift" if "Bahnschrift" in families else ui
+        self.f_title, self.f_head = (display, 16), (display, 10, "bold")
+        self.f_ui, self.f_small = (ui, 10), (ui, 9)
+
+        self.photos: list[Path] = []
+        self.sources: dict[Path, cr.Source] = {}  # small sRGB-ready copies for the preview
+        self.failed: dict[Path, str] = {}
+        self.rows: dict[Path, str] = {}
+        self.events: queue.Queue = queue.Queue()
+        self.load_queue: queue.Queue = queue.Queue()
+        self.busy = False
+        self.last_files: list[Path] = []
+        self.preview_images = []
+        self._preview_job = None
+        saved = self._load_saved()
+        self.shape = tk.StringVar(value=saved.get("shape") if saved.get("shape") in cr.SHAPES else "4:5")
+        self.fit = tk.StringVar(value=saved.get("fit") if saved.get("fit") in cr.FITS else "crop")
+        self.margin = tk.StringVar(value=str(saved.get("margin") if saved.get("margin") in MARGINS else 0.0))
+        self.panorama = tk.BooleanVar(value=False)
+        self.slides_n = tk.StringVar(value="auto")
+        self.out_base = Path(saved["out_base"]) if saved.get("out_base") else cr.default_base()
+        self._style()
+        self._build()
+        for var in (self.shape, self.fit, self.margin, self.panorama, self.slides_n):
+            var.trace_add("write", lambda *_: self._options_changed())
+        self._options_changed()
+        root.update_idletasks()
+        try:  # dark title bar, like Octane (DWMWA_USE_IMMERSIVE_DARK_MODE)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(int(root.wm_frame(), 16), 20, ctypes.byref(ctypes.c_int(1)), 4)
+        except (AttributeError, OSError, ValueError):
+            pass
+        self.drop = None
+        if sys.platform == "win32":
+            try:
+                self.drop = DropTarget(root)
+            except (OSError, AttributeError, ValueError):
+                self.say("Drag and drop isn't available; use Add photos… instead.", WARN)
+        threading.Thread(target=self._loader, daemon=True).start()
+        root.after(100, self._tick)
+
+    def mainloop(self):
+        self.root.mainloop()
+
+    def px(self, n: float) -> int:
+        return int(round(n * self.s))
+
+    # ---------------------------------------------------------------- remembered choices
+
+    def _load_saved(self) -> dict:
+        try:
+            return json.loads(settings_path().read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def _save(self):
+        data = {"shape": self.shape.get(), "fit": self.fit.get(), "margin": float(self.margin.get()),
+                "out_base": str(self.out_base)}
+        try:
+            path = settings_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, indent=2), "utf-8")
+        except OSError:
+            pass
+
+    def settings(self) -> cr.Settings:
+        n = None
+        if self.panorama.get():
+            n = 0 if self.slides_n.get() == "auto" else int(self.slides_n.get())
+        margin = float(self.margin.get()) if self.fit.get() != "crop" else 0.0
+        return cr.Settings(self.shape.get(), self.fit.get(), margin, n)
+
+    # ---------------------------------------------------------------- layout
+
+    def _style(self):
+        style = self.ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("Treeview", background=BOX, fieldbackground=BOX, foreground=TEXT, bordercolor=BOX,
+                        lightcolor=BOX, darkcolor=BOX, rowheight=self.px(24), font=self.f_ui)
+        style.map("Treeview", background=[("selected", "#3d3d3d")], foreground=[("selected", "#ffffff")])
+        style.configure("Treeview.Heading", background=PANEL, foreground=DIM, relief="flat", bordercolor=LINE,
+                        lightcolor=PANEL, darkcolor=PANEL, font=self.f_small, padding=(self.px(6), self.px(3)))
+        style.map("Treeview.Heading", background=[("active", "#323232")])
+        for orient in ("Vertical", "Horizontal"):
+            style.configure(f"{orient}.TScrollbar", background=SEP, troughcolor=BOX, bordercolor=BOX,
+                            arrowcolor=DIM, lightcolor=SEP, darkcolor=SEP, gripcount=0)
+            style.map(f"{orient}.TScrollbar", background=[("active", "#4a4a4a")])
+
+    def _button(self, parent, text, command, accent=False):
+        tk = self.tk
+        b = tk.Button(parent, text=text, command=command, font=self.f_ui, relief="flat", bd=0, cursor="hand2",
+                      activeforeground="#ffffff", disabledforeground=FAINT, highlightthickness=0,
+                      padx=self.px(12), pady=self.px(4))
+        b.bind("<Enter>", lambda e: b.config(bg=b.hover) if str(b["state"]) != "disabled" else None)
+        b.bind("<Leave>", lambda e: b.config(bg=b.base))
+        self._accent(b, accent)
+        return b
+
+    def _accent(self, b, accent: bool):
+        b.base, b.hover = (ACCENT, "#f0574e") if accent else ("#353535", "#424242")
+        b.config(bg=b.base, fg="#ffffff" if accent else TEXT, activebackground=b.hover)
+
+    def _link(self, parent, text, command, bg=BAR):
+        tk = self.tk
+        link = tk.Label(parent, text=text, font=self.f_small, fg=DIM, bg=bg, cursor="hand2")
+        link.bind("<Button-1>", lambda e: command())
+        link.bind("<Enter>", lambda e: link.config(fg=TEXT))
+        link.bind("<Leave>", lambda e: link.config(fg=DIM))
+        return link
+
+    def _segmented(self, parent, var, options):
+        """A row of buttons acting as one choice (the chosen one in the accent colour)."""
+        tk = self.tk
+        frame = tk.Frame(parent, bg=PANEL)
+        frame.buttons = {}
+
+        def refresh(*_):
+            for value, b in frame.buttons.items():
+                on = var.get() == value
+                b.config(bg=ACCENT if on else "#353535", fg="#ffffff" if on else TEXT,
+                         activebackground="#f0574e" if on else "#424242")
+
+        for value, label in options:
+            b = tk.Button(frame, text=label, font=self.f_small, relief="flat", bd=0, cursor="hand2",
+                          highlightthickness=0, padx=self.px(10), pady=self.px(3), disabledforeground=FAINT,
+                          activeforeground="#ffffff", command=lambda v=value: var.set(v))
+            b.pack(side="left", padx=(0, 1))
+            frame.buttons[value] = b
+        var.trace_add("write", refresh)
+        refresh()
+        frame.refresh = refresh
+        return frame
+
+    def _wrap(self, label):
+        label.bind("<Configure>", lambda e: label.config(wraplength=max(e.width - 4, 50)))
+
+    def _build(self):
+        tk, ttk, root, px = self.tk, self.ttk, self.root, self.px
+
+        head = tk.Frame(root, bg=BAR)
+        head.pack(fill="x", side="top")
+        tk.Label(head, text="Quick Windows 11 Instagram Carousel", font=self.f_title, fg="#eeeeee", bg=BAR).pack(
+            anchor="w", padx=px(16), pady=(px(12), 0))
+        sub = tk.Label(head, font=self.f_small, fg=DIM, bg=BAR, justify="left", anchor="w", text=(
+            "Makes carousel slides in one shape: 1080 px sRGB JPEGs, numbered in order, with location and camera "
+            "data removed. Then it opens instagram.com, where you sign in and post them yourself. This tool never "
+            "logs in or uploads, and your photos are only read."))
+        sub.pack(fill="x", padx=px(16), pady=(px(2), px(12)))
+        self._wrap(sub)
+        tk.Frame(root, bg=LINE, height=1).pack(fill="x", side="top")
+
+        foot = tk.Frame(root, bg=BAR)
+        foot.pack(fill="x", side="bottom")
+        tk.Frame(root, bg=LINE, height=1).pack(fill="x", side="bottom")
+        self.status = tk.Label(foot, text="", font=self.f_small, fg=DIM, bg=BAR, anchor="w", justify="left")
+        self.status.pack(side="left", fill="x", expand=True, padx=(px(16), px(8)), pady=px(8))
+        self._wrap(self.status)
+        self._link(foot, "Open slides folder", self.open_folder).pack(side="right", padx=(px(8), px(16)))
+
+        actions = tk.Frame(root, bg=BG)
+        actions.pack(fill="x", side="bottom", padx=px(16), pady=(px(10), px(12)))
+        self.open_button = self._button(actions, "Open Instagram", self.open_instagram)
+        self.open_button.pack(side="right")
+        self.open_button.config(state="disabled")
+        self.make_button = self._button(actions, "Make carousel", self.make, accent=True)
+        self.make_button.pack(side="right", padx=(0, px(6)))
+        tk.Label(actions, text="Save to", font=self.f_small, fg=FAINT, bg=BG).pack(side="left")
+        self.out_label = tk.Label(actions, text="", font=self.f_small, fg=TEXT, bg=BG, anchor="w")
+        self.out_label.pack(side="left", padx=(px(8), 0))
+        self._link(actions, "Change…", self.choose_out, bg=BG).pack(side="left", padx=(px(10), 0))
+        self._show_out()
+
+        preview = tk.Frame(root, bg=PANEL, padx=px(14), pady=px(10))
+        preview.pack(fill="x", side="bottom", padx=px(16))
+        top = tk.Frame(preview, bg=PANEL)
+        top.pack(fill="x")
+        tk.Label(top, text="PREVIEW", font=self.f_head, fg=DIM, bg=PANEL).pack(side="left")
+        self.preview_info = tk.Label(top, text="", font=self.f_small, fg=FAINT, bg=PANEL)
+        self.preview_info.pack(side="left", padx=(px(8), 0))
+        self.canvas = tk.Canvas(preview, bg=BOX, height=px(196), highlightthickness=0, bd=0)
+        self.canvas.pack(fill="x", pady=(px(8), 0))
+        hscroll = ttk.Scrollbar(preview, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(xscrollcommand=hscroll.set)
+        hscroll.pack(fill="x")
+        self.preview_notes = tk.Label(preview, text="", font=self.f_small, fg=WARN, bg=PANEL, anchor="w",
+                                      justify="left")
+        self.preview_notes.pack(fill="x", pady=(px(4), 0))
+        self._wrap(self.preview_notes)
+
+        opts = tk.Frame(root, bg=PANEL, padx=px(14), pady=px(12))
+        opts.pack(fill="x", side="bottom", padx=px(16), pady=(px(12), px(10)))
+        opts.columnconfigure(1, weight=1)
+
+        def label(row, text):
+            tk.Label(opts, text=text, font=self.f_small, fg=DIM, bg=PANEL, anchor="e").grid(
+                row=row, column=0, sticky="e", padx=(0, px(10)), pady=px(3))
+
+        label(0, "Shape")
+        shape_row = tk.Frame(opts, bg=PANEL)
+        shape_row.grid(row=0, column=1, sticky="w")
+        self._segmented(shape_row, self.shape, [(k, k) for k in cr.SHAPES]).pack(side="left")
+        tk.Label(shape_row, text="4:5 suits most feeds · 3:4 matches the profile grid", font=self.f_small, fg=FAINT,
+                 bg=PANEL).pack(side="left", padx=(px(12), 0))
+        label(1, "Fit")
+        fit_row = tk.Frame(opts, bg=PANEL)
+        fit_row.grid(row=1, column=1, sticky="w")
+        self._segmented(fit_row, self.fit, list(FIT_LABELS.items())).pack(side="left")
+        tk.Label(fit_row, text="Margin", font=self.f_small, fg=DIM, bg=PANEL).pack(side="left", padx=(px(16), px(8)))
+        self.margin_buttons = self._segmented(fit_row, self.margin, [(str(k), v) for k, v in MARGINS.items()])
+        self.margin_buttons.pack(side="left")
+        label(2, "Panorama")
+        pano_row = tk.Frame(opts, bg=PANEL)
+        pano_row.grid(row=2, column=1, sticky="w")
+        self.pano_check = tk.Checkbutton(pano_row, text="Split one wide photo seamlessly across",
+                                         variable=self.panorama,
+                                         font=self.f_small, fg=TEXT, bg=PANEL, activebackground=PANEL,
+                                         activeforeground=TEXT, selectcolor=BOX, disabledforeground=FAINT,
+                                         highlightthickness=0, bd=0)
+        self.pano_check.pack(side="left")
+        self.pano_spin = tk.Spinbox(pano_row, values=["auto"] + [str(n) for n in range(2, cr.MAX_SLIDES + 1)],
+                                    textvariable=self.slides_n, width=5, state="readonly", font=self.f_small,
+                                    readonlybackground=BOX, disabledbackground=PANEL, disabledforeground=FAINT,
+                                    fg=TEXT, buttonbackground=SEP, relief="flat",
+                                    highlightthickness=0, wrap=False)
+        self.pano_spin.pack(side="left", padx=(px(6), px(6)))
+        self.pano_hint = tk.Label(pano_row, text="slides", font=self.f_small, fg=DIM, bg=PANEL)
+        self.pano_hint.pack(side="left")
+
+        body = tk.Frame(root, bg=BG)
+        body.pack(fill="both", expand=True, padx=px(16), pady=(px(12), 0))
+        bar = tk.Frame(body, bg=BG)
+        bar.pack(fill="x")
+        tk.Label(bar, text="PHOTOS", font=self.f_head, fg=DIM, bg=BG).pack(side="left")
+        self.count = tk.Label(bar, text="", font=self.f_small, fg=FAINT, bg=BG)
+        self.count.pack(side="left", padx=(px(8), 0))
+        for text, command in (("Clear", self.clear), ("Remove", self.remove_selected), ("Down", lambda: self.move(1)),
+                              ("Up", lambda: self.move(-1)), ("Add folder…", self.add_folder),
+                              ("Add photos…", self.add_files)):
+            self._button(bar, text, command).pack(side="right", padx=(px(6), 0))
+        self.warn = tk.Label(body, text="", font=self.f_small, fg=WARN, bg=BG, anchor="w", justify="left")
+        self.warn.pack(fill="x", side="bottom", pady=(px(4), 0))
+        self._wrap(self.warn)
+        frame = tk.Frame(body, bg=BOX_LINE, padx=1, pady=1)
+        frame.pack(fill="both", expand=True, pady=(px(8), 0))
+        self.tree = ttk.Treeview(frame, columns=("n", "name", "pixels", "colour"), show="headings",
+                                 selectmode="extended", height=4)
+        for col, text, width, stretch in (("n", "#", 36, False), ("name", "Name", 300, True),
+                                          ("pixels", "Pixels", 110, False), ("colour", "Colour", 180, False)):
+            self.tree.heading(col, text=text, anchor="w")
+            self.tree.column(col, width=px(width), stretch=stretch, anchor="w")
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<Delete>", lambda e: self.remove_selected())
+        self.empty = tk.Label(frame, text="Drop HEIC, JPEG or PNG photos or folders here, in carousel order\n"
+                              "or use Add photos…", font=self.f_ui, fg=FAINT, bg=BOX, justify="center")
+        self._refresh_list()
+
+    # ---------------------------------------------------------------- photos
+
+    def say(self, text, color=DIM):
+        self.status.config(text=text, fg=color)
+
+    def add_paths(self, paths):
+        photos, notes = cr.collect(paths)
+        new = [p for p in photos if p not in self.photos]
+        self.photos += new
+        for p in new:
+            self.load_queue.put(p)
+        if len(notes) > 3:
+            notes = notes[:2] + [f"…and {len(notes) - 2} more skipped"]
+        self.warn.config(text="\n".join(notes))
+        self._refresh_list()
+        if new:
+            self.say(f"Added {len(new)} photo{'s' if len(new) != 1 else ''}.")
+        elif photos:
+            self.say("Those photos are already in the list.")
+
+    def _refresh_list(self):
+        self.tree.delete(*self.tree.get_children())
+        self.rows = {}
+        for i, p in enumerate(self.photos, 1):
+            src = self.sources.get(p)
+            pixels = f"{src.full_size[0]} × {src.full_size[1]}" if src else ""
+            colour = src.space if src else self.failed.get(p, "reading…")
+            self.rows[p] = self.tree.insert("", "end", values=(i, p.name, pixels, colour))
+        if self.photos:
+            self.empty.place_forget()
+            self.count.config(text=f"{len(self.photos)}" + (f" · only the first {cr.MAX_SLIDES} are used"
+                                                            if len(self.photos) > cr.MAX_SLIDES else ""))
+        else:
+            self.empty.place(relx=0.5, rely=0.55, anchor="center")
+            self.count.config(text="")
+        self._options_changed()
+
+    def _selected(self) -> list[Path]:
+        chosen = set(self.tree.selection())
+        return [p for p in self.photos if self.rows.get(p) in chosen]
+
+    def move(self, step: int):
+        chosen = self._selected()
+        if not chosen or self.busy:
+            return
+        order = self.photos[:]
+        indices = [order.index(p) for p in chosen]
+        if (step < 0 and min(indices) == 0) or (step > 0 and max(indices) == len(order) - 1):
+            return
+        for i in sorted(indices, reverse=step > 0):
+            order[i], order[i + step] = order[i + step], order[i]
+        self.photos = order
+        self._refresh_list()
+        self.tree.selection_set([self.rows[p] for p in chosen])
+
+    def remove_selected(self):
+        if self.busy:
+            return
+        chosen = set(self._selected())
+        self.photos = [p for p in self.photos if p not in chosen]
+        self._refresh_list()
+
+    def clear(self):
+        if self.busy:
+            return
+        self.photos = []
+        self.warn.config(text="")
+        self._refresh_list()
+        self.say("")
+
+    def add_files(self):
+        from tkinter import filedialog
+        files = filedialog.askopenfilenames(parent=self.root, title="Choose photos for the carousel", filetypes=[
+            ("Photos (HEIC, HEIF, JPEG, PNG)", "*.heic *.heif *.jpg *.jpeg *.png"), ("All files", "*.*")])
+        if files:
+            self.add_paths(sorted(files, key=lambda f: Path(f).name.lower()))
+
+    def add_folder(self):
+        from tkinter import filedialog
+        folder = filedialog.askdirectory(parent=self.root, title="Choose a folder of photos", mustexist=True)
+        if folder:
+            self.add_paths([folder])
+
+    def _loader(self):
+        """Background thread: small sRGB-ready copies for the preview, one photo at a time."""
+        while True:
+            path = self.load_queue.get()
+            try:
+                self.events.put(("loaded", path, cr.load(path, PREVIEW_SOURCE_SIDE)))
+            except Exception as e:  # shown in the list instead of stopping the loader
+                self.events.put(("load-failed", path, f"can't read: {e}"))
+
+    # ---------------------------------------------------------------- options and preview
+
+    def _options_changed(self):
+        one = len(self.photos) == 1
+        if not one and self.panorama.get():
+            self.panorama.set(False)
+            return  # the variable trace calls back here
+        self.pano_check.config(state="normal" if one else "disabled")
+        self.pano_spin.config(state="readonly" if one and self.panorama.get() else "disabled")
+        self.pano_hint.config(text="slides" if one else "slides (one photo only)")
+        border = self.fit.get() != "crop"
+        for b in self.margin_buttons.buttons.values():
+            b.config(state="normal" if border else "disabled")
+            if not border:
+                b.config(bg="#2c2c2c")
+        if border:
+            self.margin_buttons.refresh()
+        if self.last_files and not self.busy:  # something changed since the last carousel: Make is next again
+            self._accent(self.make_button, True)
+            self._accent(self.open_button, False)
+        self._save()
+        if self._preview_job:
+            self.root.after_cancel(self._preview_job)
+        self._preview_job = self.root.after(120, self.render_preview)
+
+    def render_preview(self):
+        from PIL import ImageTk
+        self._preview_job = None
+        self.canvas.delete("all")
+        self.preview_images = []
+        settings = self.settings()
+        w, h = settings.size
+        ready = [self.sources[p] for p in self.photos if p in self.sources]
+        if not self.photos:
+            self.preview_info.config(text="")
+            self.preview_notes.config(text="")
+            return
+        ph = self.px(160)
+        pw = max(1, round(ph * w / h))
+        slides, notes = cr.render(ready, settings, (pw, ph))
+        gap, x = self.px(8), self.px(8)
+        for i, slide in enumerate(slides, 1):
+            img = ImageTk.PhotoImage(slide)
+            self.preview_images.append(img)
+            self.canvas.create_image(x, self.px(8), image=img, anchor="nw")
+            self.canvas.create_text(x + pw / 2, self.px(8) + ph + self.px(12), text=f"{i:02d}", fill=DIM,
+                                    font=self.f_small)
+            x += pw + gap
+        self.canvas.configure(scrollregion=(0, 0, x, self.px(196)))
+        if len(ready) == 1 and settings.panorama is None:
+            fw, fh = ready[0].full_size
+            if fw / fh >= 1.8 * w / h:  # a panorama shown as one slide loses most of its width
+                n = cr.slide_count(ready[0], cr.Settings(settings.shape, panorama=0))
+                notes.append(f"Tip: this photo is wide; Panorama can spread it across {n} slides.")
+        waiting = sum(p not in self.sources and p not in self.failed for p in self.photos)
+        info = f"{len(slides)} slide{'s' if len(slides) != 1 else ''} · {w} × {h} px JPEG"
+        self.preview_info.config(text=info + (f" · reading {waiting} more…" if waiting else ""))
+        self.preview_notes.config(text="\n".join(notes))
+
+    # ---------------------------------------------------------------- output
+
+    def _show_out(self):
+        parts = self.out_base.parts
+        shown = self.out_base if len(str(self.out_base)) <= 56 or len(parts) < 4 else Path(parts[0], "…", *parts[-2:])
+        self.out_label.config(text=f"{shown}\\<date and time>")
+
+    def choose_out(self):
+        from tkinter import filedialog
+        folder = filedialog.askdirectory(parent=self.root, title="Where carousels are saved (each gets a new folder)",
+                                         initialdir=str(self.out_base if self.out_base.exists() else Path.home()))
+        if folder:
+            self.out_base = Path(folder)
+            self._show_out()
+            self._save()
+
+    def make(self):
+        from tkinter import messagebox
+        if self.busy:
+            return
+        if not self.photos:
+            self.say("Add photos first.", WARN)
+            return
+        bad = [p.name for p in self.photos if p in self.failed]
+        if bad:
+            messagebox.showwarning("Can't read some photos", "Remove these first:\n\n" + "\n".join(bad),
+                                   parent=self.root)
+            return
+        self.busy = True
+        self.make_button.config(state="disabled")
+        settings, photos, out = self.settings(), list(self.photos), cr.default_out_dir(self.out_base)
+        threading.Thread(target=self._make_worker, args=(photos, settings, out), daemon=True).start()
+
+    def _make_worker(self, photos, settings, out):
+        try:
+            result = cr.make(photos, settings, out, progress=lambda m: self.events.put(("progress", m, None)))
+            self.events.put(("made", result, None))
+        except Exception as e:  # reported in a message box rather than lost in the thread
+            self.events.put(("make-failed", f"{type(e).__name__}: {e}", None))
+
+    def _made(self, result: cr.Result):
+        self.busy = False
+        self.make_button.config(state="normal")
+        self.last_files = result.files
+        self.open_button.config(state="normal")
+        self._accent(self.open_button, True)
+        self._accent(self.make_button, False)
+        notes = (" " + " ".join(f"{n}." for n in result.notes)) if result.notes else ""
+        self.say(f"Made {len(result.files)} slides in the folder “{result.folder.name}”. "
+                 f"Next: Open Instagram.{notes}",
+                 WARN if result.notes else GOOD)
+
+    def open_instagram(self):
+        if not self.last_files:
+            return
+        cr.open_instagram(self.last_files)
+        self.say("Opened instagram.com and the slides in Explorer. Sign in, click Create (+), then drag the selected "
+                 "slides in, starting the drag on 01.jpg. Instagram lets you reorder them before posting.")
+
+    def open_folder(self):
+        folder = self.last_files[0].parent if self.last_files else self.out_base
+        if folder.exists():
+            os.startfile(folder)
+        else:
+            self.say("No carousel has been saved there yet.")
+
+    def _tick(self):
+        if self.drop:
+            while self.drop.queue:
+                self.add_paths(self.drop.queue.pop(0))
+        changed = False
+        while True:
+            try:
+                kind, a, b = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "loaded":
+                self.sources[a] = b
+                changed = True
+            elif kind == "load-failed":
+                self.failed[a] = b
+                changed = True
+            elif kind == "progress":
+                self.say(a)
+            elif kind == "made":
+                self._made(a)
+            elif kind == "make-failed":
+                from tkinter import messagebox
+                self.busy = False
+                self.make_button.config(state="normal")
+                self.say("Nothing was saved.", ACCENT)
+                messagebox.showwarning("Carousel not made", a, parent=self.root)
+        if changed:
+            self._refresh_list()
+        self.root.after(100, self._tick)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
