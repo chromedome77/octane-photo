@@ -182,7 +182,7 @@ verifies them, benchmarks every DirectML GPU and the CPU, and picks the fastest.
 
 | Tool | Model | Runs on |
 |---|---|---|
-| Detail enhance, AI enlarge | Real-ESRGAN x4plus (BSD-3) | GPU via DirectML |
+| Detail enhance, AI enlarge | Real-ESRGAN x4plus (BSD-3) | GPU via DirectML (FP16), or NVIDIA TensorRT for RTX (optional) |
 | AI noise reduction, AI sharpen | Real-ESRGAN general x4v3 (BSD-3) | GPU via DirectML |
 | Remove camera shake | NAFNet GoPro deblur (MIT) | GPU via DirectML |
 | Remove haze | PGL-Net-S, RUDB weights (Apache-2.0) | GPU via DirectML |
@@ -194,11 +194,31 @@ display range, so highlight detail above sensor white is clipped in it. **Limit 
 (default 3000) shrinks stored results; *Natural texture* restores fine texture after GAN upscaling.
 Models are pinned to exact Hugging Face revisions and checked by SHA-256.
 
-**AI enlarge is pluggable.** `ai.register_enlarge_backend(name, label, run, available, note)` adds a model behind the
-same tool (size limit, natural texture and new photo from a crop stay shared); a *Model* menu appears in AI enlarge
-once more than one is registered. Real-ESRGAN (ONNX on the GPU) is the only backend today: the models this PC's
-Ollama serves (127.0.0.1:11434) return text, not images. A local Ollama image model can be registered as a backend
-when one is available.
+**AI enlarge is pluggable.** `ai.register_enlarge_backend(name, label, run, available, note, visible)` adds a model
+or engine behind the same tool (size limit, natural texture and new photo from a crop stay shared); a *Model* menu
+appears in AI enlarge once more than one is shown. The models this PC's Ollama serves (127.0.0.1:11434) return text,
+not images, so Ollama cannot enlarge.
+
+**FP16 on the GPU.** Real-ESRGAN x4plus runs with half-precision weights on DirectML. The FP16 copy
+(`realesrgan-x4plus.<sha>.fp16v1.onnx`) is converted on this PC from the verified FP32 download the first time the
+model is used. `ai.convert_fp16` edits the ONNX protobuf directly, so the `onnx` package is not needed. Inputs and
+outputs stay float32, and so do Resize's roi/scales. The result is visually identical to FP32 (about 60 dB PSNR).
+The next tile is inferred while the previous one is stored, so the CPU work overlaps the GPU. CPU sessions keep FP32.
+
+**NVIDIA TensorRT for RTX (optional).** On PCs with an NVIDIA GPU, AI setup lists *GPU acceleration*. *Install*
+downloads NVIDIA's ONNX Runtime plugin with the TensorRT for RTX runtime. The source is
+`TensorRT-RTX-EP-ABI-v0.4.2-cu13.zip` from github.com/NVIDIA/TensorRT-RTX-EP-ABI, 105 MB, pinned by SHA-256. Only the
+expected files are unpacked into `%LOCALAPPDATA%\Octane\Runtimes\tensorrt-rtx-0.4.2`.
+- **What it adds:** *Real-ESRGAN x4plus · NVIDIA TensorRT* in the AI enlarge model menu. DirectML stays the default.
+- **How it loads:** the plugin goes into the onnxruntime-directml build Octane already ships, so there is no CUDA
+  install and no helper process. It needs an RTX 30-series or newer GPU.
+- **First use:** the FP16 model is compiled for the GPU (a few seconds) and saved as an EP-context model in
+  `...\cache`, so later sessions load it in under a second.
+- **Fallback:** if TensorRT cannot start (driver, GPU), the job falls back to DirectML and the provider note says so.
+- **Removal:** the plugin keeps its DLLs loaded until Octane exits, so removing it after use deletes the folder at the
+  next start.
+- **Licences:** the plugin is Apache-2.0. The TensorRT for RTX runtime is under NVIDIA's licence, which forbids
+  publishing benchmark results without NVIDIA's permission, so keep speed numbers out of public docs.
 
 ## Cropping keeps the original
 
@@ -430,5 +450,15 @@ Black & white mode:
 - In the WebView2 window (scratch library), driven over CDP, these all worked: auto-conversion on open, the
   per-photo opt-out, mode off and on, the zone map, hover highlight, zone histogram and readout, toner Strength, film
   stocks, and Looks and Reset keeping the photo's own mix.
+AI enlarge engines (scratch library and scratch `OCTANE_HOME`, DSC04090.ARW on the RTX 5080):
+- The FP16 conversion passes `onnx.checker` (full check) and matches an `onnxconverter-common` conversion within FP16
+  rounding. It is about 60 dB PSNR against FP32 DirectML, with no NaNs.
+- The TensorRT for RTX install was checked from the pinned archive: a wrong hash and unexpected contents are both
+  refused and leave nothing behind, and only the whitelisted files are written.
+- Through the HTTP API, crop → AI enlarge 2x and 4x gave the right sizes on both engines, with the engine in the job
+  result and the model in the history. Cancel stops within a tile.
+- A simulated TensorRT failure falls back to DirectML. Removal while loaded deletes the folder on the next start.
+- In the browser UI, the GPU acceleration section and the model menu render, and the menu remembers its choice.
+- The real GitHub download was used once for evaluation; the in-app Install button was not clicked.
 Not exercised: USB camera import, drag-and-drop from Explorer, the Save dialog on export, other camera brands.
 Existing edits load unchanged, but photos render differently than before (AgX tone mapping, Oklab colour tools).

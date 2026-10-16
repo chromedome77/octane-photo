@@ -38,6 +38,11 @@
     <span id="aiInstallNote" class="ai-help" style="margin:0"></span>
   </div>
   <div class="ai-prog" id="aiSetupProg" hidden><progress value="0" max="1"></progress><div class="row"><span class="msg">…</span><span class="pct"></span></div></div>
+  <div id="aiRuntimes" hidden>
+    <h3 style="font-size:12px;margin:22px 0 8px;font-weight:600">GPU acceleration · optional</h3>
+    <p class="ai-help" style="margin-bottom:0">A faster engine for AI enlarge on this PC's NVIDIA GPU. It is downloaded only if you install it, and the AI enlarge model menu then offers it. DirectML stays the default.</p>
+    <div id="aiRuntimeList"></div>
+  </div>
   <h3 style="font-size:12px;margin:22px 0 8px;font-weight:600">Processor</h3>
   <div class="ai-set ai-actions">
     <select id="aiDevice" aria-label="Processor"><option value="auto">Automatic · fastest GPU, else CPU</option><option value="cpu">CPU only</option></select>
@@ -90,9 +95,9 @@ function render(){
   const ready=!!(ai&&ai.ready);
   aiBtn.classList.toggle('ready',ready);
   // AI enlarge model menu (pluggable backends; shown once more than one is registered).
-  const eb=(ai&&ai.enlargeBackends)||[],msel=$$('aiEnlargeModel'),keep=msel.value;
+  const eb=(ai&&ai.enlargeBackends)||[],msel=$$('aiEnlargeModel'),keep=msel.value||lsGet('octaneAiEnlargeModel');
   msel.replaceChildren(...eb.map(b=>{const o=document.createElement('option');o.value=b.name;o.textContent=b.label+(b.available?'':' (not set up)');o.disabled=!b.available;o.title=b.note||'';return o}));
-  if(keep&&eb.some(b=>b.name===keep))msel.value=keep;$$('aiEnlargeModelRow').hidden=eb.length<2;
+  if(keep&&eb.some(b=>b.name===keep&&b.available))msel.value=keep;$$('aiEnlargeModelRow').hidden=eb.length<2;
   $$('aiSummary').textContent=!ai?'unavailable':ready?(ai.active||(ai.directml&&ai.device!=='cpu'?'GPU ready':'CPU')):'setup needed';
   $$('aiNote').hidden=ready;
   if(ai){
@@ -107,6 +112,20 @@ function render(){
       const b=row.querySelector('button');b.textContent=m.installed?'Remove':'Install';b.disabled=busy;
       b.onclick=m.installed?async()=>{if(!await nativeConfirm('Remove '+m.name+'? You can install it again later.',{title:'AI models'}))return;try{await jsonPost('/api/ai/remove-model',{model:id});}catch(e){nativeAlert(e.message,{level:'error',title:'AI models'})}refresh()}:()=>install([id]);
       box.append(row);
+    }
+    // optional GPU engines (NVIDIA TensorRT for RTX): listed only on PCs with a matching GPU, or once installed
+    const rts=Object.entries(ai.runtimes||{}).filter(([,r])=>r.supported||r.installed||r.removing),rl=$$('aiRuntimeList');
+    $$('aiRuntimes').hidden=!rts.length;rl.replaceChildren();
+    for(const [id,r] of rts){
+      const row=document.createElement('div');row.className='ai-model';
+      row.innerHTML=`<div><strong></strong><br><span class="about"></span><br><span class="meta"></span></div><div class="ai-actions"><span class="ai-chip"></span><button type="button"></button></div>`;
+      row.querySelector('strong').textContent=r.title+' · '+r.name;
+      row.querySelector('.about').textContent=r.about;
+      row.querySelector('.meta').textContent=fmtMB(r.bytes)+' download · '+r.license;
+      const chip=row.querySelector('.ai-chip');chip.textContent=r.removing?'REMOVED AT RESTART':r.installed?'INSTALLED':'NOT INSTALLED';chip.classList.toggle('on',r.installed);
+      const b=row.querySelector('button');b.textContent=r.installed?'Remove':'Install';b.disabled=busy||r.removing;
+      b.onclick=r.installed?async()=>{if(!await nativeConfirm('Remove '+r.title+'? AI enlarge goes back to DirectML. If it was used since Octane started, its files are deleted the next time Octane starts.',{title:'GPU acceleration'}))return;try{await jsonPost('/api/ai/remove-model',{model:id})}catch(e){nativeAlert(e.message,{level:'error',title:'GPU acceleration'})}refresh()}:()=>installRuntime(id,r);
+      rl.append(row);
     }
     const missing=Object.values(ai.models).filter(m=>!m.installed);
     $$('aiInstall').hidden=!missing.length;$$('aiInstall').textContent='Download & set up '+(missing.length===Object.keys(ai.models).length?'everything':'missing models')+' ('+fmtMB(missing.reduce((s,m)=>s+m.bytes,0))+')';
@@ -167,6 +186,12 @@ async function install(ids){
   catch(e){$$('aiInstallNote').textContent=e.message}
   $$('aiCancelSetup').hidden=true;refresh();
 }
+async function installRuntime(id,r){
+  $$('aiInstallNote').textContent='';$$('aiCancelSetup').hidden=false;
+  try{await startJob('/api/ai/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({runtime:id})},$$('aiSetupProg'),$$('aiCancelSetup'));$$('aiInstallNote').textContent=r.title+' is ready. Choose it in the AI enlarge model menu.'}
+  catch(e){$$('aiInstallNote').textContent=e.message}
+  $$('aiCancelSetup').hidden=true;refresh();
+}
 $$('aiInstall').onclick=()=>{
     install(null);
 };
@@ -205,6 +230,8 @@ $$('aiRunDetail').onclick=()=>run('detail',{strength:$$('aiDetail').value});
 $$('aiRunDenoise').onclick=()=>run('denoise',{strength:$$('aiDenoise').value});
 $$('aiRunEnlarge').onclick=async()=>{const s=+$$('aiScale').value;if(!await nativeConfirm('Enlarge this photo '+s+'× with AI? This can take a minute or more. It can be reverted afterwards.',{title:'AI enlarge'}))return;run('enlarge',{scale:s,strength:$$('aiEnlargeTex').value,model:$$('aiEnlargeModel').value||'realesrgan'})};
 $$('aiScale').onchange=gate;
+function lsGet(k){try{return localStorage.getItem(k)||''}catch{return ''}}
+$$('aiEnlargeModel').onchange=e=>{try{localStorage.setItem('octaneAiEnlargeModel',e.target.value)}catch{}};
 for(const [s,o] of [['aiDehaze','aiDehazeV'],['aiSharpen','aiSharpenV'],['aiDeblur','aiDeblurV'],['aiDetail','aiDetailV'],['aiEnlargeTex','aiEnlargeTexV'],['aiDenoise','aiDenoiseV'],['aiBrush','aiBrushV']])$$(s).oninput=e=>{$$(o).textContent=e.target.value};
 $$('aiRevert').onclick=async()=>{
   if(!current||!await nativeConfirm('Remove all AI edits from this photo and return to the original RAW decode?',{title:'Revert AI edits'}))return;

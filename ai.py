@@ -4,6 +4,10 @@ Runs open ONNX models locally with ONNX Runtime (DirectML GPU, CPU fallback). Mo
 demand into %LOCALAPPDATA%\\Octane\\Models, pinned to an exact upstream revision and verified by SHA-256.
 Nothing is uploaded; only the model files are downloaded, and only when the user asks.
 
+On NVIDIA RTX GPUs, AI enlarge can optionally run through NVIDIA TensorRT for RTX: an ONNX Runtime plugin
+downloaded on request from NVIDIA's own GitHub release into %LOCALAPPDATA%\\Octane\\Runtimes. It loads into
+the same ONNX Runtime as DirectML, which stays the default and the fallback.
+
 (Ollama serves language/vision-to-text models and cannot output images, so it is not used here.)
 """
 import hashlib
@@ -11,9 +15,12 @@ import json
 import math
 import os
 import threading
+import shutil
 import time
 import urllib.request
 import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -21,6 +28,7 @@ import numpy as np
 
 HOME = Path(os.environ.get('OCTANE_HOME') or Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'Octane')
 MODELS_DIR = HOME / 'Models'
+RUNTIMES_DIR = HOME / 'Runtimes'
 SETTINGS_FILE = HOME / 'ai.json'
 MAX_OUTPUT_MP = 150          # refuse enlargements bigger than this (memory)
 TILE, PAD = 224, 16          # fixed 256x256 model input: DirectML compiles one shape and reuses it
@@ -34,7 +42,7 @@ MODELS = {
         title='Detail enhance and AI enlarge', name='Real-ESRGAN x4plus', file='realesrgan-x4plus.onnx',
         url=f'https://huggingface.co/jonathanst29/tinier-upscale-models/resolve/{_ESRGAN_REV}/realesrgan-x4plus.onnx',
         bytes=67051618, sha256='4ed6a45a8185bde6c8d7c7790a6e80e3c5b9f608946f634021068dd0fd0473c8', license='BSD-3-Clause',
-        about='Restores and adds believable fine detail; also used to enlarge 2x or 4x.'),
+        fp16=True, about='Restores and adds believable fine detail; also used to enlarge 2x or 4x.'),
     'denoise': dict(
         title='AI noise reduction', name='Real-ESRGAN general x4v3', file='realesr-general-x4v3.onnx',
         url=f'https://huggingface.co/jonathanst29/tinier-upscale-models/resolve/{_ESRGAN_REV}/realesr-general-x4v3.onnx',
@@ -169,10 +177,13 @@ def sha256_file(path):
 
 
 def download_model(model_id, job):
-    """Stream one model to disk (.part -> verify size + SHA-256 -> atomic rename)."""
-    spec = MODELS[model_id]
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    final, part = model_path(model_id), model_path(model_id).with_suffix('.part')
+    _download(MODELS[model_id], model_path(model_id), job)
+
+
+def _download(spec, final, job):
+    """Stream one pinned file to disk (.part -> verify size + SHA-256 -> atomic rename)."""
+    part = final.with_suffix('.part')
     request = urllib.request.Request(spec['url'], headers={'User-Agent': 'Octane-Windows/1.0'})
     digest = hashlib.sha256()
     done = 0
@@ -239,6 +250,121 @@ def install_models(model_ids, job):
     return status()
 
 
+def remove_model(model_id):
+    model_path(model_id).unlink(missing_ok=True)
+    for derived in MODELS_DIR.glob(Path(MODELS[model_id]['file']).stem + '.*.fp16v*.onnx'):
+        derived.unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------ FP16 weights
+# The GPU runs the enlarge model about 1.5x (DirectML) to 3x (TensorRT) faster with half-precision weights, and the
+# result is visually identical (~60 dB PSNR against FP32). The FP16 copy is made here from the verified FP32 download,
+# so there is no extra download and no third-party conversion to trust. The `onnx` package normally does this, but
+# Octane only ships protobuf (an ONNX Runtime dependency): the few ONNX schema fields the conversion edits are declared
+# below, and every other field is carried through untouched as an unknown field.
+FP16_VERSION = 1
+_FLOAT, _FLOAT16, _ATTR_INT = 1, 10, 2
+_onnx_classes = []
+
+
+def _onnx_model_class():
+    if not _onnx_classes:
+        from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+        F = descriptor_pb2.FieldDescriptorProto
+        proto = descriptor_pb2.FileDescriptorProto(name='octane_onnx_subset.proto', package='octane_onnx', syntax='proto2')
+        for name, fields in (
+                ('Tensor', [('dims', 1, 'r', F.TYPE_INT64), ('data_type', 2, 'o', F.TYPE_INT32), ('float_data', 4, 'r', F.TYPE_FLOAT),
+                            ('name', 8, 'o', F.TYPE_STRING), ('raw_data', 9, 'o', F.TYPE_BYTES), ('data_location', 14, 'o', F.TYPE_INT32)]),
+                ('Attribute', [('name', 1, 'o', F.TYPE_STRING), ('i', 3, 'o', F.TYPE_INT64), ('t', 5, 'o', 'Tensor'), ('type', 20, 'o', F.TYPE_INT32)]),
+                ('Node', [('input', 1, 'r', F.TYPE_STRING), ('output', 2, 'r', F.TYPE_STRING), ('name', 3, 'o', F.TYPE_STRING),
+                          ('op_type', 4, 'o', F.TYPE_STRING), ('attribute', 5, 'r', 'Attribute')]),
+                ('ValueInfo', [('name', 1, 'o', F.TYPE_STRING)]),
+                ('Graph', [('node', 1, 'r', 'Node'), ('initializer', 5, 'r', 'Tensor'), ('input', 11, 'r', 'ValueInfo'),
+                           ('output', 12, 'r', 'ValueInfo'), ('value_info', 13, 'r', 'ValueInfo')]),
+                ('Model', [('graph', 7, 'o', 'Graph')])):
+            message = proto.message_type.add(name=name)
+            for fname, number, label, ftype in fields:
+                field = message.field.add(name=fname, number=number, label=F.LABEL_REPEATED if label == 'r' else F.LABEL_OPTIONAL)
+                if isinstance(ftype, str):
+                    field.type, field.type_name = F.TYPE_MESSAGE, '.octane_onnx.' + ftype
+                else:
+                    field.type = ftype
+                if fname == 'float_data':
+                    field.options.packed = True
+        pool = descriptor_pool.DescriptorPool()
+        pool.Add(proto)
+        _onnx_classes.append(message_factory.GetMessageClass(pool.FindMessageTypeByName('octane_onnx.Model')))
+    return _onnx_classes[0]
+
+
+def _half(tensor):
+    if tensor.data_type != _FLOAT:
+        return 0
+    if tensor.data_location == 1 or not (tensor.raw_data or len(tensor.float_data)):
+        raise ValueError('external or empty float tensor')
+    data = np.frombuffer(tensor.raw_data, '<f4') if tensor.raw_data else np.array(tensor.float_data, np.float32)
+    tensor.raw_data = data.astype('<f2').tobytes()
+    del tensor.float_data[:]
+    tensor.data_type = _FLOAT16
+    return 1
+
+
+def convert_fp16(src, dst):
+    """Write an FP16 copy of a single-input, single-output ONNX model. Float32 inputs and outputs are kept (a Cast at
+    each end), and so are Resize's roi/scales, which ONNX requires to be float32."""
+    model = _onnx_model_class()()
+    model.ParseFromString(Path(src).read_bytes())
+    g = model.graph
+    if len(g.input) != 1 or len(g.output) != 1 or len(g.value_info):
+        raise ValueError('unexpected model interface')
+    for n in g.node:
+        if n.op_type in ('Cast', 'CastLike', 'If', 'Loop', 'Scan') or any(a.name in ('value_float', 'value_floats') for a in n.attribute):
+            raise ValueError('unsupported node ' + n.op_type)
+    keep32 = {n.input[i] for n in g.node if n.op_type == 'Resize' for i in (1, 2) if i < len(n.input)}
+    for t in g.initializer:
+        if t.name not in keep32:
+            _half(t)
+    for n in g.node:
+        if n.op_type == 'Constant' and n.output[0] not in keep32:
+            for a in n.attribute:
+                if a.name == 'value' and a.HasField('t'):
+                    _half(a.t)
+    x, y = g.input[0].name, g.output[0].name
+    for n in g.node:
+        n.input[:] = [{x: x + '_fp16', y: y + '_fp16'}.get(v, v) for v in n.input]
+        n.output[:] = [y + '_fp16' if v == y else v for v in n.output]
+    nodes = list(g.node)
+    del g.node[:]
+    g.node.add(name='octane_fp16_in', op_type='Cast', input=[x], output=[x + '_fp16']).attribute.add(name='to', type=_ATTR_INT, i=_FLOAT16)
+    g.node.extend(nodes)
+    g.node.add(name='octane_fp16_out', op_type='Cast', input=[y + '_fp16'], output=[y]).attribute.add(name='to', type=_ATTR_INT, i=_FLOAT)
+    Path(dst).write_bytes(model.SerializeToString())
+
+
+def onnx_input_name(path):
+    model = _onnx_model_class()()
+    model.ParseFromString(Path(path).read_bytes())
+    return model.graph.input[0].name
+
+
+def fp16_model_path(model_id):
+    spec = MODELS[model_id]
+    return MODELS_DIR / f"{Path(spec['file']).stem}.{spec['sha256'][:12]}.fp16v{FP16_VERSION}.onnx"
+
+
+def ensure_fp16(model_id):
+    """The FP16 copy of an installed model, converted on first use (about a second)."""
+    path = fp16_model_path(model_id)
+    if not path.is_file():
+        tmp = path.with_suffix('.tmp')
+        try:
+            convert_fp16(model_path(model_id), tmp)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return path
+
+
 # ------------------------------------------------------------------ onnx runtime
 _sessions = {}
 _session_lock = threading.Lock()
@@ -268,13 +394,15 @@ def _make_session(model_id, device, dml_index):
     if use_dml:
         options.enable_mem_pattern = False  # required by DirectML
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        try:
-            session = ort.InferenceSession(str(model_path(model_id)), options,
-                                           providers=[('DmlExecutionProvider', {'device_id': int(dml_index or 0)}), 'CPUExecutionProvider'])
-            if 'DmlExecutionProvider' in session.get_providers():
-                return session, 'DirectML GPU %d' % int(dml_index or 0)
-        except Exception:
-            pass
+        # FP16 weights where the model allows it (faster on the GPU); FP32 if that fails for any reason.
+        for path, tag in ([(lambda: ensure_fp16(model_id), ' · FP16')] if MODELS[model_id].get('fp16') else []) + [(lambda: model_path(model_id), '')]:
+            try:
+                session = ort.InferenceSession(str(path()), options,
+                                               providers=[('DmlExecutionProvider', {'device_id': int(dml_index or 0)}), 'CPUExecutionProvider'])
+                if 'DmlExecutionProvider' in session.get_providers():
+                    return session, 'DirectML GPU %d%s' % (int(dml_index or 0), tag)
+            except Exception:
+                pass
     options = ort.SessionOptions()
     options.log_severity_level = 3
     return ort.InferenceSession(str(model_path(model_id)), options, providers=['CPUExecutionProvider']), 'CPU'
@@ -355,10 +483,12 @@ def _run_tile(session, name, img, y, x, th, tw):
     return np.clip(core, 0.0, 1.0)
 
 
-def super_resolve(img, model_id, out_scale, blend, job):
+def super_resolve(img, model_id, out_scale, blend, job, engine=None):
     """img: float32 sRGB [0,1] HxWx3. Returns float32 image scaled by out_scale (1, 2 or 4).
-    out_scale 1 with blend<1 mixes the neural result with the original (strength control)."""
-    session = get_session(model_id)
+    out_scale 1 with blend<1 mixes the neural result with the original (strength control).
+    engine: an open (session, label) to use instead of the model's DirectML/CPU session (e.g. TensorRT).
+    The next tile runs on a worker thread while this one is resized and stored, hiding the CPU work behind the GPU."""
+    session, job.provider = engine or (get_session(model_id), _provider_used.get(model_id, 'CPU'))
     name = session.get_inputs()[0].name
     h, w = img.shape[:2]
     oh, ow = round(h * out_scale), round(w * out_scale)
@@ -366,21 +496,28 @@ def super_resolve(img, model_id, out_scale, blend, job):
         raise AiError(f'The result would be {oh * ow / 1e6:.0f} megapixels (limit {MAX_OUTPUT_MP}). Use a smaller scale.')
     out = np.empty((oh, ow, 3), np.float32 if out_scale <= 1 else np.uint16)
     tiles = list(_tiles(h, w))
-    for i, (y, x, th, tw) in enumerate(tiles):
-        if job.cancel.is_set():
-            raise AiError('Cancelled')
-        core = _run_tile(session, name, img, y, x, th, tw)
-        ty0, tx0 = round(y * out_scale), round(x * out_scale)
-        ty1, tx1 = round((y + th) * out_scale), round((x + tw) * out_scale)
-        core = cv2.resize(core, (tx1 - tx0, ty1 - ty0), interpolation=cv2.INTER_AREA if out_scale < 4 else cv2.INTER_LINEAR)
-        if out_scale <= 1:
-            base = img[y:y + th, x:x + tw]
-            core = base + (core - base) * blend
-            out[y:y + th, x:x + tw] = core
-        else:
-            out[ty0:ty1, tx0:tx1] = (np.clip(core, 0, 1) * 65535 + 0.5).astype(np.uint16)
-        job.progress = (i + 1) / len(tiles)
-        job.message = f'Tile {i + 1} of {len(tiles)}'
+    pool = ThreadPoolExecutor(1, thread_name_prefix='ai-tile')
+    try:
+        pending = pool.submit(_run_tile, session, name, img, *tiles[0])
+        for i, (y, x, th, tw) in enumerate(tiles):
+            if job.cancel.is_set():
+                raise AiError('Cancelled')
+            core = pending.result()
+            if i + 1 < len(tiles):
+                pending = pool.submit(_run_tile, session, name, img, *tiles[i + 1])
+            ty0, tx0 = round(y * out_scale), round(x * out_scale)
+            ty1, tx1 = round((y + th) * out_scale), round((x + tw) * out_scale)
+            core = cv2.resize(core, (tx1 - tx0, ty1 - ty0), interpolation=cv2.INTER_AREA if out_scale < 4 else cv2.INTER_LINEAR)
+            if out_scale <= 1:
+                base = img[y:y + th, x:x + tw]
+                core = base + (core - base) * blend
+                out[y:y + th, x:x + tw] = core
+            else:
+                out[ty0:ty1, tx0:tx1] = (np.clip(core, 0, 1) * 65535 + 0.5).astype(np.uint16)
+            job.progress = (i + 1) / len(tiles)
+            job.message = f'Tile {i + 1} of {len(tiles)}'
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
     return out
 
 
@@ -605,21 +742,209 @@ _gpu_cache = []
 ENLARGE_BACKENDS = {}
 
 
-def register_enlarge_backend(name, label, run, available=lambda: True, note=''):
+def register_enlarge_backend(name, label, run, available=lambda: True, note='', visible=lambda: True):
     """run(srgb, scale, max_edge, job) -> enlarged sRGB float32 in [0, 1]. scale is 2 or 4; max_edge is the
-    long-edge limit in px (0 = none), so a backend can avoid computing pixels the limit will discard."""
-    ENLARGE_BACKENDS[name] = {'label': label, 'run': run, 'available': available, 'note': note}
+    long-edge limit in px (0 = none), so a backend can avoid computing pixels the limit will discard.
+    visible() False hides the backend from the menu (e.g. hardware this PC does not have)."""
+    ENLARGE_BACKENDS[name] = {'label': label, 'run': run, 'available': available, 'note': note, 'visible': visible}
 
 
-def _esrgan_enlarge(srgb, scale, max_edge, job):
+def _esrgan_enlarge(srgb, scale, max_edge, job, engine=None):
     h, w = srgb.shape[:2]
     if max_edge and max_edge <= max(h, w):
-        return super_resolve(srgb, 'enhance', 1, 1.0, job)  # no room to grow: enhance at 1x
-    return super_resolve(srgb, 'enhance', min(scale, max_edge / max(h, w)) if max_edge else scale, 1.0, job)
+        return super_resolve(srgb, 'enhance', 1, 1.0, job, engine)  # no room to grow: enhance at 1x
+    return super_resolve(srgb, 'enhance', min(scale, max_edge / max(h, w)) if max_edge else scale, 1.0, job, engine)
 
 
 register_enlarge_backend('realesrgan', 'Real-ESRGAN x4plus', _esrgan_enlarge, lambda: is_installed('enhance'),
-                         'ONNX on the GPU (DirectML)')
+                         'ONNX on the GPU (DirectML, FP16)')
+
+
+# ------------------------------------------------------------------ NVIDIA TensorRT for RTX (optional runtime)
+# NVIDIA's ONNX Runtime plugin (Apache-2.0) with the TensorRT for RTX runtime (NVIDIA licence), downloaded only when the
+# user asks, from NVIDIA's GitHub release, pinned by SHA-256. It plugs into the ONNX Runtime Octane already ships (no CUDA
+# install, no second runtime) and needs an RTX 30-series or newer GPU. The FP16 enlarge model is compiled for the GPU
+# on first use and saved as an EP-context model, so later sessions start in under a second.
+RTX_EP = 'NvTensorRTRTXExecutionProvider'
+_RTX_REL = 'v0.4.2'
+RUNTIMES = {
+    'tensorrt': dict(
+        title='NVIDIA TensorRT for RTX', name='TensorRT for RTX 1.6 (ONNX Runtime plugin 0.4.2)', folder='tensorrt-rtx-0.4.2',
+        url=f'https://github.com/NVIDIA/TensorRT-RTX-EP-ABI/releases/download/{_RTX_REL}/TensorRT-RTX-EP-ABI-{_RTX_REL}-cu13.zip',
+        bytes=104668430, sha256='1dbc8f927c63bb9d3b885f51f1e3786f78308a2de2a1965d42bbba03383d3b6a',
+        license='Apache-2.0 plugin · NVIDIA TensorRT for RTX licence',
+        files={'onnxruntime_providers_nv_tensorrt_rtx.dll': 2324080, 'tensorrt_rtx_1_6.dll': 229530736,
+               'tensorrt_onnxparser_rtx_1_6.dll': 2306672, 'tensorrt_plugins.dll': 48753264, 'LICENSE': 14101,
+               'ThirdPartyNotices.txt': 333797, 'TRT_RTX_Acknowledgements.txt': 107164, 'TRT_RTX_README.txt': 1484,
+               'Privacy.md': 1399},
+        about='Runs AI enlarge on NVIDIA RTX 30-series or newer GPUs with the same model and look. '
+              'Downloaded from NVIDIA\'s GitHub release.'),
+}
+_rtx = {'registered': False, 'dll_dir': None}
+
+
+def runtime_dir(runtime_id):
+    return RUNTIMES_DIR / RUNTIMES[runtime_id]['folder']
+
+
+def _removal_marker(runtime_id):
+    return RUNTIMES_DIR / (RUNTIMES[runtime_id]['folder'] + '.remove')
+
+
+def is_runtime_installed(runtime_id):
+    folder = runtime_dir(runtime_id)
+    try:
+        return not _removal_marker(runtime_id).exists() and all(
+            (folder / f).stat().st_size == size for f, size in RUNTIMES[runtime_id]['files'].items())
+    except OSError:
+        return False
+
+
+def _purge_removed_runtimes():
+    """A runtime removed while its DLLs were loaded is deleted on the next start."""
+    for runtime_id in RUNTIMES:
+        if _removal_marker(runtime_id).exists():
+            shutil.rmtree(runtime_dir(runtime_id), ignore_errors=True)
+            if not runtime_dir(runtime_id).exists():
+                _removal_marker(runtime_id).unlink(missing_ok=True)
+
+
+_purge_removed_runtimes()
+
+
+def nvidia_gpu():
+    return any('NVIDIA' in name.upper() for name in _gpu_cache)
+
+
+def install_runtime(runtime_id, job):
+    spec = RUNTIMES[runtime_id]
+    folder, archive = runtime_dir(runtime_id), RUNTIMES_DIR / (spec['folder'] + '.zip')
+    staging = RUNTIMES_DIR / (spec['folder'] + '.unpack')
+    if _removal_marker(runtime_id).exists():
+        raise AiError(f"{spec['title']} was removed while in use. Restart Octane, then install it again.")
+    if not is_runtime_installed(runtime_id):
+        RUNTIMES_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            _download(spec, archive, job)
+            job.message = f"Unpacking {spec['title']}…"
+            shutil.rmtree(staging, ignore_errors=True)
+            staging.mkdir()
+            with zipfile.ZipFile(archive) as z:
+                entries = {i.filename: i for i in z.infolist()}
+                for name, size in spec['files'].items():  # only the expected top-level files are written
+                    entry = entries.get(name)
+                    if entry is None or entry.file_size != size:
+                        raise AiError(f"{spec['title']} download has unexpected contents; nothing was installed.")
+                    with z.open(entry) as src, open(staging / name, 'wb') as out:
+                        shutil.copyfileobj(src, out, 1 << 20)
+            shutil.rmtree(folder, ignore_errors=True)
+            staging.replace(folder)
+        except (OSError, zipfile.BadZipFile) as e:
+            raise AiError(f"Could not install {spec['title']}: {e}")
+        finally:
+            archive.unlink(missing_ok=True)
+            shutil.rmtree(staging, ignore_errors=True)
+    if is_installed('enhance'):
+        try:
+            _rtx_engine(job)  # compile for this GPU now, so the first enlarge starts quickly and a problem shows here
+        except AiError as e:
+            raise AiError(f"{spec['title']} is installed but cannot run on this PC. {e} AI enlarge keeps using DirectML.")
+    return status()
+
+
+def remove_runtime(runtime_id):
+    """Callers hold _busy. The plugin pins its DLLs for the life of the process, so a runtime used this session is
+    deleted when Octane next starts."""
+    with _session_lock:
+        for key in [k for k in _sessions if k.endswith('@' + runtime_id)]:
+            _sessions.pop(key)
+            _provider_used.pop(key, None)
+        if _rtx['registered']:
+            try:
+                _ort().unregister_execution_provider_library(RTX_EP)
+            except Exception:
+                pass
+            _rtx['registered'] = False
+    shutil.rmtree(runtime_dir(runtime_id), ignore_errors=True)
+    if runtime_dir(runtime_id).exists():
+        RUNTIMES_DIR.mkdir(parents=True, exist_ok=True)
+        _removal_marker(runtime_id).touch()
+
+
+def _rtx_engine(job=None):
+    """(session, label) for the FP16 enlarge model on TensorRT for RTX, built once per process."""
+    key = 'enhance@tensorrt'
+    with _session_lock:
+        if key in _sessions:
+            return _sessions[key]
+        if not is_runtime_installed('tensorrt'):
+            raise AiError('NVIDIA TensorRT for RTX is not installed.')
+        ort, folder = _ort(), runtime_dir('tensorrt')
+        if not _rtx['registered']:
+            _rtx['dll_dir'] = _rtx['dll_dir'] or os.add_dll_directory(str(folder))  # tensorrt_rtx_*.dll next to the plugin
+            try:
+                ort.register_execution_provider_library(RTX_EP, str(folder / 'onnxruntime_providers_nv_tensorrt_rtx.dll'))
+            except Exception as e:
+                raise AiError(f'NVIDIA TensorRT for RTX could not load: {e}')
+            _rtx['registered'] = True
+        device = next((d for d in ort.get_ep_devices() if d.ep_name == RTX_EP), None)
+        if device is None:
+            raise AiError('NVIDIA TensorRT for RTX needs an RTX 30-series or newer GPU with a current driver.')
+        gpu = dict(device.device.metadata).get('Description') or 'NVIDIA GPU'
+        fp16 = ensure_fp16('enhance')
+        cache = folder / 'cache'
+        cache.mkdir(exist_ok=True)
+        ctx = cache / f"{fp16.stem}.{hashlib.sha256(gpu.encode()).hexdigest()[:8]}.ctx.onnx"
+        shape = '%s:1x3x%dx%d' % (onnx_input_name(fp16), TILE + 2 * PAD, TILE + 2 * PAD)  # Octane's one tile shape
+
+        def options(compile_to=None):
+            o = ort.SessionOptions()
+            o.log_severity_level = 3
+            o.add_provider_for_devices([device], {'nv_runtime_cache_path': str(cache), 'nv_profile_min_shapes': shape,
+                                                  'nv_profile_opt_shapes': shape, 'nv_profile_max_shapes': shape})
+            if compile_to:
+                o.add_session_config_entry('ep.context_enable', '1')
+                o.add_session_config_entry('ep.context_embed_mode', '1')
+                o.add_session_config_entry('ep.context_file_path', str(compile_to))
+            return o
+        session = None
+        if ctx.is_file():
+            try:
+                session = ort.InferenceSession(str(ctx), sess_options=options())
+            except Exception:
+                ctx.unlink(missing_ok=True)  # e.g. after a driver or runtime change: compile again
+        if session is None:
+            if job:
+                job.message = 'Preparing NVIDIA TensorRT for this GPU (first use only)…'
+            tmp = ctx.with_name(ctx.stem + '.tmp.onnx')
+            try:
+                session = ort.InferenceSession(str(fp16), sess_options=options(tmp))
+                tmp.replace(ctx)
+            except OSError:
+                pass  # works without the saved engine; the next start compiles again
+            except Exception as e:
+                raise AiError(f'NVIDIA TensorRT for RTX could not prepare the model: {e}')
+            finally:
+                tmp.unlink(missing_ok=True)
+        _sessions[key] = (session, 'NVIDIA TensorRT · ' + gpu)
+        _provider_used[key] = _sessions[key][1]
+        return _sessions[key]
+
+
+def _rtx_enlarge(srgb, scale, max_edge, job):
+    try:
+        engine = _rtx_engine(job)
+    except Exception as e:  # DirectML is the fallback
+        out = _esrgan_enlarge(srgb, scale, max_edge, job)
+        job.provider += f' (TensorRT unavailable: {e})'
+        return out
+    return _esrgan_enlarge(srgb, scale, max_edge, job, engine)
+
+
+register_enlarge_backend('realesrgan-tensorrt', 'Real-ESRGAN x4plus · NVIDIA TensorRT', _rtx_enlarge,
+                         lambda: is_installed('enhance') and is_runtime_installed('tensorrt'),
+                         'FP16 on NVIDIA TensorRT for RTX (RTX 30-series or newer); falls back to DirectML',
+                         visible=lambda: nvidia_gpu() or is_runtime_installed('tensorrt'))
 
 
 def status():
@@ -637,8 +962,11 @@ def status():
     return {'runtime': bool(providers), 'directml': 'DmlExecutionProvider' in providers, 'device': s['device'],
             'dmlDevice': s['dmlDevice'], 'calibration': s['calibration'], 'gpus': list(_gpu_cache), 'active': active,
             'models': models, 'folder': str(MODELS_DIR), 'ready': all(is_installed(m) for m in MODELS),
+            'runtimes': {k: {**{f: r[f] for f in ('title', 'name', 'license', 'about', 'bytes')},
+                             'installed': is_runtime_installed(k), 'removing': _removal_marker(k).exists(),
+                             'supported': nvidia_gpu()} for k, r in RUNTIMES.items()},
             'enlargeBackends': [{'name': k, 'label': b['label'], 'note': b['note'], 'available': bool(b['available']())}
-                                for k, b in ENLARGE_BACKENDS.items()]}
+                                for k, b in ENLARGE_BACKENDS.items() if b['visible']()]}
 
 
 # ------------------------------------------------------------------ applying a tool to a photo
@@ -709,4 +1037,4 @@ def apply_op(eng, photo_dir, original, op, params, mask_png, job):
     job.message = 'Saving result…'
     new_w, new_h = engine.write_base(photo_dir, out)
     return {'op': op, 'width': new_w, 'height': new_h, 'originalWidth': w, 'originalHeight': h,
-            'provider': next(iter(_provider_used.values()), 'CPU')}
+            'provider': getattr(job, 'provider', None) or next(iter(_provider_used.values()), 'CPU')}

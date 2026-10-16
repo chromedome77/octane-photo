@@ -512,7 +512,13 @@ class Handler(BaseHTTPRequestHandler):
         action=parsed.path[len('/api/ai/'):];query={k:v[0] for k,v in parse_qs(parsed.query).items()}
         try:
             if action=='install':
-                ids=self.read_json().get('models') or list(ai.MODELS)
+                body=self.read_json()
+                if 'runtime' in body:  # optional GPU engine (NVIDIA TensorRT for RTX)
+                    rid=body['runtime']
+                    if rid not in ai.RUNTIMES:raise ValueError('Unknown runtime')
+                    job=ai.start_job('install','Setting up '+ai.RUNTIMES[rid]['title'],lambda j:ai.install_runtime(rid,j))
+                    return self.send(job.public())
+                ids=body.get('models') or list(ai.MODELS)
                 if not isinstance(ids,list) or any(m not in ai.MODELS for m in ids):raise ValueError('Unknown model')
                 job=ai.start_job('install','Setting up AI models',lambda j:ai.install_models(ids,j))
                 return self.send(job.public())
@@ -527,10 +533,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send({'cancelled':ai.cancel_job(self.read_json().get('id',''))})
             if action=='remove-model':
                 model=self.read_json().get('model')
+                if model in ai.RUNTIMES:
+                    with ai._busy:ai.remove_runtime(model)
+                    return self.send(ai.status())
                 if model not in ai.MODELS:raise ValueError('Unknown model')
                 with ai._busy:
                     ai._sessions.clear()
-                    ai.model_path(model).unlink(missing_ok=True)
+                    ai.remove_model(model)
                 return self.send(ai.status())
             if action=='revert':
                 p=asset_path(self.read_json()['id'])
