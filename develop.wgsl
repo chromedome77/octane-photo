@@ -103,6 +103,7 @@ const FLAG_RANGE_MASK: u32 = 4u;
 const FLAG_SKIN_MASK: u32 = 8u;
 const FLAG_DITHER: u32 = 16u;
 const FLAG_SCOPE_SCENE: u32 = 32u;
+const FLAG_ZONES: u32 = 64u;  // preview only: Zone System map (B&W mode)
 
 struct Frame {
   a: vec4<f32>,  // full image width, height (px); tile offset x, y
@@ -110,7 +111,7 @@ struct Frame {
   c: vec4<u32>,  // probe x, y; flags; source height
   d: vec4<u32>,  // scope sample grid width, height; source margin around the tile; source width
   e: vec4<f32>,  // scene airlight rgb; 1 when the detail layers are present
-  f: vec4<f32>,  // base pixels per full-resolution pixel (sharpening radius); unused
+  f: vec4<f32>,  // base pixels per full-resolution pixel (sharpening radius); Zone System zone to highlight + 1 (0 = none); unused
 };
 
 @group(0) @binding(0) var<uniform> P: array<vec4<f32>, 64>;
@@ -550,10 +551,28 @@ fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>) -> Dev {
   return o;
 }
 
+// Zone System zone (0..10) of a display value: eleven equal steps of CIE L*, so Zone V is middle grey
+// (18 % reflectance, L* 50), Zone 0 the deepest black and Zone X paper white.
+fn zone_of(d: vec3<f32>) -> f32 {
+  let y = max(dot(lum_out(), dec3(d)), 0.0);
+  let lstar = select(y * 903.3, 116.0 * pow(y, 1.0 / 3.0) - 16.0, y > 0.008856);
+  return clamp(floor(lstar / 10.0 + 0.5), 0.0, 10.0);
+}
+fn zone_grey(z: f32) -> f32 {
+  let l = z * 10.0;
+  return srgb_enc(select(l / 903.3, pow((l + 16.0) / 116.0, 3.0), l > 8.0));
+}
+
 // Preview overlays and output dither.
 fn finish(dv: Dev, gpos: vec2<f32>) -> vec3<f32> {
   var o = dv.disp;
   let flags = F.c.z;
+  let hover = F.f.y - 1.0;
+  if ((flags & FLAG_ZONES) != 0u || hover >= 0.0) {
+    let z = zone_of(o);
+    if ((flags & FLAG_ZONES) != 0u) { o = vec3<f32>(zone_grey(z)); }
+    if (hover >= 0.0 && abs(z - hover) < 0.5) { o = mix(o, vec3<f32>(0.886, 0.271, 0.235), 0.72); }
+  }
   if ((flags & FLAG_RANGE_MASK) != 0u) { o = mix(vec3<f32>(dot(LUM709, o) * 0.3), o, dv.wrange); }
   if ((flags & FLAG_SKIN_MASK) != 0u) { o = mix(vec3<f32>(dot(LUM709, o) * 0.3), o, dv.wskin); }
   if ((flags & FLAG_GAMUT) != 0u && dv.gamut > 0.5) { o = mix(o, vec3<f32>(0.85, 0.2, 0.95), 0.75); }

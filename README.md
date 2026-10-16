@@ -288,6 +288,41 @@ Lightroom-style user presets live in Inspector → Photo → **My Presets**, rig
 - **Storage:** presets are JSON files in `<library>\presets\` (`presets.py`), so they travel with the library.
 - **One photo to another without saving:** right-click → Copy edit style / Paste edit style.
 
+## Black & white mode
+
+**B&W** in the top bar (or **V**) switches the editor into a black & white workspace. Every photo you open on the
+Photo page becomes black & white: one undoable edit, using the photo's own mix if it had one, else the last mix you
+set. Untick *Convert to black & white* to keep a photo in colour for the rest of the session. Switching the mode off
+changes no photo.
+
+In the mode:
+- **Inspector:** Black & White, Toning and Zone System sit at the top of the Photo tab. Colour-only tools that do
+  nothing to a grey image (Vibrance, Saturation, Color Mixer, Point Color, Skin Tone, Color Grading, Color Boost,
+  Global Hue, the gamut warning) are hidden. White balance and Calibration stay, because they act like filters before
+  the conversion. Media Pool thumbnails show in grey.
+- **Filters:** one click sets the 8-band mix like a glass filter on the lens: Neutral, Red (dark skies), Orange,
+  Yellow, Green (light foliage), Blue, Portrait (lighter skin) and Infrared (glowing foliage, near-black skies). The
+  mix sliders fine-tune it.
+- **Toning:** Selenium, Sepia, Gold (blue-black), Platinum / palladium, Cyanotype, Split (selenium shadows, sepia
+  highlights), Warm paper and Cool paper, with a Strength slider and shadow / highlight / overall hue and amount. They
+  are Color Grading settings, so presets, undo and export carry them.
+- **Zone System:** Ansel Adams' zones 0–X as eleven equal steps of CIE L*, with Zone V as middle grey (18 %).
+  - *Show zone map* (**Z**) posterises the viewer into the zones (a preview-only flag in `develop.wgsl`).
+  - Hovering a zone on the scale lights up its pixels in the photo; a click pins it.
+  - With Scopes open, the scale shows the share of the photo in each zone, the histogram becomes a luminance histogram
+    banded by zone, and the cursor readout names the zone and L*.
+- **Film grain:** Effects → Grain has a *Film Stock* menu (Pan F 50, Acros 100, T-Max 100, FP4 125, HP5 400, Tri-X
+  400, Delta 3200) that sets amount, size and roughness by eye. It works in colour too.
+- **Looks** keep the photo black & white, and their thumbnails render with its mix.
+
+**Grayscale export:** for a black & white photo, the 16-bit PNG export can be saved as a one-channel 16-bit grayscale
+PNG (*Grayscale file for black & white photos*, on by default).
+- `mono.py` checks that the render is neutral, then writes one grey channel with an ICC v4 Gray profile (sRGB tone
+  curve, so the greys match the colour file exactly).
+- One grey channel can't pick up a colour cast in a viewer, print driver or lab, and the file is about half the size
+  (39 MB instead of 75 MB at 24 MP).
+- A toned photo isn't neutral, so it keeps its colour channels and the Export drawer says so.
+
 ## Upload to iCloud
 
 **Quick Windows 11 iCloud Uploader** (`tools\icloud-uploader\`) is a small separate tool, not part of the editor. It
@@ -336,7 +371,8 @@ ColorChecker solver · `gpu_engine.py` export renderer · `develop.wgsl` the col
 scanner · `ai.py` neural tools · `Octane.html` editor · `gpu-preview.html` WebGPU runtime · `pro-ui.html` interface
 shell · `profile-ui.html` Camera Profile tool, chart grid and Output Check · `display_color.py` ICC profiles, export
 tagging and output check · `advisor.py` optional AI suggestions (local Ollama or Codex) · `presets.py` user presets ·
-`ai-ui.html`, `app-ui.html` panels · `tools\icloud-uploader\` the separate iCloud Photos upload tool.
+`mono.py` grayscale export for black & white photos · `ai-ui.html`, `app-ui.html` panels · `tools\icloud-uploader\` the
+separate iCloud Photos upload tool.
 
 ## Verified (2026-10-16)
 
@@ -356,5 +392,12 @@ so real-chart accuracy is untested.
 Lightroom tools and Resolve layout: every new control renders through both runners; preview/export parity checked
 with sharpening, texture, clarity, dehaze, vignette, calibration, parametric and luma curves on (±1 level). Sharpening
 changes no longer refetch the base (about 4 ms per redraw). A UI audit found no clipped text or oversized controls.
+Black & white mode:
+- DSC04086.ARW went through the real engine and shader with every filter and toner. Untoned B&W exported as a
+  16-bit one-channel PNG with the Gray profile, with values identical to the RGB export. Sepia and colour stayed RGB.
+- LittleCMS maps the Gray profile to sRGB with zero difference.
+- In the WebView2 window (scratch library), driven over CDP, these all worked: auto-conversion on open, the
+  per-photo opt-out, mode off and on, the zone map, hover highlight, zone histogram and readout, toner Strength, film
+  stocks, and Looks and Reset keeping the photo's own mix.
 Not exercised: USB camera import, drag-and-drop from Explorer, the Save dialog on export, other camera brands.
 Existing edits load unchanged, but photos render differently than before (AgX tone mapping, Oklab colour tools).

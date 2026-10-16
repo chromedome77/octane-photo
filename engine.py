@@ -1116,7 +1116,17 @@ class Engine:
             raise EngineError(str(e))
         del img
         if sixteen:
-            self._write(out, '.png', (disp * 65535.0 + 0.5).astype(np.uint16), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            gray = None
+            if req.get('gray') and action == 'render':
+                # Black & white export: an untoned render becomes a one-channel grayscale PNG (mono.py).
+                from mono import neutral_gray, write_gray_png16
+                gray = neutral_gray(disp)
+                result['grayscale'] = gray is not None
+            if gray is not None:
+                write_gray_png16(out, gray)
+                del gray
+            else:
+                self._write(out, '.png', (disp * 65535.0 + 0.5).astype(np.uint16), [cv2.IMWRITE_PNG_COMPRESSION, 1])
             disp8 = None
         else:
             disp8 = (disp * 255.0 + 0.5).astype(np.uint8)
@@ -1126,7 +1136,7 @@ class Engine:
                 self._write(out, '.jpg', disp8, [cv2.IMWRITE_JPEG_QUALITY, 94])
             else:
                 self._write(out, '.png', disp8, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if limit == 0 and action in ('render', 'compactHEIF'):
+        if limit == 0 and action in ('render', 'compactHEIF') and not result.get('grayscale'):
             self._tag_space(out, space)
         result['colorSpace'] = space
         if action == 'preview' or limit == 1600:

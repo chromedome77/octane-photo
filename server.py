@@ -196,9 +196,9 @@ def make_version(p,meta,edit):
 INTERACTIVE_WORKER=RawWorker(2048)
 BACKGROUND_WORKER=RawWorker(512)
 
-def render(original,recipe,output,limit,action='render',background=False,space='srgb'):
+def render(original,recipe,output,limit,action='render',background=False,space='srgb',gray=False):
     worker=BACKGROUND_WORKER if background else INTERACTIVE_WORKER
-    return worker.request(dict(input=str(original),output=str(output),recipe=recipe,limit=limit,action=action,space=space))
+    return worker.request(dict(input=str(original),output=str(output),recipe=recipe,limit=limit,action=action,space=space,gray=gray))
 
 class Handler(BaseHTTPRequestHandler):
     server_version='OctaneLocal/2'
@@ -336,6 +336,7 @@ class Handler(BaseHTTPRequestHandler):
                 if format not in ('png','compactHEIF'):raise ValueError('Invalid export format')
                 space=req.get('space','srgb')
                 if space not in ('srgb','p3'):raise ValueError('Invalid export colour space')
+                gray=req.get('gray') is True and format=='png'  # untoned B&W -> one-channel grayscale PNG (mono.py)
                 extension='heic' if format=='compactHEIF' else 'png'
                 filename=req.get('filename','Turbo-photo.'+extension)
                 if not isinstance(filename,str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,150}\.'+extension,filename):
@@ -343,14 +344,14 @@ class Handler(BaseHTTPRequestHandler):
                 folder=Path(tempfile.mkdtemp(prefix='octane-export-'))
                 try:
                     output=folder/('photo.'+extension)
-                    render(p/meta['original'],recipe,output,0,action='compactHEIF' if format=='compactHEIF' else 'render',background=True,space=space)
+                    result=render(p/meta['original'],recipe,output,0,action='compactHEIF' if format=='compactHEIF' else 'render',background=True,space=space,gray=gray)
                     ticket=secrets.token_urlsafe(32)
                     with LOCK:
                         expired=[key for key,item in EXPORTS.items() if item[2]<time.time()]
                         for key in expired:
                             shutil.rmtree(EXPORTS.pop(key)[1],ignore_errors=True)
                         EXPORTS[ticket]=(output,folder,time.time()+300,filename)
-                    return self.send({'url':'/api/export/'+ticket,'bytes':output.stat().st_size})
+                    return self.send({'url':'/api/export/'+ticket,'bytes':output.stat().st_size,'grayscale':bool(result.get('grayscale'))})
                 except BaseException:
                     shutil.rmtree(folder,ignore_errors=True)
                     raise

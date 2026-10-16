@@ -342,12 +342,30 @@ body.pro.fs.fs-panel .sec,body.pro.fs.fs-panel .sec-head,body.pro.fs.fs-panel .i
 body.pro.critical{--acrylic:#2a2a2a;--acrylic-blur:none;--viewer:#777777}
 body.pro.critical *{backdrop-filter:none!important}
 body.pro.critical .infobar,body.pro.critical .viewer-tools{background:#2a2a2a}
+
+/* Black & white mode (V): monochrome tools up front, colour-only tools hidden */
+body.pro.bw-mode .sec[data-sec=mixer],body.pro.bw-mode .sec[data-sec=pointColor],body.pro.bw-mode .sec[data-sec=grading],body.pro.bw-mode .sec[data-sec=skin],
+body.pro:not(.bw-mode) .sec[data-sec=toning],body.pro:not(.bw-mode) .sec[data-sec=zones]{display:none}
+body.pro.bw-mode .row[data-key=vibrance],body.pro.bw-mode .row[data-key=saturation],body.pro.bw-mode .row[data-key=colorBoost],body.pro.bw-mode .row[data-key=hue],
+body.pro.bw-mode .scope-opts label:has(#gamutWarn){display:none}
+body.pro.bw-mode .thumb-card img{filter:grayscale(1)}
+.bw-filters{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;padding:2px 0 6px}
+.bw-filters button{height:24px;min-height:24px;padding:0 4px;font-size:11px;display:flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap;overflow:hidden}
+.bw-filters button i{flex:none;width:8px;height:8px;border-radius:50%;background:var(--f)}
+.bw-filters button[aria-pressed=true]{border-color:var(--sel);color:#fff}
+.zone-scale{display:grid;grid-template-columns:repeat(11,minmax(0,1fr));gap:2px;margin:6px 0 4px}
+.zone-scale button{height:36px;min-height:36px;padding:0!important;border:1px solid #000!important;border-radius:2px;background:var(--z)!important;color:var(--zt)!important;font:600 10px var(--font-ui);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-width:0}
+.zone-scale button:hover,.zone-scale button[aria-pressed=true]{outline:1px solid var(--accent);outline-offset:1px}
+.zone-scale small{font-weight:400;font-size:9px;opacity:.85;min-height:11px}
+body.pro #exportGrayRow{display:flex;align-items:center;gap:7px}
+body.pro #exportGrayRow[hidden]{display:none}
 </style>
 
 <template id="proIcons">
 <svg data-icon="pool" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="7" height="6" rx="1"/><rect x="13.5" y="4.5" width="7" height="6" rx="1"/><rect x="3.5" y="13.5" width="7" height="6" rx="1"/><rect x="13.5" y="13.5" width="7" height="6" rx="1"/></svg>
 <svg data-icon="effects" viewBox="0 0 24 24"><path d="M11 3.5l1.9 5.3 5.3 1.9-5.3 1.9L11 17.9l-1.9-5.3-5.3-1.9 5.3-1.9z"/><path d="M18 14.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></svg>
 <svg data-icon="album" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="1.5"/><path d="M3.5 15l4.5-4 4 3.5 3-2.5 5.5 4.5"/><circle cx="15.5" cy="9" r="1.4"/></svg>
+<svg data-icon="mono" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" stroke="none"/></svg>
 <svg data-icon="export" viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M5 14v5.5h14V14"/></svg>
 <svg data-icon="meta" viewBox="0 0 24 24"><rect x="4.5" y="3.5" width="15" height="17" rx="1.5"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
 <svg data-icon="inspector" viewBox="0 0 24 24"><path d="M5 6h9M5 12h6M5 18h11"/><circle cx="17" cy="6" r="2"/><circle cx="14" cy="12" r="2"/><circle cx="19" cy="18" r="2"/></svg>
@@ -385,6 +403,7 @@ body.classList.add('pro');
 const header=document.querySelector('header.topbar');
 const tbBtn=(id,ic,label,title)=>el('button',{type:'button',class:'tb-btn',id,title:title||label,'aria-pressed':'false'},icon(ic),label?document.createTextNode(label):null);
 const poolBtn=tbBtn('poolToggle','pool','Media Pool'),fxBtn=tbBtn('fxToggle','effects','Effects','Looks library (L)'),albumBtn=tbBtn('albumToggle','album','Photo Album','Photo Album (G)');
+const bwBtn=tbBtn('bwModeToggle','mono','B&W','Black & white mode (V)');
 const title=el('div',{class:'tb-title',text:'Octane'});
 const metaBtn=tbBtn('metaToggle','meta','Metadata'),inspBtn=tbBtn('inspToggle','inspector','Inspector');
 const exportBtn=$('export');exportBtn.className='tb-btn';exportBtn.replaceChildren(icon('export'),document.createTextNode('Quick Export'));
@@ -393,7 +412,7 @@ const importBtn=$('import');importBtn.className='tb-btn';importBtn.replaceChildr
 const usbBtn=$('cameraImport');usbBtn.className='tb-btn';usbBtn.replaceChildren(icon('usb'),document.createTextNode('USB'));
 const aiBtn=$('aiBtn');if(aiBtn)aiBtn.classList.add('tb-btn');
 header.replaceChildren(
-  el('div',{class:'tb-group'},poolBtn,fxBtn,albumBtn),
+  el('div',{class:'tb-group'},poolBtn,fxBtn,albumBtn,el('span',{class:'tb-sep'}),bwBtn),
   title,
   el('div',{class:'tb-group right'},$('undoEdit'),$('redoEdit'),el('span',{class:'tb-sep'}),$('paletteOpen'),$('criticalToggle'),el('span',{class:'tb-sep'}),importBtn,usbBtn,aiBtn,el('span',{class:'tb-sep'}),exportBtn,metaBtn,inspBtn),
   $('file'));
@@ -466,7 +485,7 @@ function sliderRow(key,label,opts={}){
   if(opts.hue)input.classList.add('hue-track');
   const box=el('input',{class:'vbox',type:'text',inputmode:'decimal','aria-label':label+' value'});
   const reset=el('button',{type:'button',class:'reset-btn',title:'Reset '+label},icon('reset'));
-  const row=el('div',{class:'row'},el('span',{class:'row-label',text:label,title:label}),input,box,reset);
+  const row=el('div',{class:'row','data-key':key},el('span',{class:'row-label',text:label,title:label}),input,box,reset);
   const r={key,input:real,box,mirror,row};
   const apply=v=>{real.value=Math.min(+real.max,Math.max(+real.min,v));real.dispatchEvent(new Event('input'));real.dispatchEvent(new Event('change'));syncAll(key)};
   box.addEventListener('change',()=>{const v=parseFloat(box.value);if(isFinite(v))apply(v);else syncRow(r)});
@@ -749,16 +768,105 @@ section({id:'skin',tab:'photo',title:'Skin Tone',keys:['skinHueU','skinSatU','sk
     pickerRow('skinHue','Pick skin','skinMask'),sliderRow('skinHue','Skin Hue',{hue:true}),sliderRow('skinWidth','Range Width'),
     note('Evens out skin: hue toward the range centre, saturation and luminance toward the local average, only inside the skin range.'));
 }});
-section({id:'bw',tab:'photo',title:'Black & White',keys:['bwMix'],collapsed:true,build(b,s){
+// ---------------------------------------------------------------- black & white: filters and mix, toning, zones
+// Lens filters as Black & White mix settings, in BANDS order (red, orange, yellow, green, aqua, blue, purple, magenta).
+const ZERO8=[0,0,0,0,0,0,0,0];
+const BW_FILTERS=[
+  ['Neutral','#9a9a9a',ZERO8,'No filter: plain luminance'],
+  ['Red','#e2453c',[60,45,20,-20,-40,-60,-30,30],'Red filter: dramatic dark skies, light skin and brick'],
+  ['Orange','#e8873a',[45,40,25,-10,-30,-45,-20,20],'Orange filter: darker skies, smooth skin'],
+  ['Yellow','#e3c23c',[20,25,30,0,-15,-30,-15,5],'Yellow filter: a little more sky contrast, natural tones'],
+  ['Green','#4caf50',[-25,-10,20,45,25,-15,-20,-25],'Green filter: lighter foliage, darker lips and skin'],
+  ['Blue','#3d7be0',[-40,-35,-30,-10,30,50,30,-10],'Blue filter: more atmosphere and haze, dark reds'],
+  ['Portrait','#e0a080',[20,30,10,0,0,-10,0,10],'Portrait: lighter, smoother skin'],
+  ['Infrared','#b04ad0',[40,30,50,100,40,-80,-40,20],'Infrared look: glowing foliage, near-black skies']];
+// B&W mode state (the mode itself is further down, next to the keyboard).
+let bwMode=false,zoneMapOn=false,zoneLock=0;
+const bwDeclined=new Set(),bwMemo=new Map();  // photos kept in colour in B&W mode; each photo's last mix
+const isMono=e=>(e?.bwMix||[]).length===8;
+const sameMix=(a,b)=>a.length===8&&a.every((v,i)=>v===b[i]);
+const bwSec=section({id:'bw',tab:'photo',title:'Black & White',keys:['bwMix'],collapsed:true,build(b,s){
   const on=el('input',{type:'checkbox',id:'bwOn'});
-  b.append(checkRow('',on,'Convert to black & white'));
+  const filters=el('div',{class:'bw-filters',role:'group','aria-label':'Lens filter'});
+  const setMix=(mix,settle)=>{if(!current)return;current.edit.bwMix=mix.map(v=>Math.max(-100,Math.min(100,Math.round(v))));store.set('bwLastMix',current.edit.bwMix);bwMemo.set(current.id,[...current.edit.bwMix]);bwDeclined.delete(current.id);s.sync(current.edit);afterEdit(settle)};
+  s.filters=BW_FILTERS.map(([name,color,mix,tip])=>{const btn=el('button',{type:'button','aria-pressed':'false',title:tip,style:'--f:'+color},el('i'),document.createTextNode(name));btn.onclick=()=>setMix(mix,true);filters.append(btn);return {mix,btn}});
+  b.append(checkRow('',on,'Convert to black & white'),sub('Filter'),filters,sub('Mix'));
   s.rows=BANDS.map(([name],i)=>{const input=el('input',{type:'range',min:'-100',max:'100',step:'1',value:'0'}),box=el('input',{class:'vbox',type:'text',value:'0'});
-    const set=v=>{if(!current)return;const mix=(current.edit.bwMix||[]).length===8?[...current.edit.bwMix]:new Array(8).fill(0);mix[i]=Math.round(v);current.edit.bwMix=mix;input.value=mix[i];box.value=mix[i];on.checked=true;afterEdit()};
+    const set=v=>{if(!current)return;const mix=isMono(current.edit)?[...current.edit.bwMix]:[...ZERO8];mix[i]=v;setMix(mix,false)};
     input.addEventListener('pointerdown',()=>interacting=true);input.addEventListener('change',settleInteraction);input.addEventListener('input',()=>set(+input.value));box.addEventListener('change',()=>{const v=parseFloat(box.value);if(isFinite(v)){set(v);settleInteraction()}});
     b.append(el('div',{class:'row'},el('span',{class:'row-label',text:name}),input,box,el('span')));return {input,box}});
-  on.onchange=()=>{if(!current)return;current.edit.bwMix=on.checked?new Array(8).fill(0):[];afterEdit(true)};
-  s.sync=e=>{const m=(e.bwMix||[]).length===8;on.checked=m;s.rows.forEach((r,i)=>{r.input.value=m?e.bwMix[i]:0;r.box.value=r.input.value})};
-  s.controls=blocked=>{on.disabled=blocked;s.rows.forEach(r=>{r.input.disabled=blocked;r.box.disabled=blocked})};
+  b.append(note('Each slider lightens (+) or darkens (−) that colour in the grey image, like a coloured filter on the lens. White balance and Calibration change the conversion too.'));
+  on.onchange=()=>{if(!current)return;if(on.checked){bwDeclined.delete(current.id);current.edit.bwMix=[...(bwMemo.get(current.id)||store.get('bwLastMix',ZERO8))]}else{bwDeclined.add(current.id);current.edit.bwMix=[]}afterEdit(true);s.sync(current.edit)};
+  s.sync=e=>{const m=isMono(e);on.checked=m;s.rows.forEach((r,i)=>{r.input.value=m?e.bwMix[i]:0;r.box.value=r.input.value});s.filters.forEach(f=>f.btn.setAttribute('aria-pressed',String(m&&sameMix(e.bwMix,f.mix))))};
+  s.controls=blocked=>{on.disabled=blocked;s.filters.forEach(f=>f.btn.disabled=blocked);s.rows.forEach(r=>{r.input.disabled=blocked;r.box.disabled=blocked})};
+}});
+// The section switch also counts: switched off in B&W mode, the photo stays in colour.
+bwSec.toggleEl?.addEventListener('click',()=>{if(!current)return;if(isMono(current.edit))bwDeclined.delete(current.id);else bwDeclined.add(current.id)});
+
+// Darkroom toners as Color Grading settings on the grey image (hues are the wheels' HSV degrees; Strength scales the
+// amounts). Selenium cools and deepens the shadows, sepia warms highlights and mids first, gold gives blue-black,
+// platinum / palladium a warm neutral, cyanotype Prussian blue.
+const TONE_KEYS=['shadowHue','shadowColor','midHue','midColor','highlightHue','highlightColor','globalHue','globalColor','gradeBalance'];
+const TONE_AMOUNTS=['shadowColor','midColor','highlightColor','globalColor'];
+const TONERS=[
+  ['selenium','Selenium',{shadowHue:325,shadowColor:22,globalHue:310,globalColor:5,gradeBalance:-10}],
+  ['sepia','Sepia',{shadowHue:30,shadowColor:24,highlightHue:38,highlightColor:34,globalHue:35,globalColor:14,gradeBalance:10}],
+  ['gold','Gold (blue-black)',{shadowHue:215,shadowColor:22,highlightHue:205,highlightColor:8,globalHue:210,globalColor:6}],
+  ['platinum','Platinum / palladium',{shadowHue:28,shadowColor:18,highlightHue:45,highlightColor:14,globalHue:35,globalColor:8}],
+  ['cyanotype','Cyanotype',{shadowHue:212,shadowColor:60,highlightHue:200,highlightColor:40,globalHue:205,globalColor:45}],
+  ['split','Split: selenium + sepia',{shadowHue:325,shadowColor:22,highlightHue:38,highlightColor:32}],
+  ['warm','Warm paper',{highlightHue:42,highlightColor:12,globalHue:40,globalColor:6}],
+  ['cool','Cool paper',{highlightHue:210,highlightColor:10,globalHue:215,globalColor:5}]];
+function tonerValues(t,k){const d=defaults(),out={};for(const key of TONE_KEYS){let v=t[key]??d[key];if(TONE_AMOUNTS.includes(key))v=Math.max(0,Math.min(100,Math.round(v*k)));out[key]=v}return out}
+// [toner id, strength] the settings match: 'none' when nothing is toned, 'custom' when no toner fits.
+function matchToner(e){
+  if(TONE_AMOUNTS.every(k=>!(e[k]||0)))return ['none',1];
+  for(const [id,,t] of TONERS){
+    const ref=TONE_AMOUNTS.reduce((a,k)=>(t[k]||0)>(t[a]||0)?k:a),k=(e[ref]||0)/t[ref];if(!(k>0))continue;
+    const v=tonerValues(t,k);
+    if(TONE_KEYS.every(key=>TONE_AMOUNTS.includes(key)?Math.abs((e[key]||0)-v[key])<=1:key.endsWith('Hue')?!v[key.replace('Hue','Color')]||Math.round(e[key]||0)===v[key]:(e[key]??0)===v[key]))return [id,k];
+  }
+  return ['custom',1];
+}
+section({id:'toning',tab:'photo',title:'Toning',keys:TONE_KEYS,build(b,s){
+  const sel=el('select',{'aria-label':'Toner'},el('option',{value:'none',text:'None'}),...TONERS.map(([id,name])=>el('option',{value:id,text:name})),el('option',{value:'custom',text:'Custom',disabled:true}));
+  const str=el('input',{type:'range',min:'0',max:'200',step:'1',value:'100'}),strBox=el('input',{class:'vbox',type:'text',value:'100','aria-label':'Strength value'});
+  const apply=settle=>{if(!current)return;const t=TONERS.find(x=>x[0]===sel.value);Object.assign(current.edit,tonerValues(t?t[2]:{},+str.value/100));s.last={photo:current.id,id:sel.value,v:+str.value};values();afterEdit(settle)};
+  sel.onchange=()=>{if(sel.value==='custom')return;if(+str.value===0)str.value=100;apply(true)};
+  str.addEventListener('pointerdown',()=>interacting=true);str.addEventListener('input',()=>{strBox.value=str.value;apply(false)});str.addEventListener('change',settleInteraction);
+  strBox.addEventListener('change',()=>{const v=parseFloat(strBox.value);if(isFinite(v)){str.value=Math.max(0,Math.min(200,v));apply(true)}strBox.value=str.value});
+  b.append(selectRow('Toner',sel),el('div',{class:'row'},el('span',{class:'row-label',text:'Strength %'}),str,strBox,el('span')),divider(),
+    sub('Shadows'),sliderRow('shadowHue','Hue',{hue:true}),sliderRow('shadowColor','Amount'),
+    sub('Highlights'),sliderRow('highlightHue','Hue',{hue:true}),sliderRow('highlightColor','Amount'),
+    sub('Overall'),sliderRow('globalHue','Hue',{hue:true}),sliderRow('globalColor','Amount'),sliderRow('gradeBalance','Balance'),
+    note('Darkroom toners for the grey image. They are Color Grading settings, so presets, undo and export carry them; a toned photo exports in colour.'));
+  s.sync=e=>{
+    const [id,k]=matchToner(e),on=id!=='none'&&id!=='custom';sel.value=id;str.disabled=strBox.disabled=!on||sel.disabled;if(!on)return;
+    const t=TONERS.find(x=>x[0]===id)[2],keep=s.last&&s.last.photo===current?.id&&s.last.id===id&&JSON.stringify(tonerValues(t,s.last.v/100))===JSON.stringify(tonerValues(t,k));
+    str.value=keep?s.last.v:Math.round(k*100);if(document.activeElement!==strBox)strBox.value=str.value;
+  };
+  s.controls=blocked=>{sel.disabled=blocked;str.disabled=strBox.disabled=blocked||['none','custom'].includes(sel.value)};
+  document.addEventListener('input',e=>{if(current&&TONE_KEYS.includes(e.target.id))s.sync(current.edit)});
+}});
+
+// Zone System: eleven equal steps of CIE L* (as zone_of() in develop.wgsl), Zone V = middle grey.
+const ROMAN=['0','I','II','III','IV','V','VI','VII','VIII','IX','X'];
+const ZONE_TIPS=['Pure black','Near black, slight tonality','First hint of texture','Dark shadows with full texture','Dark foliage, landscape shadows','Middle grey (18 % card)','Light skin, shadows on snow','Very light skin, light grey','Whites with texture, textured snow','White without texture','Paper white'];
+const srgbDec=v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4,srgbEnc=v=>v<=0.0031308?v*12.92:1.055*v**(1/2.4)-0.055;
+const lstarOf=y=>y>0.008856?116*Math.cbrt(y)-16:y*903.3;
+const zoneOfY=y=>Math.max(0,Math.min(10,Math.floor(lstarOf(y)/10+0.5)));
+const zoneGrey=z=>{const l=z*10;return srgbEnc(l>8?((l+16)/116)**3:l/903.3)};
+const ZONE_OF_LEVEL=[...Array(256)].map((_,i)=>zoneOfY(srgbDec(i/255)));
+section({id:'zones',tab:'photo',title:'Zone System',keys:[],toggle:false,build(b,s){
+  const show=el('input',{type:'checkbox',id:'zoneMap'});show.onchange=()=>setZoneMap(show.checked);
+  const scale=el('div',{class:'zone-scale',role:'group','aria-label':'Zones'});
+  s.cells=ROMAN.map((r,z)=>{const g=Math.round(zoneGrey(z)*255);
+    const btn=el('button',{type:'button','aria-pressed':'false',title:`Zone ${r}: ${ZONE_TIPS[z]}`,style:`--z:rgb(${g},${g},${g});--zt:${z<6?'#e0e0e0':'#111'}`},el('span',{text:r}),el('small'));
+    btn.addEventListener('pointerenter',()=>hoverZone(z+1));btn.addEventListener('pointerleave',()=>hoverZone(0));
+    btn.onclick=()=>{zoneLock=zoneLock===z+1?0:z+1;s.cells.forEach((c,i)=>c.setAttribute('aria-pressed',String(zoneLock===i+1)));hoverZone(z+1)};
+    scale.append(btn);return btn});
+  b.append(checkRow('',show,'Show zone map (Z)'),scale,
+    note('Zones split the tone scale into 11 equal steps of lightness: 0 is pure black, V middle grey, X paper white. Hover a zone to light it up in the photo, click to pin it. The share of the photo in each zone shows while Scopes is open.'));
 }});
 
 // ---------------------------------------------------------------- Effects tab
@@ -766,9 +874,17 @@ section({id:'transform',tab:'effects',title:'Transform',keys:['tfVertical','tfHo
   b.append(sliderRow('tfVertical','Vertical'),sliderRow('tfHorizontal','Horizontal'),sliderRow('tfAspect','Aspect'),sliderRow('tfScale','Scale'),sliderRow('tfOffsetX','X Offset'),sliderRow('tfOffsetY','Y Offset'),
     note('Perspective correction keeps the photo filling the frame (constrained crop).'));
 }});
-section({id:'effects',tab:'effects',title:'Effects',keys:['vigAmount','vigMidpoint','vigRoundness','vigFeather','vigHighlights','grainAmount','grainSize','grainRough'],build(b){
+// Grain in the style of classic black & white films (amount, size, roughness; approximate, by eye).
+const FILM_STOCKS=[['none','None',0,25,50],['panf','Pan F 50',10,10,20],['acros','Acros 100',14,12,25],['tmax','T-Max 100',18,14,30],
+  ['fp4','FP4 125',24,20,40],['hp5','HP5 400',34,30,55],['trix','Tri-X 400',38,32,62],['delta','Delta 3200',55,48,75]];
+section({id:'effects',tab:'effects',title:'Effects',keys:['vigAmount','vigMidpoint','vigRoundness','vigFeather','vigHighlights','grainAmount','grainSize','grainRough'],build(b,s){
+  const stock=el('select',{id:'filmStock','aria-label':'Film stock grain'},...FILM_STOCKS.map(([id,name])=>el('option',{value:id,text:name})),el('option',{value:'custom',text:'Custom',disabled:true}));
+  stock.onchange=()=>{const f=FILM_STOCKS.find(x=>x[0]===stock.value);if(!current||!f)return;[current.edit.grainAmount,current.edit.grainSize,current.edit.grainRough]=f.slice(2);values();afterEdit(true)};
   b.append(sub('Post-Crop Vignetting'),sliderRow('vigAmount','Amount'),sliderRow('vigMidpoint','Midpoint'),sliderRow('vigRoundness','Roundness'),sliderRow('vigFeather','Feather'),sliderRow('vigHighlights','Highlights'),divider(),
-    sub('Grain'),sliderRow('grainAmount','Amount'),sliderRow('grainSize','Size'),sliderRow('grainRough','Roughness'));
+    sub('Grain'),selectRow('Film Stock',stock),sliderRow('grainAmount','Amount'),sliderRow('grainSize','Size'),sliderRow('grainRough','Roughness'));
+  s.sync=e=>{const f=FILM_STOCKS.find(x=>!x[2]?!(e.grainAmount||0):e.grainAmount===x[2]&&e.grainSize===x[3]&&e.grainRough===x[4]);stock.value=f?f[0]:'custom'};
+  s.controls=blocked=>{stock.disabled=blocked};
+  document.addEventListener('input',e=>{if(current&&['grainAmount','grainSize','grainRough'].includes(e.target.id))s.sync(current.edit)});
 }});
 section({id:'calibration',tab:'effects',title:'Calibration',keys:['calShadowTint','calRedHue','calRedSat','calGreenHue','calGreenSat','calBlueHue','calBlueSat','hue'],build(b){
   b.append(sliderRow('calShadowTint','Shadows Tint'),divider(),sub('Red Primary'),sliderRow('calRedHue','Hue'),sliderRow('calRedSat','Saturation'),sub('Green Primary'),sliderRow('calGreenHue','Hue'),sliderRow('calGreenSat','Saturation'),
@@ -908,7 +1024,8 @@ UI.values=e=>{
   $('wbMode').value=(e.temperature||e.tint)?'custom':'shot';
   for(const s of SECTIONS){s.sync?.(e);s.body._sync?.()}
   syncSections();syncLooks();
-  if(current&&lastPhoto!==current.id){lastPhoto=current.id;history(current);updateTitles();if(fxOn)refreshLooks()}
+  if(current&&isMono(current.edit))bwMemo.set(current.id,[...current.edit.bwMix]);
+  if(current&&lastPhoto!==current.id){lastPhoto=current.id;history(current);updateTitles();if(fxOn)refreshLooks();setTimeout(bwAutoConvert)}
   updateUndo();updateMeta();
 };
 UI.controls=blocked=>{
@@ -941,13 +1058,16 @@ const applyLook=v=>{if(!current)return;if(!v){const old=current.edit;current.edi
 lookSelect.onchange=()=>applyLook(lookSelect.value);sourceLook.onchange=()=>applyLook(sourceLook.value);
 function syncLooks(){const a=presetButtons.find(b=>b.classList.contains('active'));const v=a?a.dataset.preset:'';lookSelect.value=v;sourceLook.value=v;looksLib.querySelectorAll('.look-tile').forEach(t=>t.setAttribute('aria-pressed',String(t.dataset.look===v)))}
 presetButtons.forEach(b=>b.addEventListener('click',()=>setTimeout(syncLooks)));
+// Looks and Reset start from colour defaults: in B&W mode the photo stays black & white.
+for(const n of [...presetButtons,$('reset')])n.addEventListener('click',()=>setTimeout(bwKeep));
+for(const n of [lookSelect,sourceLook])n.addEventListener('change',()=>setTimeout(bwKeep));
 let looksToken=0;
 async function refreshLooks(){
   const token=++looksToken;
   looksLib.replaceChildren(...presetButtons.map(b=>{const t=el('button',{type:'button',class:'look-tile','data-look':b.dataset.preset,'aria-pressed':String(b.classList.contains('active'))},el('span',{class:'look-blank'}),el('span',{text:b.textContent.trim()}));t.onclick=()=>b.click();return t}));
   if(!current||!G.live())return;
   if(!G.base||G.base.id!==current.id){await G.renderCurrent();if(token!==looksToken)return}
-  const old=current.edit,edits=presetButtons.map(b=>({...defaults(),temperature:old.temperature,...clone(presets[b.dataset.preset]),exposure:old.exposure,...Object.fromEntries(LOOK_KEEP.map(k=>[k,clone(old[k])]))}));
+  const old=current.edit,edits=presetButtons.map(b=>bwLook({...defaults(),temperature:old.temperature,...clone(presets[b.dataset.preset]),exposure:old.exposure,...Object.fromEntries(LOOK_KEEP.map(k=>[k,clone(old[k])]))}));
   const urls=await G.looks(edits,220);if(token!==looksToken)return;
   looksLib.querySelectorAll('.look-tile').forEach((t,i)=>{if(urls[i])t.firstChild.replaceWith(el('img',{src:urls[i],alt:''}))});
 }
@@ -997,6 +1117,8 @@ G.scopes.draw=(bins,samples)=>{
   const c=$('scopeCanvas'),x=c.getContext('2d'),W=c.width,H=c.height,scene=G.scopes.space==='scene',top=30;
   x.fillStyle='#111';x.fillRect(0,0,W,H);
   const density=(count,ref)=>count?Math.min(1,Math.log1p(count)/Math.log1p(ref)):0;
+  const zoned=bwMode&&!scene;zonePercents(zoned?bins:null);
+  if(scopeMode==='histogram'&&zoned){drawZoneHistogram(x,bins,W,H,top);return}
   if(scopeMode!=='vector'){
     x.font='22px "Segoe UI",sans-serif';x.textAlign='center';
     for(let i=0;i<=8;i++){const gx=8+i/8*(W-16);x.fillStyle='#d9a400';x.fillText(String(Math.round(i*1023/8)),Math.min(W-24,Math.max(24,gx)),22);x.strokeStyle='#e0b03050';x.beginPath();x.moveTo(gx,top);x.lineTo(gx,H);x.stroke()}
@@ -1034,7 +1156,7 @@ $('photoSurface').addEventListener('pointermove',e=>{
     if(px<0||py<0||px>=G.base.w||py>=G.base.h)return;
     const v=await G.probe(px,py);if(!v)return;
     const f=n=>n.toFixed(3),ev2=Math.log2(Math.max(v.Y,1e-6)/.18),C=Math.hypot(v.lab[1],v.lab[2]);
-    $('readout').innerHTML=`<b>Scene</b> ${f(v.scene[0])} ${f(v.scene[1])} ${f(v.scene[2])} · ${(ev2>=0?'+':'')+ev2.toFixed(2)} EV &nbsp; <b>Display</b> ${v.display.map(n=>Math.round(n*1023)).join(' ')}<br><b>OkLCh</b> ${v.lab[0].toFixed(2)} ${C.toFixed(3)} ${Math.round(v.hue)}°${v.gamut?' · <span class="warn">outside sRGB</span>':''}`;
+    $('readout').innerHTML=`<b>Scene</b> ${f(v.scene[0])} ${f(v.scene[1])} ${f(v.scene[2])} · ${(ev2>=0?'+':'')+ev2.toFixed(2)} EV &nbsp; <b>Display</b> ${v.display.map(n=>Math.round(n*1023)).join(' ')}<br><b>OkLCh</b> ${v.lab[0].toFixed(2)} ${C.toFixed(3)} ${Math.round(v.hue)}°${v.gamut&&!bwMode?' · <span class="warn">outside sRGB</span>':''}${bwMode?zoneReadout(v.display):''}`;
   })});
 
 // ---------------------------------------------------------------- panels, modes, full screen, colour-critical
@@ -1052,7 +1174,7 @@ inspBtn.onclick=()=>{store.set('insp',!store.get('insp',true));setPanels()};
 metaBtn.onclick=()=>{store.set('insp',true);setPanels();showTab('file')};
 function setMode(mode){
   if(mode==='looks'){fxOn=true;store.set('pool',true);setPanels();refreshLooks();mode='edit'}
-  body.dataset.mode=mode;store.set('mode',mode);
+  body.dataset.mode=mode;store.set('mode',mode);if(mode==='edit')setTimeout(bwAutoConvert);
   albumBtn.setAttribute('aria-pressed',String(mode==='catalog'));pages.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-current',String(b.dataset.page===mode)));
   if(mode==='catalog'&&fxOn){fxOn=false;setPanels()}
   requestAnimationFrame(()=>{fitPreview();if(mode!=='catalog'&&current)queueRender()});
@@ -1073,6 +1195,7 @@ const ACTIONS=[['Import photos','',()=>$('import').click()],['Quick Export','',(
  ['Compare with original','\\',()=>$('compare').click()],['Auto Balance','',()=>$('autoBalance').click()],['Auto exposure','',()=>$('autoExposure').click()],['Undo','Ctrl+Z',()=>step(-1)],['Redo','Ctrl+Shift+Z',()=>step(1)],
  ['Scopes','S',()=>setScopes(scopes.classList.contains('collapsed'))],['Colour-critical mode','C',()=>setCritical(!body.classList.contains('critical'))],['Full-screen viewer','F',()=>setFullscreen(!body.classList.contains('fs'))],
  ['Photo Album','G',()=>setMode('catalog')],['Photo page','E',()=>setMode('edit')],['Looks library','L',()=>setMode('looks')],['Media Pool','',()=>poolBtn.click()],['Inspector','',()=>inspBtn.click()],
+ ['Black & white mode','V',()=>setBwMode(!bwMode)],['Zone System map','Z',()=>{if(!bwMode)setBwMode(true);setZoneMap(!zoneMapOn)}],
  ['Reset all adjustments','',()=>$('reset').click()],['AI tools setup','',()=>$('aiBtn')?.click()],['Select all photos','Ctrl+A',()=>$('selectAll').click()]];
 let paletteIndex=0;
 function paletteItems(){
@@ -1100,7 +1223,8 @@ const SEC_WORDS={decode:'white balance wb highlights reconstruction',profile:'co
   lens:'distortion vignetting chromatic aberration ca fringe',cropping:'crop rotate straighten aspect ratio instagram print panorama',looks:'presets lut film style',
   mypresets:'presets styles user',adjust:'temperature tint vibrance saturation white balance',curve:'curves rgb luma parametric tone',
   mixer:'hsl hue saturation luminance colour color',pointColor:'selective colour color point',grading:'colour color wheels split toning lift gamma gain',
-  skin:'portrait skin tones',bw:'monochrome grayscale greyscale black white',transform:'perspective keystone upright geometry',
+  skin:'portrait skin tones',bw:'monochrome grayscale greyscale black white filter infrared',toning:'toner sepia selenium gold platinum palladium cyanotype split tone monochrome',
+  zones:'zone system ansel adams grey gray tones exposure',transform:'perspective keystone upright geometry',
   effects:'vignette grain dehaze texture clarity',calibration:'primaries colour color calibration',frame:'border mat',
   ai:'denoise enlarge upscale super resolution remove heal',metadata:'exif iptc keywords rating',history:'undo snapshots',
   performance:'gpu speed timing',outputcheck:'gamut soft proof clipping'};
@@ -1152,6 +1276,69 @@ searchInput.addEventListener('keydown',e=>{
 });
 searchClear.onclick=()=>{endSearch(true);searchInput.focus()};
 
+// ---------------------------------------------------------------- black & white mode
+// A workspace mode (V, or B&W in the top bar). The Inspector puts the monochrome tools first (filter and mix, toning,
+// Zone System; film-stock grain is under Effects) and hides colour-only ones, the histogram shows zones, and every photo
+// opened on the Photo page becomes black & white: one undoable edit, with the photo's own mix if it had one, else the
+// last mix you set. Unticking "Convert to black & white" keeps that photo in colour for the session. Leaving the mode
+// changes no photo.
+const bwHome=document.createComment('bw-home');bwSec.el.before(bwHome);
+function placeBwSections(on){
+  const els=['bw','toning','zones'].map(id=>SECTIONS.find(s=>s.id===id).el);
+  if(on)SECTIONS.find(s=>s.id==='adjust').el.before(...els);else bwHome.after(...els);
+}
+function setBwMode(on,quiet){
+  on=!!on;const changed=on!==bwMode;bwMode=on;store.set('bwMode',on);
+  body.classList.toggle('bw-mode',on);bwBtn.setAttribute('aria-pressed',String(on));placeBwSections(on);
+  if(on&&changed){bwSec.el.classList.remove('collapsed');bwSec.el.querySelector(':scope>.sec-head').setAttribute('aria-expanded','true')}
+  if(!on){setZoneMap(false);zoneLock=0;SECTIONS.find(s=>s.id==='zones').cells.forEach(c=>c.setAttribute('aria-pressed','false'));hoverZone(0)}
+  syncExportGray();queueRender();if(fxOn)refreshLooks();
+  if(!quiet)status(on?'Black & white mode: photos you open become black & white (Ctrl+Z restores colour)':'Black & white mode off: photos keep their black & white settings');
+  if(on)bwAutoConvert();
+}
+function bwMakeMono(){current.edit.bwMix=[...(bwMemo.get(current.id)||store.get('bwLastMix',ZERO8))];save(current);values();controls();queueRender()}
+function bwAutoConvert(){
+  if(!bwMode||!current||body.dataset.mode!=='edit'||cropping||exportBusy||isMono(current.edit)||bwDeclined.has(current.id))return;
+  bwMakeMono();status('Converted to black & white (B&W mode) · Ctrl+Z restores colour');
+}
+function bwKeep(){if(bwMode&&current&&!isMono(current.edit)&&!bwDeclined.has(current.id))bwMakeMono()}
+function bwLook(e){return bwMode&&!isMono(e)?{...e,bwMix:isMono(current?.edit)?[...current.edit.bwMix]:[...store.get('bwLastMix',ZERO8)]}:e}
+function setZoneMap(on){zoneMapOn=!!on;G.overlay=zoneMapOn?G.overlay|G.FLAG.zones:G.overlay&~G.FLAG.zones;$('zoneMap').checked=zoneMapOn;queueRender()}
+function hoverZone(n){const z=n||zoneLock;if(G.zoneHover===z)return;G.zoneHover=z;queueRender()}
+function zoneReadout(d){const y=0.2126*srgbDec(d[0])+0.7152*srgbDec(d[1])+0.0722*srgbDec(d[2]);return ` &nbsp; <b>Zone</b> ${ROMAN[zoneOfY(y)]} · L* ${Math.round(lstarOf(y))}`}
+// Share of the photo in each zone, from the luma histogram (display space only).
+function zonePercents(bins){
+  const cells=SECTIONS.find(s=>s.id==='zones').cells,tot=new Array(11).fill(0);let n=0;
+  if(bins)for(let i=0;i<256;i++){tot[ZONE_OF_LEVEL[i]]+=bins[768+i];n+=bins[768+i]}
+  cells.forEach((c,z)=>{const p=n?tot[z]/n*100:-1;c.lastChild.textContent=p<0?'':p>0&&p<0.5?'<1%':Math.round(p)+'%'});
+}
+// Luminance histogram over the eleven zones, with the zone greys and numerals along the bottom.
+function drawZoneHistogram(x,bins,W,H,top){
+  const y0=H-40,xx=i=>8+i/255*(W-16),lum=bins.subarray(768,1024),max=Math.max(1,...lum.subarray(2,254));
+  x.textAlign='center';x.font='20px "Segoe UI",sans-serif';
+  for(let z=0,i=0;z<=10;z++){
+    const a=i;while(i<256&&ZONE_OF_LEVEL[i]===z)i++;if(i===a)continue;
+    const l=xx(a-.5),r=xx(i-.5),g=Math.round(zoneGrey(z)*255);
+    x.fillStyle=z%2?'#181818':'#121212';x.fillRect(l,top-22,r-l,y0-top+22);
+    x.fillStyle=`rgb(${g},${g},${g})`;x.fillRect(l,y0+3,r-l,12);
+    x.fillStyle=z===5?'#e0b030':'#9a9a9a';x.fillText(ROMAN[z],(l+r)/2,H-4);
+    if(G.zoneHover===z+1){x.fillStyle='#e2453c40';x.fillRect(l,top-22,r-l,y0-top+22)}
+  }
+  x.fillStyle='#dcdcdc99';x.beginPath();x.moveTo(8,y0);for(let i=0;i<256;i++)x.lineTo(xx(i),y0-Math.min(1,lum[i]/max)*(y0-top));x.lineTo(W-8,y0);x.fill();
+  x.strokeStyle='#f2f2f2';x.lineWidth=1.4;x.beginPath();for(let i=0;i<256;i++)i?x.lineTo(xx(i),y0-Math.min(1,lum[i]/max)*(y0-top)):x.moveTo(xx(i),y0-Math.min(1,lum[i]/max)*(y0-top));x.stroke();x.lineWidth=1;
+}
+bwBtn.onclick=()=>setBwMode(!bwMode);
+// Export: an untoned black & white photo can be saved as a one-channel 16-bit grayscale PNG (Gray ICC profile).
+const grayCheck=el('input',{type:'checkbox',id:'exportGray'});grayCheck.checked=store.get('exportGray',true);
+const grayRow=el('label',{id:'exportGrayRow',title:'One grey channel instead of three: no colour cast in print, smaller file. A toned photo keeps its colour.'},grayCheck,document.createTextNode('Grayscale file for black & white photos'));
+$('exportSpaceNote').after(grayRow);
+grayCheck.onchange=()=>store.set('exportGray',grayCheck.checked);
+function syncExportGray(){grayRow.hidden=!($('exportFormat').value==='png'&&current&&isMono(current.edit))}
+$('exportFormat').addEventListener('change',syncExportGray);$('export').addEventListener('click',()=>setTimeout(syncExportGray));
+let grayAsked=false;
+UI.exportGray=()=>{syncExportGray();grayAsked=!grayRow.hidden&&grayCheck.checked;return grayAsked};
+UI.exported=p=>{if(!grayAsked)return;const msg=p.grayscale?'Saved as a 16-bit grayscale PNG.':'Saved in colour: this photo is toned, so it keeps its colour channels.';setTimeout(()=>{$('exportStatus').textContent+=' '+msg;status(msg)})};
+
 // ---------------------------------------------------------------- keyboard
 document.addEventListener('keydown',e=>{
   if(e.isComposing||document.querySelector('.drawer.open'))return;
@@ -1166,7 +1353,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'&&body.classList.contains('fs')){e.preventDefault();setFullscreen(false);return}
   if(e.key==='Tab'&&body.classList.contains('fs')){e.preventDefault();body.classList.toggle('fs-panel');return}
   if(e.repeat)return;
-  const run={e:()=>setMode('edit'),l:()=>setMode('looks'),g:()=>setMode('catalog'),s:()=>setScopes(scopes.classList.contains('collapsed')),c:()=>setCritical(!body.classList.contains('critical')),f:()=>setFullscreen(!body.classList.contains('fs')),'\\':()=>$('compare').click()}[e.key==='\\'?'\\':k];
+  const run={v:()=>setBwMode(!bwMode),z:()=>{if(bwMode)setZoneMap(!zoneMapOn)},e:()=>setMode('edit'),l:()=>setMode('looks'),g:()=>setMode('catalog'),s:()=>setScopes(scopes.classList.contains('collapsed')),c:()=>setCritical(!body.classList.contains('critical')),f:()=>setFullscreen(!body.classList.contains('fs')),'\\':()=>$('compare').click()}[e.key==='\\'?'\\':k];
   if(run){e.preventDefault();run()}
 });
 
@@ -1177,7 +1364,7 @@ $('exportSpace').addEventListener('change',()=>{store.set('exportSpace',$('expor
 $('exportFormat').addEventListener('change',syncSpace);syncSpace();
 
 fetch('/api/gpu').then(r=>r.json()).then(info=>{$('diagExportGpu').textContent=info.ok?info.device+' · '+info.backend_type:info.error}).catch(()=>{});
-showTab(activeTab);setScopes(store.get('scopes',true));setCritical(store.get('critical',false));setPanels();setMode(store.get('mode','edit')==='catalog'?'catalog':'edit');
+showTab(activeTab);setBwMode(store.get('bwMode',false),true);setScopes(store.get('scopes',true));setCritical(store.get('critical',false));setPanels();setMode(store.get('mode','edit')==='catalog'?'catalog':'edit');
 UI.values(current?.edit||defaults());controls();
 })();
 </script>
