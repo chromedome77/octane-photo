@@ -10,6 +10,7 @@ the same ONNX Runtime as DirectML, which stays the default and the fallback.
 
 (Ollama serves language/vision-to-text models and cannot output images, so it is not used here.)
 """
+import functools
 import hashlib
 import json
 import math
@@ -68,11 +69,12 @@ MODELS = {
     # Optional models are not part of "set up everything"; each has its own Install button.
     # 4xNomos2_hq_dat2 by Philip Hofmann (github.com/Phhofm/models), CC BY 4.0; Octane converts it to FP16 on this PC.
     # The release asset is pinned by size and SHA-256 (the hash OpenModelDB lists for it).
+    # display_input: the model sees each tile at display exposure (see DISPLAY_KNEE).
     'faithful': dict(
         title='AI enlarge · faithful', name='4xNomos2_hq_dat2 by Philip Hofmann', file='4xNomos2_hq_dat2_fp32.onnx',
         url='https://github.com/Phhofm/models/releases/download/4xNomos2_hq_dat2/4xNomos2_hq_dat2_fp32.onnx',
         bytes=52855546, sha256='f5b0b05f767ebc4b85431df6743f52995824eb3f965a8b9b97d94e5b896df5ca', license='CC BY 4.0',
-        fp16=True, optional=True,
+        fp16=True, optional=True, display_input=True,
         about='Optional. Enlarges 2x or 4x while keeping the photo\'s own skin, hair and fabric detail instead of '
               'painting new detail. Several times slower than Real-ESRGAN. Downloaded from the author\'s GitHub '
               'release.'),
@@ -116,6 +118,7 @@ class Job:
         self.progress, self.state, self.message, self.result = 0.0, 'running', '', None
         self.cancel = threading.Event()
         self.started = time.time()
+        self.base_ev = 0.0   # exposure the editor adds to the base layer (RAW originals: engine.BASELINE_EV)
 
     def public(self):
         return {'id': self.id, 'kind': self.kind, 'label': self.label, 'progress': round(self.progress, 4),
@@ -487,6 +490,40 @@ def calibrate(job=None):
     return results
 
 
+# ------------------------------------------------------------------ model input exposure
+# A RAW photo's base layer is the un-exposed render: engine.BASELINE_EV darker than the editor shows it (job.base_ev),
+# with highlight headroom up to sensor white (1.0). A model flagged display_input sees each tile at display exposure
+# instead. Linear light is multiplied by 2^base_ev, kept as it is up to DISPLAY_KNEE, and above it rolled into a
+# logarithmic shoulder, knee + m ln(1 + (v - knee) / m), with m chosen so sensor white lands exactly on 1.0. The
+# headroom is folded in rather than clipped, and the model's output is mapped back exactly. A JPEG's base is already
+# display-referred (base_ev 0) and goes in unchanged.
+# Measured on A7C portrait crops, including sunlit skin and white lace: Nomos2's result gained 0.7-1.7 dB PSNR at 2x
+# and 1.0-1.3 dB at 4x (before natural texture), and highlight levels stayed within 1% of the dark base. Real-ESRGAN x4plus and general-x4v3 gained
+# too, but their highlights above display white came back 2-20% brighter, so those models keep the base as it is.
+# A knee higher up compresses the top harder: highlights and 2x tile seams got worse.
+DISPLAY_KNEE = 0.2
+
+
+@functools.lru_cache(maxsize=None)
+def _display_luts(ev):
+    """(to_model, from_model) for a base that needs +ev (> 0): float32 tables indexed by a 16-bit sRGB code."""
+    import engine
+    g, k = 2.0 ** ev, DISPLAY_KNEE
+    lo, hi = 1e-6, 1e3   # k + m ln(1 + (g - k) / m) grows with m: bisect for the m that maps white to 1
+    for _ in range(100):
+        m = 0.5 * (lo + hi)
+        lo, hi = (m, hi) if k + m * math.log1p((g - k) / m) < 1.0 else (lo, m)
+    lin = engine.srgb_decode(np.arange(65536) / 65535.0).astype(np.float64)
+    v = lin * g
+    to_model = engine.srgb_encode(np.where(v <= k, v, k + m * np.log1p(np.maximum(v - k, 0.0) / m)))
+    from_model = engine.srgb_encode(np.where(lin <= k, lin, k + m * np.expm1(np.maximum(lin - k, 0.0) / m)) / g)
+    return to_model, from_model
+
+
+def _lookup(lut, img):
+    return lut.take((np.clip(img, 0.0, 1.0) * 65535 + 0.5).astype(np.uint16))
+
+
 # ------------------------------------------------------------------ tiled super-resolution
 def _tiles(h, w):
     for y in range(0, h, TILE):
@@ -494,7 +531,7 @@ def _tiles(h, w):
             yield y, x, min(TILE, h - y), min(TILE, w - x)
 
 
-def _run_tile(session, name, img, y, x, th, tw):
+def _run_tile(session, name, img, y, x, th, tw, to_model=None):
     h, w = img.shape[:2]
     y0, x0 = y - PAD, x - PAD
     size = TILE + 2 * PAD
@@ -505,6 +542,8 @@ def _run_tile(session, name, img, y, x, th, tw):
     patch = cv2.copyMakeBorder(patch, top, size - top - patch.shape[0], left, size - left - patch.shape[1], cv2.BORDER_REFLECT_101)
     if patch.shape[0] != size or patch.shape[1] != size:  # tiny image: reflect cannot reach; fall back to replicate
         patch = cv2.resize(patch, (size, size))
+    if to_model is not None:
+        patch = _lookup(to_model, patch)
     blob = np.ascontiguousarray(patch.transpose(2, 0, 1)[None], np.float32)
     out = session.run(None, {name: blob})[0][0].transpose(1, 2, 0)
     core = out[PAD * 4:PAD * 4 + th * 4, PAD * 4:PAD * 4 + tw * 4]
@@ -515,9 +554,13 @@ def super_resolve(img, model_id, out_scale, blend, job, engine=None):
     """img: float32 sRGB [0,1] HxWx3. Returns float32 image scaled by out_scale (1, 2 or 4).
     out_scale 1 with blend<1 mixes the neural result with the original (strength control).
     engine: an open (session, label) to use instead of the model's DirectML/CPU session (e.g. TensorRT).
-    The next tile runs on a worker thread while this one is resized and stored, hiding the CPU work behind the GPU."""
+    The next tile runs on a worker thread while this one is resized and stored, hiding the CPU work behind the GPU.
+    For a display_input model and a base that needs job.base_ev, the tiles go in at display exposure and each result
+    is mapped back here, also while the next tile runs."""
     session, job.provider = engine or (get_session(model_id), _provider_used.get(model_id, 'CPU'))
     name = session.get_inputs()[0].name
+    display = MODELS[model_id].get('display_input') and job.base_ev > 0
+    to_model, from_model = _display_luts(job.base_ev) if display else (None, None)
     h, w = img.shape[:2]
     oh, ow = round(h * out_scale), round(w * out_scale)
     if oh * ow > MAX_OUTPUT_MP * 1_000_000:
@@ -526,13 +569,15 @@ def super_resolve(img, model_id, out_scale, blend, job, engine=None):
     tiles = list(_tiles(h, w))
     pool = ThreadPoolExecutor(1, thread_name_prefix='ai-tile')
     try:
-        pending = pool.submit(_run_tile, session, name, img, *tiles[0])
+        pending = pool.submit(_run_tile, session, name, img, *tiles[0], to_model)
         for i, (y, x, th, tw) in enumerate(tiles):
             if job.cancel.is_set():
                 raise AiError('Cancelled')
             core = pending.result()
             if i + 1 < len(tiles):
-                pending = pool.submit(_run_tile, session, name, img, *tiles[i + 1])
+                pending = pool.submit(_run_tile, session, name, img, *tiles[i + 1], to_model)
+            if from_model is not None:
+                core = _lookup(from_model, core)
             ty0, tx0 = round(y * out_scale), round(x * out_scale)
             ty1, tx1 = round((y + th) * out_scale), round((x + tw) * out_scale)
             core = cv2.resize(core, (tx1 - tx0, ty1 - ty0), interpolation=cv2.INTER_AREA if out_scale < 4 else cv2.INTER_LINEAR)
@@ -1130,6 +1175,8 @@ def apply_op(eng, photo_dir, original, op, params, mask_png, job):
     else:
         choice = json.loads((photo_dir / 'meta.json').read_text()).get('edit', {}).get('cameraProfile', 'auto')
         srgb = np.ascontiguousarray(engine.srgb_encode(eng.full_linear(original, choice)), np.float32)
+    # the editor shows a RAW photo's base layer BASELINE_EV brighter, a JPEG's as it is
+    job.base_ev = engine.BASELINE_EV if Path(original).suffix.lower().lstrip('.') in engine.RAW_EXT else 0.0
     h, w = srgb.shape[:2]
     strength = min(100.0, max(0.0, float(params.get('strength', 70)))) / 100
     max_edge = int(params.get('maxEdge') or 0)  # 0 = no limit

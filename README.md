@@ -257,6 +257,18 @@ Real-ESRGAN, so Real-ESRGAN stays the default and the menu remembers your choice
 - **Setup:** AI setup lists it as *Optional*. *Download & set up everything* leaves it out; its own *Install* adds it
   and *Remove* deletes the model, its FP16 copy and its compiled TensorRT engine.
 - **Scales:** 4x natively; 2x is the 4x result area-downsized per tile, as with Real-ESRGAN.
+- **Exposure:** a RAW photo's base layer is stored un-exposed, 1.75 EV darker than the editor shows it, with
+  highlight headroom up to sensor white. The faithful model sees each tile at the exposure you see instead. Above mid
+  grey, a smooth logarithmic shoulder folds the headroom into range rather than clipping it, and the result is mapped
+  back exactly.
+  - *Measured* on 16 A7C portrait crops, half of them sunlit skin, white lace and bright sky: the model's PSNR rose
+    0.7–1.7 dB at 2x and 1.0–1.3 dB at 4x, or 0.4–1.1 dB after *Natural texture*. Highlight levels stayed within 1% of
+    before, with no visible tile seams and no measurable time on DirectML.
+  - *Other models:* the Real-ESRGAN models behind enlarge, detail, noise reduction and sharpen also scored higher
+    overall. Their highlights above display white came back 2–20% brighter, though, so they still get the dark base.
+  - *JPEGs* are already at display exposure and go in unchanged.
+  - *For developers:* a model opts in with `display_input=True` in `ai.MODELS`; the curve's start is
+    `ai.DISPLAY_KNEE`.
 - **Why this model:** in a side-by-side comparison on A7C portrait crops (skin, hair, lace, sequins, fur), a 2x model
   (2xPublic_realplksr_dysample_layernorm_real_nn, Apache-2.0) was much faster but smoothed skin to a plastic look,
   shifted colour and drew cartoon eyes at 4x. Real-ESRGAN invented hair strands. Nomos2 stayed closest to the
@@ -547,6 +559,12 @@ AI enlarge · faithful (scratch library and scratch `OCTANE_HOME`, A7C portrait 
   - The menu lists both faithful entries.
   - With Real-ESRGAN missing, Enlarge follows the chosen model.
 - The in-app Install button was not clicked against GitHub.
+AI input exposure for the faithful model (scratch `OCTANE_HOME`, the 16 A7C crops, RTX 5080):
+- The lookup tables match the exact curve. Base → model → base returns every 16-bit code within 1.5 codes, and
+  white and black stay put.
+- The shipped path matches the measured transform at 65–78 dB PSNR, on DirectML and on TensorRT (TensorRT vs DirectML
+  69.7 dB). Real-ESRGAN, and Nomos2 on a JPEG's base, are bit-identical to before.
+- `apply_op` turns the transform on for a RAW original and leaves a JPEG original's base as it is.
 Masks and healing (scratch libraries, A7C ARWs; `tools\check_local_edits.py` repeats the first three):
 - The shader's output-to-photo mapping lands within 0.001 px of where the engine's own framing takes each pixel
   from (crop, straighten, perspective, distortion; 1200 px to 6000 px), so masks stay on the content.
