@@ -56,7 +56,19 @@ class EngineError(Exception):
 # ---------------------------------------------------------------- colour helpers
 def srgb_encode(x):
     x = np.clip(x, 0.0, 1.0)
-    return np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(x, 1 / 2.4) - 0.055).astype(np.float32)
+    # np.where(x <= 0.0031308, x * 12.92, 1.055 * x ** (1 / 2.4) - 0.055), the same operations with fewer temporaries
+    out = np.power(x, 1 / 2.4, out=np.empty(np.shape(x), x.dtype))
+    out *= 1.055
+    out -= 0.055
+    np.multiply(x, 12.92, out=out, where=x <= 0.0031308)
+    return out.astype(np.float32, copy=False)
+
+
+def srgb_encode_bands(img):
+    """np.clip(srgb_encode(img), 0, 1) over row bands on the pool, for full-resolution images."""
+    out = np.empty(img.shape, np.float32)
+    in_bands(lambda a, b: np.clip(srgb_encode(img[a:b]), 0.0, 1.0, out=out[a:b]), len(img), len(img))
+    return out
 
 
 def srgb_decode(x):
@@ -283,12 +295,16 @@ def apply_ca(img, red, blue):
     if not red and not blue:
         return img
     h, w = img.shape[:2]
-    out = img.copy()
+    out = np.empty(img.shape, img.dtype)
+    in_bands(lambda a, b: np.copyto(out[a:b], img[a:b]), h)
     for c, amount in ((0, red), (2, blue)):
         if amount:
             s = 1 + amount / 100 * 0.002
             m = np.float32([[s, 0, (1 - s) * w / 2], [0, s, (1 - s) * h / 2]])
-            out[..., c] = cv2.warpAffine(np.ascontiguousarray(img[..., c]), m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            plane = np.empty((h, w), img.dtype)
+            in_bands(lambda a, b: np.copyto(plane[a:b], img[a:b, :, c]), h)
+            plane = warp(plane, m, (w, h))
+            in_bands(lambda a, b: np.copyto(out[a:b, :, c], plane[a:b]), h)
     return out
 
 
@@ -299,10 +315,17 @@ def apply_lens_vignette(img, amount, midpoint):
     h, w = img.shape[:2]
     ys = (np.arange(h, dtype=np.float32) + 0.5 - h / 2) / (h / 2)
     xs = (np.arange(w, dtype=np.float32) + 0.5 - w / 2) / (w / 2)
-    r = np.sqrt(xs[None, :] ** 2 * (w * w) + ys[:, None] ** 2 * (h * h)) / math.hypot(w, h)
+    xx = xs[None, :] ** 2 * (w * w)
     lo = 0.1 + midpoint / 100 * 0.6
-    t = np.clip((r - lo) / (1.05 - lo), 0.0, 1.0)
-    return img * np.exp2(amount / 100 * 1.5 * t * t * (3 - 2 * t))[..., None]
+    out = np.empty(img.shape, np.result_type(img.dtype, np.float32))
+
+    def band(a, b):
+        r = np.sqrt(xx + ys[a:b, None] ** 2 * (h * h)) / math.hypot(w, h)
+        t = np.clip((r - lo) / (1.05 - lo), 0.0, 1.0)
+        np.multiply(img[a:b], np.exp2(amount / 100 * 1.5 * t * t * (3 - 2 * t))[..., None], out=out[a:b])
+
+    in_bands(band, h, h)  # 32-row bands keep the temporaries small
+    return out
 
 
 def apply_transform(img, vertical, horizontal, aspect, scale, offset_x, offset_y):
@@ -311,7 +334,7 @@ def apply_transform(img, vertical, horizontal, aspect, scale, offset_x, offset_y
     M = transform_matrix(w, h, vertical, horizontal, aspect, scale, offset_x, offset_y)
     if M is None:
         return img
-    return cv2.warpPerspective(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return warp(img, M, (w, h))
 
 
 def transform_matrix(w, h, vertical, horizontal, aspect, scale, offset_x, offset_y):
@@ -412,6 +435,121 @@ def band_max(img):
     return np.max(list(parts), axis=0)
 
 
+# ---------------------------------------------------------------- banded warps
+# OpenCV runs each warp on one core here (cv2.setNumThreads(0)), and a warp's rows cannot be split by translating its
+# matrix: OpenCV 5 maps every output pixel to float32 source coordinates, which a shifted origin rounds differently.
+# warp() computes those coordinates exactly as OpenCV's kernel does and remaps row bands on the pool instead; cv2.remap
+# shares the warp kernels' interpolation code, so the pixels are identical. _warp_lanes() checks this against cv2
+# once per process, and an OpenCV build it does not reproduce gets the plain cv2 call.
+_LANES = None
+
+
+def _fma32(a, xs, c, out):
+    """out = float32 a * xs + c with one rounding, like OpenCV's v_fma, for float32 a, integer xs (a float64 row) and
+    float32 c (a column). a * xs is exact in float64, and so is the sum wherever its bits fit in 53. In other rows
+    (|c| far below |a|, which barely happens), a sum that float64 rounds onto a float32 halfway point is settled by
+    its exact error."""
+    p = np.float64(a) * xs
+    np.add(p, c.astype(np.float64)[:, None], out=out, casting='same_kind')
+    if not a or not len(xs):
+        return
+    # a * x + c is a multiple of the lowest bit a float32 a or c can have (24 significant bits) and below 2^hi
+    ea, (mc, ec) = np.frexp(a)[1], np.frexp(c)
+    lo = np.minimum(ea - 24, np.where(mc != 0, ec - 24, ea - 24))
+    hi = np.frexp(abs(float(a)) * xs[-1] + np.abs(c.astype(np.float64)))[1]
+    for r in np.nonzero(hi - lo > 53)[0]:
+        cr = np.float64(c[r])
+        s = p + cr
+        j = np.nonzero((s.view(np.uint64) & np.uint64(0x1FFFFFFF)) == np.uint64(0x10000000))[0]
+        if len(j):
+            s, pj = s[j], p[j]
+            e = (pj - (s - (s - pj))) + (cr - (s - pj))  # two-sum error of p + c
+            k = e != 0
+            out[r, j[k]] = np.nextafter(s[k], np.copysign(np.inf, e[k])).astype(np.float32)
+
+
+def _warp_maps(m, a, b, w, lanes):
+    """Source coordinates of output rows a..b-1, as OpenCV's float32 warp kernel computes them from its matrix m
+    (6 or 9 float32): fused multiply-adds in the vector loop (x < w - w % lanes), plain float32 arithmetic in the
+    scalar loop for the last columns, then the perspective divide."""
+    y = np.arange(a, b, dtype=np.float32)
+    v = w - w % lanes
+    xs, xt = np.arange(v, dtype=np.float64), np.arange(v, w, dtype=np.float32)[None, :]
+
+    def coord(i):
+        out = np.empty((b - a, w), np.float32)
+        _fma32(m[i], xs, y * m[i + 1] + m[i + 2], out[:, :v])
+        out[:, v:] = xt * m[i] + (y * m[i + 1])[:, None] + m[i + 2]
+        return out
+
+    sx, sy = coord(0), coord(3)
+    if len(m) == 9:
+        sw = coord(6)
+        sx /= sw
+        sy /= sw
+    return sx, sy
+
+
+def _warp_matrix(M):
+    """The float32 output-to-source matrix OpenCV's warp kernels run on: warpAffine inverts its 2x3 matrix inline in
+    double, warpPerspective calls cv::invert."""
+    M = np.asarray(M, np.float64)
+    if M.shape == (3, 3):
+        return [np.float32(v) for v in cv2.invert(M)[1].ravel()]
+    m0, m1, m2, m3, m4, m5 = (float(v) for v in M.ravel())
+    d = m0 * m4 - m1 * m3
+    d = 1.0 / d if d != 0 else 0.0
+    a11, a12, a21, a22 = m4 * d, m1 * -d, m3 * -d, m0 * d
+    return [np.float32(v) for v in (a11, a12, -a11 * m2 - a12 * m5, a21, a22, -a21 * m2 - a22 * m5)]
+
+
+def _remap_warp(img, M, size, lanes):
+    w, h = size
+    m = _warp_matrix(M)
+    out = np.empty((h, w) + img.shape[2:], np.float32)
+
+    def band(a, b):
+        sx, sy = _warp_maps(m, a, b, w, lanes)
+        cv2.remap(img, sx, sy, cv2.INTER_LINEAR, dst=out[a:b], borderMode=cv2.BORDER_REPLICATE)
+
+    in_bands(band, h, h)
+    return out
+
+
+def _warp_lanes():
+    """Columns per step of OpenCV's vector warp loop (16 with AVX2), found by reproducing cv2's warps of a small
+    random image whose 61 columns leave each candidate a different scalar tail; 0 if none reproduces them."""
+    global _LANES
+    if _LANES is None:
+        img = np.random.default_rng(0).random((29, 61, 3), np.float32) * 4
+        mats = (cv2.getRotationMatrix2D((30.5, 14.5), -3.0, 1.1),
+                np.float32([[1.0006, 0, -0.0183], [0, 1.0006, -0.0087]]),
+                np.array([[1.02, 0.05, -1.5], [0.01, 0.97, 0.8], [1e-4, -2e-4, 1.0]]))
+
+        def same(lanes):
+            for M in mats:
+                fn = cv2.warpPerspective if M.shape == (3, 3) else cv2.warpAffine
+                for src in (img, np.ascontiguousarray(img[..., 1])):
+                    want = fn(src, M, (61, 29), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                    if not np.array_equal(_remap_warp(src, M, (61, 29), lanes), want):
+                        return False
+            return True
+
+        _LANES = next((n for n in (16, 8, 32, 4, 64) if same(n)), 0)
+    return _LANES
+
+
+def warp(img, M, size):
+    """cv2.warpAffine (2x3 M) or cv2.warpPerspective (3x3 M) to `size` (w, h), bilinear with replicated borders: the
+    same pixels, with float32 images remapped in row bands on the pool."""
+    # float32 with 1 or 3 channels, and sizes below 32767 (cv2.remap's limit)
+    fits = img.dtype == np.float32 and (img.ndim == 2 or img.shape[2] == 3) and max(img.shape[:2] + tuple(size)) < 32767
+    if fits and _warp_lanes():
+        return _remap_warp(img, M, size, _warp_lanes())
+    fn = cv2.warpPerspective if np.shape(M) == (3, 3) else cv2.warpAffine
+    return fn(img, M, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
 def pack_base(img, layers):
     """H x W x 8 float16 base for the GPU: linear Rec.2020 RGB, the four detail_parts() layers, 0."""
     out = np.empty(img.shape[:2] + (8,), np.float16)
@@ -451,19 +589,25 @@ def apply_distortion(img, distortion):
     cx, cy, hx, hy = w / 2, h / 2, w / 2, h / 2
     xs = (np.arange(w, dtype=np.float32) + 0.5 - cx) / hx
     ys = (np.arange(h, dtype=np.float32) + 0.5 - cy) / hy
-    px, py = np.meshgrid(xs, ys)
-    r2 = (px * px + py * py) * 0.5
-    k = (1 + s * r2) / (1 + max(s, 0.0))
-    map_x = (cx + hx * px * k - 0.5).astype(np.float32)
-    map_y = (cy + hy * py * k - 0.5).astype(np.float32)
-    return cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    out = np.empty(img.shape, img.dtype)
+
+    def band(a, b):  # output rows only read their own rows of the maps
+        px, py = np.meshgrid(xs, ys[a:b])
+        r2 = (px * px + py * py) * 0.5
+        k = (1 + s * r2) / (1 + max(s, 0.0))
+        map_x = (cx + hx * px * k - 0.5).astype(np.float32)
+        map_y = (cy + hy * py * k - 0.5).astype(np.float32)
+        cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR, dst=out[a:b], borderMode=cv2.BORDER_REPLICATE)
+
+    in_bands(band, h, h)
+    return out
 
 
 def apply_rotation(img, degrees):
     if abs(degrees) <= 0.0001:
         return img
     h, w = img.shape[:2]
-    return cv2.warpAffine(img, rotation_matrix(w, h, degrees), (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return warp(img, rotation_matrix(w, h, degrees), (w, h))
 
 
 def rotation_matrix(w, h, degrees):
@@ -1127,7 +1271,7 @@ class Engine:
         if r.spots:
             img = heal.apply_spots(img, r.spots)  # healing is baked too; the new photo starts with no spots
         img = self._geometry(img, r)
-        return np.clip(srgb_encode(img), 0.0, 1.0)
+        return srgb_encode_bands(img)
 
     def _kept_linear(self, path, choice):
         """full_linear(), kept for one photo and camera profile at a time: sending the same photo's crop to
