@@ -288,6 +288,41 @@ Lightroom-style user presets live in Inspector → Photo → **My Presets**, rig
 - **Storage:** presets are JSON files in `<library>\presets\` (`presets.py`), so they travel with the library.
 - **One photo to another without saving:** right-click → Copy edit style / Paste edit style.
 
+## Upload to iCloud
+
+`tools\icloud-uploader\` is a small separate tool, not part of the editor. It hands exports to **your own iCloud
+Photos**. Run `iCloud Upload.bat` and drop photos or folders on it or on its window, or use its command line.
+
+- It takes HEIC/HEIF, JPEG and PNG and warns about anything else. Compact HEIF and 16-bit PNG in Display P3 look as
+  edited on iPhone, iPad and Mac.
+- Your files are only read, never changed.
+- It never asks for, stores or types an Apple ID, password or code, and it sends nothing itself.
+
+There are two paths:
+
+1. **iCloud for Windows (automatic):** the tool copies the photos into the folder that Apple's iCloud for Windows app
+   uploads from, and the app uploads them with the account you signed in to.
+   - iCloud for Windows 7 uses `Pictures\iCloud Photos\Uploads`. Later versions upload whatever goes into **iCloud
+     Photos** itself (in Explorer's navigation pane, or Pictures → iCloud Photos).
+   - The tool finds the folder, or you choose it. It then checks each file (being uploaded, in sync, or taken out of
+     the folder) and logs what was sent and when.
+   - Without iCloud for Windows it refuses and points you to the Microsoft Store. You install the app and sign in
+     yourself.
+2. **iCloud website (manual):** the tool opens icloud.com/photos in your default browser and shows the photos in
+   Explorer, already selected. You sign in and drag them onto the page.
+
+**End-to-end encryption:** by default Apple holds the keys to iCloud Photos. Turning on **Advanced Data Protection**
+makes iCloud Photos end-to-end encrypted, except Shared Albums.
+- Turn it on in your Apple ID settings on an iPhone, iPad or Mac: Settings → your name → iCloud → Advanced Data
+  Protection ([Apple's guide](https://support.apple.com/108756)).
+- With it on, iCloud for Windows needs version 14.1 or later.
+- icloud.com can't open your photos until you allow web access and approve the sign-in on a trusted device.
+
+**Why there's no direct upload:** Apple has no public API for uploading to iCloud Photos. Unofficial libraries sign
+in as you with your Apple ID password and two-factor code, which Octane won't handle. So the upload is always done by
+Apple's own app or website. Details and command-line options are in
+[tools/icloud-uploader/README.md](tools/icloud-uploader/README.md).
+
 ## Dialogs
 
 No browser pop-ups: confirmations and alerts are real Windows message boxes (`/api/ui/message`), file and folder
@@ -300,7 +335,7 @@ ColorChecker solver · `gpu_engine.py` export renderer · `develop.wgsl` the col
 scanner · `ai.py` neural tools · `Octane.html` editor · `gpu-preview.html` WebGPU runtime · `pro-ui.html` interface
 shell · `profile-ui.html` Camera Profile tool, chart grid and Output Check · `display_color.py` ICC profiles, export
 tagging and output check · `advisor.py` optional AI suggestions (local Ollama or Codex) · `presets.py` user presets ·
-`ai-ui.html`, `app-ui.html` panels.
+`ai-ui.html`, `app-ui.html` panels · `tools\icloud-uploader\` the separate iCloud Photos upload tool.
 
 ## Verified (2026-10-16)
 
