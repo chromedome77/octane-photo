@@ -290,8 +290,9 @@ Lightroom-style user presets live in Inspector → Photo → **My Presets**, rig
 
 ## Upload to iCloud
 
-`tools\icloud-uploader\` is a small separate tool, not part of the editor. It hands exports to **your own iCloud
-Photos**. Run `iCloud Upload.bat` and drop photos or folders on it or on its window, or use its command line.
+**Quick Windows 11 iCloud Uploader** (`tools\icloud-uploader\`) is a small separate tool, not part of the editor. It
+hands exports to **your own iCloud Photos**. Run `iCloud Upload.bat` and drop photos or folders on it or on its
+window, or use its command line.
 
 - It takes HEIC/HEIF, JPEG and PNG and warns about anything else. Compact HEIF and 16-bit PNG in Display P3 look as
   edited on iPhone, iPad and Mac.

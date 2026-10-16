@@ -204,7 +204,7 @@ class App:
         self.tk, self.ttk = tk, ttk
         self.root = root = tk.Tk()
         self.s = root.winfo_fpixels("1i") / 96
-        root.title("Upload to iCloud Photos · Octane")
+        root.title("Quick Windows 11 iCloud Uploader")
         root.configure(bg=BG)
         icon = up.TOOL_DIR.parents[1] / "assets" / "octane.ico"
         if icon.exists():
@@ -303,7 +303,7 @@ class App:
 
         head = tk.Frame(root, bg=BAR)
         head.pack(fill="x", side="top")
-        tk.Label(head, text="Upload to iCloud Photos", font=self.f_title, fg="#eeeeee", bg=BAR).pack(
+        tk.Label(head, text="Quick Windows 11 iCloud Uploader", font=self.f_title, fg="#eeeeee", bg=BAR).pack(
             anchor="w", padx=px(16), pady=(px(12), 0))
         sub = tk.Label(head, font=self.f_small, fg=DIM, bg=BAR, justify="left", anchor="w", text=(
             "This tool never signs in to Apple and sends nothing itself. Apple's iCloud for Windows app or the "

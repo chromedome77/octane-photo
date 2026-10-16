@@ -1,4 +1,4 @@
-# iCloud uploader
+# Quick Windows 11 iCloud Uploader
 
 This tool hands photos, usually Octane exports, to your own iCloud Photos through Apple's iCloud for Windows app or
 the iCloud website.
