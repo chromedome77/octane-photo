@@ -220,7 +220,10 @@ AI enlarge works on just the cropped area (the size shown is the crop's), and th
 ## Filmstrip exports
 
 For the **35 mm JPEG sheet** and the **interactive HTML filmstrip**, the Export drawer shows a **Photos** picker: click
-a thumbnail to leave it out or put it back (All / None; frames keep the library order). **Filmstrip style** picks the
+a thumbnail to leave it out or put it back (All / None; frames keep the library order). Or pick them in the **Media
+Pool**: Shift-click a range, Ctrl-click to add or drop single photos, then **Export** (two or more selected photos
+become the filmstrip) or right-click → **Filmstrip from N selected…** (opens the interactive filmstrip export) /
+**Add N selected to filmstrip**. **Filmstrip style** picks the
 look (Turbo, Memory page, Taped contact, Portra stack, Mono strip, Night contact, Classic, or the editable B&W collage).
 The interactive page embeds the photos in colour and carries every style as CSS, so its **Theme** menu switches the
 look live (colours, film-stock edge, tilt, single-column portrait layouts, black-and-white or warm tone), and **Save
