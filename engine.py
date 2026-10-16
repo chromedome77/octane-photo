@@ -593,12 +593,34 @@ def read_base_srgb(path):
     fast = _read_png16(path)
     if fast is not None:
         return fast
+    return np.ascontiguousarray(_decode_base(path)[..., ::-1]).astype(np.float32) * (1.0 / 65535.0)
+
+
+def read_base_linear(path):
+    """A stored base layer as float32 linear RGB: _srgb_lut() looked up from the 16-bit samples on the band pool.
+    The same as _srgb_lut()[(read_base_srgb(path) * 65535 + 0.5).astype(np.uint16)], since in float32
+    u * (1 / 65535) * 65535 + 0.5 truncates back to u for all 65536 values (checked exhaustively). ~4.5x faster
+    than that at 42 MP, ~3.5x for a proxy."""
+    lut = _srgb_lut()
+    fast = _read_png16(path, lut)
+    if fast is not None:
+        return fast
+    src = _decode_base(path)[..., ::-1]   # BGR to RGB
+    out = np.empty(src.shape, lut.dtype)
+    # A row at a time: take() copies the indices to intp first. 'clip' writes straight to out ('raise' buffers it)
+    # and never clips here, since every uint16 is an index into the 65536-entry table.
+    in_bands(lambda a, b: [np.take(lut, src[r], out=out[r], mode='clip') for r in range(a, b)], len(src))
+    return out
+
+
+def _decode_base(path):
+    """A stored base layer decoded by cv2, as uint16 in cv2's channel order."""
     data = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_UNCHANGED)
     if data is None:
         raise EngineError('The AI base layer could not be read.')
     if data.dtype != np.uint16:
         data = data.astype(np.uint16) * 257
-    return np.ascontiguousarray(data[..., ::-1]).astype(np.float32) * (1.0 / 65535.0)
+    return data
 
 
 PNG_BAND_BYTES = 4 << 20   # scanline bytes per deflate band
@@ -657,12 +679,13 @@ _PNG_TAIL = b'\x00\x00\x00\x04IDAT'           # write_png16's last IDAT holds on
 _PNG_IEND = b'\x00\x00\x00\x00IEND\xaeB`\x82'
 
 
-def _read_png16(path):
+def _read_png16(path, lut=None):
     """read_base_srgb() of a write_png16() file on the band pool, or None for any other PNG (cv2 reads those). cv2
     inflates and unfilters on one thread; here each band's IDAT is inflated on its own and the Up filter is undone
     as a running sum down the rows, each band starting from the row above it (carried in from the bands' column
     sums). Samples are scaled as cv2's are, so the result is bit-identical. Every CRC, the Adler-32, the length and
-    each row's filter byte are checked. ~10x faster at 42 MP, ~5x for a proxy."""
+    each row's filter byte are checked. ~12x faster at 42 MP, ~7x for a proxy. With lut (65536 float32 entries),
+    each sample is looked up in it instead (read_base_linear)."""
     with open(path, 'rb') as f:
         if f.seek(0, 2) < 73:
             return None
@@ -691,8 +714,15 @@ def _read_png16(path):
             mm[e:e + 2] = b'\x03\x00'      # an empty final block after each sync-flushed band (over its stored CRC)
         line, last = w * 6, len(bands) - 1
         hint = min(h, max(1, PNG_BAND_BYTES // line)) * (line + 1)   # one write_png16 band, inflated in one buffer
+        k = max(1, (768 << 10) // (line * 4))                        # rows per conversion call, see unfilter
         scale = np.float32(1.0 / 65535.0)
         out = np.empty((h, w * 3), np.float32)
+
+        def convert(be, dst):              # big-endian samples, cast and scaled as cv2's, or looked up
+            if lut is None:
+                np.multiply(be, scale, out=dst)
+            else:
+                np.take(lut, be, out=dst, mode='clip')   # see read_base_linear
 
         def inflate(i):
             s, e, crc = bands[i]
@@ -712,17 +742,23 @@ def _read_png16(path):
             return rows, zlib.adler32(raw), np.add.reduce(rows[:, 1:], axis=0, dtype=np.uint8)
 
         def unfilter(rows, top, prev):
-            # Up filter: each byte is the one above plus this one, mod 256; prev is the row above the band.
+            # Up filter: each byte is the one above plus this one, mod 256; prev is the row above the band. Rows are
+            # converted k at a time: fewer calls, while take()'s intp copy of the indices (4 bytes per row byte)
+            # stays under 1 MB. Larger blocks come back from the Windows heap as fresh pages, faulted in on every
+            # call (twice as slow).
+            n = len(rows)
             if line < 4096:                # narrow rows: one running sum down the band beats a call per row
                 u8 = np.cumsum(rows[:, 1:], axis=0, dtype=np.uint8)
                 np.add(u8, prev, out=u8)
-                np.multiply(u8.view('>u2'), scale, out=out[top:top + len(rows)])
+                for i in range(0, n, k):
+                    convert(u8[i:i + k].view('>u2'), out[top + i:top + min(n, i + k)])
                 return
-            cur = np.empty(line, np.uint8)
-            for r, row in enumerate(rows[:, 1:], top):
-                np.add(row, prev, out=cur)
-                np.multiply(cur.view('>u2'), scale, out=out[r])    # big-endian samples, cast and scaled as cv2's
-                prev, cur = cur, prev
+            blk = np.empty((k, line), np.uint8)
+            for i in range(0, n, k):
+                m = min(k, n - i)
+                for j in range(m):
+                    prev = np.add(rows[i + j, 1:], prev, out=blk[j])
+                convert(blk[:m].view('>u2'), out[top + i:top + i + m])
 
         pool, jobs = _pool(), []
         adler, top, carry = 1, 0, np.zeros(line, np.uint8)
@@ -978,7 +1014,7 @@ class Engine:
             hit = self._cache_get(key)
             if hit is not None:
                 return hit.astype(np.float32), True
-        img = _srgb_lut()[(read_base_srgb(src) * 65535 + 0.5).astype(np.uint16)]
+        img = read_base_linear(src)
         if decode_limit:
             img = resize_to(img, decode_limit)
             self._cache_put(key, img.astype(np.float16))
@@ -1084,7 +1120,7 @@ class Engine:
         r = Recipe(recipe)
         base = path.parent / AI_BASE
         if use_ai and base.is_file():
-            img = _srgb_lut()[(read_base_srgb(base) * 65535 + 0.5).astype(np.uint16)]
+            img = read_base_linear(base)
         else:
             img = self._kept_linear(path, r.cameraProfile)
         img = np.ascontiguousarray(img, np.float32)
