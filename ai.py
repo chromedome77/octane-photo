@@ -765,8 +765,9 @@ def _box(a, r):
 
 
 def dehaze(img, strength, job):
-    """The stored base layer is un-exposed linear data (it looks dark), but PGL-Net was trained on normally
-    exposed photos, so the haze estimate is made on the image as the editor displays it. The correction is
+    """A RAW photo's stored base layer is un-exposed linear data (it looks dark), but PGL-Net was trained on
+    normally exposed photos, so the haze estimate is made on the image as the editor displays it: job.base_ev
+    brighter (a JPEG's base is already display-referred and goes in as it is). The correction is
     then fitted as a per-pixel linear map (guided-filter regression, gain never below 1 so contrast can only
     increase), applied to the full-size display image and carried back to the base layer as a linear ratio,
     which keeps full-resolution detail and highlight headroom."""
@@ -774,7 +775,7 @@ def dehaze(img, strength, job):
     session = get_session('dehaze')
     inp = session.get_inputs()[0]
     dtype = np.float16 if 'float16' in inp.type else np.float32
-    gain = 2.0 ** engine.BASELINE_EV
+    gain = 2.0 ** job.base_ev
     lin = engine.srgb_decode(img)
     disp = engine.srgb_encode(np.minimum(lin * gain, 1.0))
     h, w = disp.shape[:2]
