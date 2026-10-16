@@ -388,7 +388,7 @@ its window, in carousel order.
 What it makes:
 - Up to 20 slides in one shape, because Instagram crops every slide to the first one's shape:
   - **4:5** (1080 × 1350), the default; it works everywhere;
-  - **3:4** (1080 × 1440), which matches the profile grid;
+  - **3:4** (1080 × 1440), which matches the profile grid (instagram.com only; the API doesn't take it);
   - **1:1** (1080 × 1080);
   - **1.91:1** (1080 × 566).
 - **Fit:** *Fill* crops to the shape from the centre. *White border* or *Black border* keeps the whole photo, with an
@@ -400,15 +400,37 @@ What it makes:
   - Location, camera and other EXIF data are left out.
   - The slides go into a new folder, `Pictures\Instagram carousels\<date and time>`. Your photos are only read.
 
-**Posting:** *Open Instagram* opens instagram.com in your browser and shows the slides in Explorer, already selected.
-Sign in, click **Create** (+), then drag the slides in, starting the drag on `01.jpg`. You can reorder them in
-Instagram before you post.
+There are two ways to post.
 
-**Why there's no direct upload:** Instagram's publishing API only takes photos from a public web server, and it needs
-a Meta developer app and a Professional account. That would mean putting your photos online first, which breaks
-Octane's privacy rule. Unofficial tools log in with your Instagram password and break Instagram's terms. So the tool
-never logs in or uploads; you post on Instagram yourself. Details and command-line options are in
-[tools/instagram-carousel/README.md](tools/instagram-carousel/README.md).
+**Open Instagram (the default):** it opens instagram.com in your browser and shows the slides in Explorer, already
+selected. Sign in, click **Create** (+), then drag the slides in, starting the drag on `01.jpg`. You can reorder them
+in Instagram before you post. Nothing is uploaded by the tool.
+
+**Publish (opt-in):** this posts directly through **Meta's official Instagram API** (Instagram API with Instagram
+Login, v25.0 on `graph.instagram.com`).
+- **Setup:** it needs a Professional account. You create a Meta developer app with `instagram_business_basic` and
+  `instagram_business_content_publish`, and generate an access token in the app dashboard (Instagram → API setup
+  with Instagram login → Generate token).
+- **Connecting:** paste the token into *Connect…*. The tool shows the @username it belongs to.
+- **The token:**
+  - It's stored only on this PC, encrypted with Windows DPAPI for your Windows account.
+  - It's sent only to graph.instagram.com, refreshed before its 60 days run out, and never shown or logged.
+  - *Forget token* deletes it.
+- **Confirming:** every publish asks first, naming the account, the number of slides and the caption. The command
+  line needs `--yes`.
+- **Limits:** 1–10 slides, shapes from 4:5 to 1.91:1, JPEG, a caption of up to 2,200 characters, 30 hashtags and
+  20 @ mentions, and 50 posts per 24 hours.
+- **The privacy trade-off:** Instagram only takes photos from a public URL.
+  - While publishing, a server on 127.0.0.1 serves only the slides, under a random 32-byte key, through a temporary
+    Cloudflare quick tunnel (`cloudflared`).
+  - The slides are reachable at that unguessable address only for the minute or so that Instagram takes to download
+    them. Cloudflare relays them.
+  - Every request is logged, and the tunnel and server close as soon as publishing ends.
+  - `cloudflared.exe` is downloaded only after you agree. Its SHA-256 is checked, and it must have a valid
+    Cloudflare, Inc. signature.
+
+Unofficial tools, which log in with your Instagram password, are never used. Setup steps, details and command-line
+options are in [tools/instagram-carousel/README.md](tools/instagram-carousel/README.md).
 
 ## Dialogs
 

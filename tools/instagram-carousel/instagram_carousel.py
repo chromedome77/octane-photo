@@ -1,7 +1,10 @@
-"""Make an Instagram carousel from photos and hand it to instagram.com. See README.md.
+"""Make an Instagram carousel from photos, then hand it to instagram.com or publish it with Instagram's API.
+See README.md.
 
     pythonw instagram_carousel.py [photos or folders]          open the window (drop more photos on it)
     python instagram_carousel.py --make [photos] [--open]       make the slides without the window
+    python instagram_carousel.py --make [photos] --publish --caption TEXT --yes
+                                                                 make them and post them with the API
 """
 from __future__ import annotations
 
@@ -12,14 +15,17 @@ import os
 import queue
 import sys
 import threading
+import webbrowser
 from ctypes import wintypes
 from pathlib import Path
 
 import carousel as cr
+import instagram_api as api
 
 FIT_LABELS = {"crop": "Fill (crop)", "white": "White border", "black": "Black border"}
 MARGINS = {0.0: "None", 0.03: "3%", 0.06: "6%"}
 PREVIEW_SOURCE_SIDE = 720
+SETUP_HINT = "Instagram → API setup with Instagram login → Generate token"
 
 
 # ---------------------------------------------------------------- command line
@@ -28,13 +34,20 @@ def main(argv=None) -> int:
     if sys.stdout is None:  # pythonw has no console
         sys.stdout = sys.stderr = open(os.devnull, "w")
     ap = argparse.ArgumentParser(prog="instagram_carousel", description="Make Instagram carousel slides (one shape, "
-                                 "1080 px sRGB JPEGs) from HEIC/HEIF, JPEG or PNG photos and open instagram.com. "
-                                 "Nothing is uploaded by this tool.")
+                                 "1080 px sRGB JPEGs) from HEIC/HEIF, JPEG or PNG photos, then open instagram.com, "
+                                 "or post them with Instagram's official API (--publish). Nothing is uploaded "
+                                 "unless you publish.")
     ap.add_argument("paths", nargs="*", help="photos or folders, in carousel order")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--make", action="store_true", help="make the slides without opening the window")
     mode.add_argument("--install-sendto", action="store_true", help="add this tool to Explorer's Send to menu")
     mode.add_argument("--uninstall-sendto", action="store_true", help="remove it from Send to again")
+    mode.add_argument("--connect", action="store_true", help="paste an Instagram User access token (hidden while "
+                      "you paste), check it and save it encrypted")
+    mode.add_argument("--account", action="store_true", help="show the connected account and its publishing limit")
+    mode.add_argument("--forget-token", action="store_true", help="delete the saved access token from this PC")
+    mode.add_argument("--get-cloudflared", action="store_true", help="download Cloudflare's cloudflared.exe for "
+                      "publishing (needs --yes)")
     ap.add_argument("--aspect", choices=list(cr.SHAPES), default="4:5", help="slide shape (default 4:5)")
     ap.add_argument("--fit", choices=list(cr.FITS), default="crop", help="fill and crop, or fit inside a border")
     ap.add_argument("--margin", type=float, default=0, metavar="PERCENT",
@@ -44,6 +57,11 @@ def main(argv=None) -> int:
     ap.add_argument("--out", type=Path, help="save into this new or empty folder (default: a new dated folder in "
                     "Pictures\\Instagram carousels)")
     ap.add_argument("--open", action="store_true", help="with --make: open instagram.com and the slides afterwards")
+    ap.add_argument("--publish", action="store_true", help="with --make: post the slides publicly with Instagram's "
+                    "API, as the connected account (needs --yes)")
+    ap.add_argument("--caption", default="", help="with --publish: the caption")
+    ap.add_argument("--caption-file", type=Path, help="with --publish: read the caption from this UTF-8 text file")
+    ap.add_argument("--yes", action="store_true", help="confirm posting publicly (or downloading cloudflared)")
     ap.add_argument("--sendto-dir", type=Path, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
@@ -53,6 +71,16 @@ def main(argv=None) -> int:
     if args.uninstall_sendto:
         print("Removed from Send to." if cr.uninstall_sendto(args.sendto_dir) else "It wasn't in Send to.")
         return 0
+    if args.connect:
+        return cli_connect()
+    if args.account:
+        return cli_account()
+    if args.forget_token:
+        return cli_forget()
+    if args.get_cloudflared:
+        return cli_get_cloudflared(args.yes)
+    if args.publish and not args.make:
+        ap.error("--publish goes with --make")
     if args.make:
         return cli_make(args)
     return run_window(args.paths)
@@ -66,6 +94,21 @@ def cli_make(args) -> int:
         print("Nothing to make: give HEIC/HEIF, JPEG or PNG photos, or folders of them.")
         return 1
     settings = cr.Settings(args.aspect, args.fit, max(0.0, min(args.margin, 20)) / 100, args.panorama)
+    account, caption = None, ""
+    if args.publish:
+        try:
+            caption = args.caption_file.read_text("utf-8-sig") if args.caption_file else args.caption
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"Can't read the caption file: {e}")
+            return 1
+        caption = caption.strip()
+        account = api.load_account()
+        problems = publish_blockers(account, settings, len(photos), caption)
+        if problems:
+            for problem in problems:
+                print(f"Can't publish: {problem}.")
+            print("Nothing was made or posted.")
+            return 1
     try:
         result = cr.make(photos, settings, args.out, progress=print)
     except (OSError, ValueError) as e:
@@ -75,9 +118,167 @@ def cli_make(args) -> int:
         print(f"note: {note}")
     w, h = settings.size
     print(f"Made {len(result.files)} slide(s), {w} x {h} px, in {result.folder}")
+    if args.publish:
+        return cli_publish(account, result.files, settings, caption, args.yes)
     if args.open:
         cr.open_instagram(result.files)
         print(f"Opened {cr.INSTAGRAM_URL} and the slides in Explorer. Sign in, click Create, then drag the slides in.")
+    return 0
+
+
+def publish_blockers(account, settings: cr.Settings, photos: int, caption: str) -> list[str]:
+    """What stops a carousel with these settings from being published with the API, before anything is made."""
+    problems = []
+    if account is None:
+        problems.append("no Instagram account is connected; run --connect first")
+    if settings.shape not in api.SHAPES:
+        problems.append(f"Instagram's API takes shapes from 4:5 to 1.91:1, so use --aspect {', '.join(api.SHAPES)} "
+                        f"({settings.shape} can only be posted on instagram.com)")
+    count = photos if settings.panorama is None else settings.panorama or 0
+    if count > api.MAX_SLIDES:
+        problems.append(f"the API posts up to {api.MAX_SLIDES} slides, and this would make {count} (instagram.com "
+                        f"takes up to {cr.MAX_SLIDES})")
+    return problems + [p[0].lower() + p[1:] for p in api.caption_problems(caption)]
+
+
+def post_summary(account: api.Account, files: list[Path], shape: str, caption: str, longest: int | None = None) -> str:
+    """What a post will be: the account, the slides and the caption. Shown before every publish."""
+    from PIL import Image
+    with Image.open(files[0]) as im:
+        w, h = im.size
+    shown = caption
+    if longest and len(caption) > longest:
+        shown = f"{caption[:longest]}… ({len(caption) - longest:,} more characters)"
+    what = f"{len(files)} slides" if len(files) > 1 else "1 photo (a single post, not a carousel)"
+    return (f"Post publicly to Instagram as @{account.username}?\n\n"
+            f"{what}, {shape} ({w} × {h} px), from {files[0].parent}\n"
+            f"Caption: {('“' + shown + '”') if caption else '(none)'}\n\n"
+            "Instagram downloads the slides from this PC through a temporary Cloudflare tunnel, at a random address "
+            "that closes as soon as publishing ends. The post is public as soon as it's published.")
+
+
+def fresh(account: api.Account, log=None) -> api.Account:
+    """The account with its token refreshed if it's a day old or more (a failed refresh keeps the current one)."""
+    if not api.needs_refresh(account):
+        return account
+    try:
+        account = api.refresh_account(account)
+        if log:
+            log(f"Refreshed the access token: {account.describe()}")
+    except (api.ApiError, OSError) as e:
+        if log:
+            log(f"Couldn't refresh the access token: {e}")
+    return account
+
+
+def cli_publish(account: api.Account, files: list[Path], settings: cr.Settings, caption: str, yes: bool) -> int:
+    problems = api.slide_problems(files)
+    if problems:
+        for problem in problems:
+            print(f"Can't publish: {problem}.")
+        print("The slides were kept; nothing was posted.")
+        return 1
+    print()
+    print(post_summary(account, files, settings.shape, caption))
+    print()
+    if not yes:
+        print("Not posted. Run it again with --yes to post this publicly.")
+        return 2
+    if api.find_cloudflared() is None:
+        print("Not posted: publishing needs Cloudflare's cloudflared.exe for the tunnel. Get it with "
+              "--get-cloudflared --yes, then try again.")
+        return 1
+    log = api.Log(print, account.token)
+    account = fresh(account, log)
+    log.hidden.append(account.token)
+    try:
+        published = api.publish(account, files, caption, log=log)
+    except api.ApiError as e:
+        log(f"Not published: {e}")
+        return 1
+    print(f"Posted {published.slides} slide(s) as @{account.username}: {published.permalink or published.media_id}")
+    return 0
+
+
+def cli_connect() -> int:
+    import getpass
+    print("Paste the Instagram User access token you generated in the Meta App Dashboard "
+          f"({SETUP_HINT}). It isn't shown while you paste.")
+    try:
+        token = getpass.getpass("Access token: ")
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled; nothing was saved.")
+        return 1
+    try:
+        account = api.connect(token)
+    except api.ApiError as e:
+        print(f"Not connected: {e}")
+        return 1
+    try:
+        answer = input(f"This token belongs to @{account.username} (Instagram account {account.user_id}). "
+                       "Save it? [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Nothing was saved.")
+        return 1
+    path = api.save_account(account)
+    print(f"Connected as @{account.username}. The token is saved encrypted for this Windows user in {path}.")
+    return 0
+
+
+def cli_account() -> int:
+    account = api.load_account()
+    if account is None:
+        print("No Instagram account is connected. Run --connect to paste an access token.")
+        return 1
+    account = fresh(account, print)
+    try:
+        graph = api.Graph(account.token)
+        user_id, username = graph.me()
+        used, total = graph.publishing_limit(user_id)
+    except api.ApiError as e:
+        print(f"@{account.username}: {e}")
+        return 1
+    print(f"Connected as {account.describe()} (Instagram account {user_id})")
+    if username != account.username:
+        print(f"Instagram now calls it @{username}.")
+    print(f"API posts in the last 24 hours: {used} of {total}")
+    return 0
+
+
+def cli_forget() -> int:
+    account = api.load_account()
+    if not api.forget_account():
+        print("No token was saved.")
+        return 0
+    print(f"Deleted the saved token{f' for @{account.username}' if account else ''}. Instagram keeps a token valid "
+          "until it expires; to revoke it now, remove the app in Instagram's settings under Apps and websites.")
+    return 0
+
+
+def cli_get_cloudflared(yes: bool) -> int:
+    have = api.find_cloudflared()
+    try:
+        if have:
+            print(f"Already there: {have}, signed by {api.verify_cloudflared(have)}")
+            return 0
+        release = api.cloudflared_release()
+    except api.ApiError as e:
+        print(e)
+        return 1
+    print(f"cloudflared {release.tag}: {api.CLOUDFLARED_ASSET}, {release.size:,} bytes "
+          f"({release.size / 2**20:.1f} MB)\nfrom {release.url}\ninto {api.cloudflared_dir()}\n"
+          "It is only run while publishing, and only if it's validly signed by Cloudflare, Inc.")
+    if not yes:
+        print("Not downloaded. Run it again with --yes to download it.")
+        return 2
+    try:
+        path = api.download_cloudflared(release, progress=print)
+    except api.ApiError as e:
+        print(e)
+        return 1
+    print(f"Downloaded {path}: the size and SHA-256 match GitHub's, and it's signed by {api.CLOUDFLARED_SIGNER}")
     return 0
 
 
@@ -89,10 +290,8 @@ BOX, BOX_LINE, GOOD = "#1a1a1a", "#3c3c3c", "#7cc47f"
 
 
 def settings_path() -> Path:
-    """Remembered window choices (shape, fit, margin, output folder). OCTANE_IG_HOME overrides it (tests)."""
-    base = os.environ.get("OCTANE_IG_HOME") or os.path.join(
-        os.environ.get("LOCALAPPDATA") or str(Path.home()), "Octane Instagram Carousel")
-    return Path(base) / "settings.json"
+    """Remembered window choices (shape, fit, margin, output folder), in the tool's data folder."""
+    return cr.data_dir() / "settings.json"
 
 
 def run_window(paths) -> int:
@@ -162,8 +361,9 @@ class App:
                 root.iconbitmap(default=str(icon))
             except tk.TclError:
                 pass
-        root.geometry(f"{self.px(880)}x{self.px(840)}")
-        root.minsize(self.px(720), self.px(720))
+        height = max(self.px(720), min(self.px(1000), root.winfo_screenheight() - self.px(80)))
+        root.geometry(f"{self.px(880)}x{height}")
+        root.minsize(self.px(720), min(self.px(780), height))
         families = set(tkfont.families(root))
         ui = next((f for f in ("Segoe UI Variable Text", "Segoe UI") if f in families), "TkDefaultFont")
         display = "Bahnschrift" if "Bahnschrift" in families else ui
@@ -178,6 +378,9 @@ class App:
         self.load_queue: queue.Queue = queue.Queue()
         self.busy = False
         self.last_files: list[Path] = []
+        self.made_key = self._making_key = None  # (photos, settings) of the slides in last_files
+        self.account = api.load_account()  # the connected Instagram account, decrypted with DPAPI
+        self.account_note = ""
         self.preview_images = []
         self._preview_job = None
         saved = self._load_saved()
@@ -192,11 +395,11 @@ class App:
         for var in (self.shape, self.fit, self.margin, self.panorama, self.slides_n):
             var.trace_add("write", lambda *_: self._options_changed())
         self._options_changed()
+        self._show_account()
         root.update_idletasks()
-        try:  # dark title bar, like Octane (DWMWA_USE_IMMERSIVE_DARK_MODE)
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(int(root.wm_frame(), 16), 20, ctypes.byref(ctypes.c_int(1)), 4)
-        except (AttributeError, OSError, ValueError):
-            pass
+        self._dark_title(root)
+        if self.account and api.needs_refresh(self.account):
+            threading.Thread(target=self._refresh_worker, args=(self.account,), daemon=True).start()
         self.drop = None
         if sys.platform == "win32":
             try:
@@ -211,6 +414,14 @@ class App:
 
     def px(self, n: float) -> int:
         return int(round(n * self.s))
+
+    @staticmethod
+    def _dark_title(window):
+        try:  # dark title bar, like Octane (DWMWA_USE_IMMERSIVE_DARK_MODE)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(int(window.wm_frame(), 16), 20, ctypes.byref(ctypes.c_int(1)),
+                                                       4)
+        except (AttributeError, OSError, ValueError):
+            pass
 
     # ---------------------------------------------------------------- remembered choices
 
@@ -310,8 +521,9 @@ class App:
             anchor="w", padx=px(16), pady=(px(12), 0))
         sub = tk.Label(head, font=self.f_small, fg=DIM, bg=BAR, justify="left", anchor="w", text=(
             "Makes carousel slides in one shape: 1080 px sRGB JPEGs, numbered in order, with location and camera "
-            "data removed. Then it opens instagram.com, where you sign in and post them yourself. This tool never "
-            "logs in or uploads, and your photos are only read."))
+            "data removed. Post them yourself on instagram.com with Open Instagram, or connect a Professional "
+            "account and publish them with Instagram's official API. Your photos are only read, and nothing is "
+            "uploaded unless you publish."))
         sub.pack(fill="x", padx=px(16), pady=(px(2), px(12)))
         self._wrap(sub)
         tk.Frame(root, bg=LINE, height=1).pack(fill="x", side="top")
@@ -336,6 +548,7 @@ class App:
         self.out_label.pack(side="left", padx=(px(8), 0))
         self._link(actions, "Change…", self.choose_out, bg=BG).pack(side="left", padx=(px(10), 0))
         self._show_out()
+        self._build_publish()
 
         preview = tk.Frame(root, bg=PANEL, padx=px(14), pady=px(10))
         preview.pack(fill="x", side="bottom", padx=px(16))
@@ -423,6 +636,328 @@ class App:
         self.empty = tk.Label(frame, text="Drop HEIC, JPEG or PNG photos or folders here, in carousel order\n"
                               "or use Add photos…", font=self.f_ui, fg=FAINT, bg=BOX, justify="center")
         self._refresh_list()
+
+    def _build_publish(self):
+        """The Instagram API panel, just above the action row: account, Connect…, caption and Publish."""
+        tk, px = self.tk, self.px
+        pub = tk.Frame(self.root, bg=PANEL, padx=px(14), pady=px(10))
+        pub.pack(fill="x", side="bottom", padx=px(16), pady=(px(10), 0))
+        top = tk.Frame(pub, bg=PANEL)
+        top.pack(fill="x")
+        tk.Label(top, text="PUBLISH WITH INSTAGRAM API", font=self.f_head, fg=DIM, bg=PANEL).pack(side="left")
+        self.account_label = tk.Label(top, text="", font=self.f_small, fg=FAINT, bg=PANEL)
+        self.account_label.pack(side="left", padx=(px(8), 0))
+        self.forget_link = self._link(top, "", self.forget_token, bg=PANEL)
+        self.forget_link.pack(side="right")
+        self.connect_button = self._button(top, "Connect…", self.connect)
+        self.connect_button.pack(side="right", padx=(0, px(12)))
+        row = tk.Frame(pub, bg=PANEL)
+        row.pack(fill="x", pady=(px(8), 0))
+        self.publish_button = self._button(row, "Publish", self.publish)
+        self.publish_button.pack(side="right", anchor="n", padx=(px(10), 0))
+        box = tk.Frame(row, bg=BOX_LINE, padx=1, pady=1)
+        box.pack(side="left", fill="x", expand=True)
+        self.caption = tk.Text(box, height=3, wrap="word", font=self.f_ui, bg=BOX, fg=TEXT, insertbackground=TEXT,
+                               selectbackground="#3d3d3d", relief="flat", bd=0, highlightthickness=0,
+                               padx=px(6), pady=px(4), undo=True)
+        self.caption.pack(fill="x")
+        self.caption.bind("<<Modified>>", self._caption_changed)
+        self.caption_hint = tk.Label(box, text="Caption (optional)", font=self.f_ui, fg=FAINT, bg=BOX)
+        self.caption_hint.bind("<Button-1>", lambda e: self.caption.focus_set())
+        info = tk.Frame(pub, bg=PANEL)
+        info.pack(fill="x", pady=(px(4), 0))
+        self.caption_count = tk.Label(info, text="", font=self.f_small, fg=FAINT, bg=PANEL)
+        self.caption_count.pack(side="right", anchor="n")
+        self.publish_hint = tk.Label(info, text="", font=self.f_small, fg=FAINT, bg=PANEL, anchor="w", justify="left")
+        self.publish_hint.pack(side="left", fill="x", expand=True)
+        self._wrap(self.publish_hint)
+
+    # ---------------------------------------------------------------- Instagram API
+
+    def _caption_text(self) -> str:
+        return self.caption.get("1.0", "end-1c")
+
+    def _caption_changed(self, _event=None):
+        self.caption.edit_modified(False)  # so <<Modified>> fires on the next change too
+        self._update_publish()
+
+    def _key(self):
+        return tuple(self.photos), self.settings()
+
+    def _publish_block(self) -> str | None:
+        """Why Publish can't run right now, or None."""
+        if self.account is None:
+            return "Connect an Instagram Professional account to publish directly. The README has the setup steps."
+        settings = self.settings()
+        if settings.shape not in api.SHAPES:
+            return ("Instagram's API takes shapes from 4:5 to 1.91:1, so 3:4 can only be posted with "
+                    "Open Instagram.")
+        count = len(self.photos) if settings.panorama is None else settings.panorama or 0
+        if count > api.MAX_SLIDES:
+            return (f"Instagram's API posts up to {api.MAX_SLIDES} slides; this carousel would have {count}. "
+                    f"Remove some, or use Open Instagram (up to {cr.MAX_SLIDES}).")
+        problems = api.caption_problems(self._caption_text())
+        if problems:
+            return problems[0] + "."
+        if not self.last_files or self.made_key != self._key():
+            return "Make carousel first: Publish posts the slides you made."
+        if len(self.last_files) > api.MAX_SLIDES:
+            return (f"This carousel has {len(self.last_files)} slides and Instagram's API posts up to "
+                    f"{api.MAX_SLIDES}. Choose fewer panorama slides, or use Open Instagram.")
+        return None
+
+    def _update_publish(self):
+        if not hasattr(self, "publish_button"):
+            return
+        text = self._caption_text()
+        chars, tags, mentions = api.caption_counts(text)
+        self.caption_count.config(text=f"{chars:,} / {api.CAPTION_MAX:,} characters · {tags} / {api.HASHTAGS_MAX} "
+                                       f"hashtags · {mentions} / {api.MENTIONS_MAX} @",
+                                  fg=WARN if api.caption_problems(text) else FAINT)
+        if text:
+            self.caption_hint.place_forget()
+        else:
+            self.caption_hint.place(x=self.px(7), y=self.px(4))
+        block = self._publish_block()
+        self.publish_button.config(state="disabled" if block or self.busy else "normal")
+        self.connect_button.config(state="disabled" if self.busy else "normal")
+        n = len(self.last_files)
+        self.publish_hint.config(text=block or (f"Posts the {n} slide{'s' if n != 1 else ''} publicly as "
+                                                f"@{self.account.username}. You'll be asked to confirm first."),
+                                 fg=FAINT if block else DIM)
+
+    def _show_account(self):
+        if self.account:
+            self.account_label.config(text=f"Connected as {self.account.describe()}{self.account_note}",
+                                      fg=WARN if self.account_note else GOOD)
+            self.forget_link.config(text="Forget token")
+        else:
+            self.account_label.config(text="Not connected", fg=FAINT)
+            self.forget_link.config(text="")
+        self._update_publish()
+
+    def _refresh_worker(self, account):
+        """Background: refresh a token that's a day old or more, so it keeps its 60 days."""
+        try:
+            self.events.put(("account", api.refresh_account(account), None))
+        except api.ApiError as e:
+            if e.kind == "token":
+                self.events.put(("account-note", " · the token is no longer valid; Connect again", None))
+        except OSError:
+            pass
+
+    def connect(self):
+        """Paste a token (masked), check it with GET /me, then save it encrypted."""
+        tk, px = self.tk, self.px
+        if self.busy:
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Connect an Instagram account")
+        dlg.configure(bg=BG, padx=px(18), pady=px(14))
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        token = tk.StringVar()
+        checked: dict = {"account": None}
+        answers: queue.Queue = queue.Queue()
+
+        def check():
+            check_button.config(state="disabled")
+            save_button.config(state="disabled")
+            result.config(text="Checking with Instagram…", fg=DIM)
+            value = token.get()
+            threading.Thread(target=lambda: answers.put(self._attempt(lambda: api.connect(value))),
+                             daemon=True).start()
+            self.root.after(100, wait)
+
+        def wait():
+            if not dlg.winfo_exists():
+                return
+            try:
+                ok, value = answers.get_nowait()
+            except queue.Empty:
+                self.root.after(100, wait)
+                return
+            check_button.config(state="normal")
+            if ok and value.token == token.get().strip():
+                checked["account"] = value
+                result.config(text=f"This token belongs to @{value.username} (Instagram account {value.user_id}). "
+                                   "Save it to publish as this account?", fg=GOOD)
+                save_button.config(state="normal")
+                self._accent(save_button, True)
+                self._accent(check_button, False)
+            elif not ok:
+                result.config(text=value, fg=WARN)
+
+        def save():
+            account = checked["account"]
+            if account is None or account.token != token.get().strip():
+                return
+            try:
+                api.save_account(account)
+            except OSError as e:
+                result.config(text=f"Couldn't save it: {e}", fg=WARN)
+                return
+            self.account, self.account_note = account, ""
+            close()
+            self._show_account()
+            self.say(f"Connected as @{account.username}. The token is saved on this PC, encrypted for your Windows "
+                     "account.", GOOD)
+
+        def changed(*_):
+            checked["account"] = None
+            save_button.config(state="disabled")
+            self._accent(save_button, False)
+            self._accent(check_button, True)
+
+        def paste():
+            try:
+                token.set(self.root.clipboard_get().strip())
+            except tk.TclError:
+                result.config(text="The clipboard has no text.", fg=WARN)
+
+        def close():
+            token.set("")
+            dlg.grab_release()
+            dlg.destroy()
+
+        tk.Label(dlg, justify="left", anchor="w", wraplength=px(470), font=self.f_small, fg=DIM, bg=BG, text=(
+            "Paste the Instagram User access token you generated for your Professional account in the Meta App "
+            f"Dashboard ({SETUP_HINT}). The README has the setup steps.\n\n"
+            "The tool checks it with Instagram, then keeps it only on this PC, encrypted for your Windows account. "
+            "It's never shown, printed or logged.")).pack(fill="x")
+        row = tk.Frame(dlg, bg=BG)
+        row.pack(fill="x", pady=(px(12), 0))
+        entry = tk.Entry(row, textvariable=token, show="•", font=self.f_ui, bg=BOX, fg=TEXT, insertbackground=TEXT,
+                         relief="flat", highlightthickness=1, highlightbackground=BOX_LINE, highlightcolor=ACCENT)
+        entry.pack(side="left", fill="x", expand=True, ipady=px(3))
+        self._button(row, "Paste", paste).pack(side="left", padx=(px(6), 0))
+        result = tk.Label(dlg, text="", font=self.f_small, fg=DIM, bg=BG, anchor="w", justify="left",
+                          wraplength=px(470))
+        result.pack(fill="x", pady=(px(10), 0))
+        buttons = tk.Frame(dlg, bg=BG)
+        buttons.pack(fill="x", pady=(px(12), 0))
+        self._button(buttons, "Cancel", close).pack(side="right")
+        save_button = self._button(buttons, "Save", save)
+        save_button.pack(side="right", padx=(0, px(6)))
+        save_button.config(state="disabled")
+        check_button = self._button(buttons, "Check", check, accent=True)
+        check_button.pack(side="right", padx=(0, px(6)))
+        token.trace_add("write", changed)
+        entry.bind("<Return>", lambda e: check())
+        dlg.bind("<Escape>", lambda e: close())
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        dlg.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + self.px(120)
+        dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self._dark_title(dlg)
+        dlg.grab_set()
+        entry.focus_set()
+
+    @staticmethod
+    def _attempt(fn):
+        try:
+            return True, fn()
+        except (api.ApiError, ValueError, OSError) as e:
+            return False, str(e)
+
+    def forget_token(self):
+        from tkinter import messagebox
+        if self.account is None or self.busy:
+            return
+        if not messagebox.askyesno("Forget token", f"Delete the saved access token for @{self.account.username} "
+                                   "from this PC?\n\nInstagram keeps a token valid until it expires. To revoke it "
+                                   "now, remove the app in Instagram's settings under Apps and websites.",
+                                   icon="question", default="no", parent=self.root):
+            return
+        api.forget_account()
+        self.account, self.account_note = None, ""
+        self._show_account()
+        self.say("Deleted the saved token.")
+
+    def publish(self):
+        from tkinter import messagebox
+        if self.busy:
+            return
+        block = self._publish_block()
+        if block:
+            self.say(block, WARN)
+            return
+        problems = api.slide_problems(self.last_files)
+        if problems:
+            messagebox.showwarning("Can't publish", "\n".join(problems), parent=self.root)
+            return
+        if api.find_cloudflared() is None:
+            self._set_busy(True)
+            self.say("Publishing needs Cloudflare's cloudflared.exe. Looking up the latest release…")
+            threading.Thread(target=lambda: self.events.put(("cloudflared-release", *self._attempt(
+                api.cloudflared_release))), daemon=True).start()
+            return
+        self._confirm_publish()
+
+    def _offer_cloudflared(self, release: api.Release):
+        from tkinter import messagebox
+        if not messagebox.askyesno("Download cloudflared?", (
+                "Instagram downloads the slides from a public web address, so publishing opens a temporary "
+                "Cloudflare quick tunnel to this PC. That needs Cloudflare's cloudflared.exe, which isn't on this PC "
+                "yet.\n\nDownload it now?\n\n"
+                f"File: {api.CLOUDFLARED_ASSET}, {release.size / 2**20:.1f} MB, version {release.tag}\n"
+                f"From: {release.url}\nInto: {api.cloudflared_dir()}\n\n"
+                "Its size and SHA-256 are checked against GitHub's, and it only runs if it's validly signed by "
+                "Cloudflare, Inc."), icon="question", default="no", parent=self.root):
+            self._set_busy(False)
+            self.say("cloudflared wasn't downloaded, so nothing was posted. Open Instagram still works.")
+            return
+
+        def work():
+            try:
+                path = api.download_cloudflared(release, lambda m: self.events.put(("progress", m, None)))
+                self.events.put(("cloudflared-ready", path, None))
+            except api.ApiError as e:
+                self.events.put(("cloudflared-failed", str(e), None))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _confirm_publish(self):
+        from tkinter import messagebox
+        files, caption, account = list(self.last_files), self._caption_text().strip(), self.account
+        if not messagebox.askyesno("Publish to Instagram", post_summary(account, files, self.made_key[1].shape,
+                                                                        caption, longest=600),
+                                   icon="warning", default="no", parent=self.root):
+            self.say("Nothing was posted.")
+            return
+        self._set_busy(True)
+        threading.Thread(target=self._publish_worker, args=(account, files, caption), daemon=True).start()
+
+    def _publish_worker(self, account, files, caption):
+        log = api.Log(lambda m: self.events.put(("progress", m, None)), account.token)
+        try:
+            account = fresh(account)
+            log.hidden.append(account.token)
+            self.events.put(("account", account, None))
+            self.events.put(("published", api.publish(account, files, caption, log=log), None))
+        except api.ApiError as e:
+            log(f"Not published: {e}")
+            self.events.put(("publish-failed", str(e), e.kind))
+        except Exception as e:  # reported rather than lost in the thread
+            message = api.redact(f"{type(e).__name__}: {e}", *log.hidden)
+            log(f"Not published: {message}")
+            self.events.put(("publish-failed", message, "other"))
+
+    def _published(self, published: api.Published):
+        from tkinter import messagebox
+        self._set_busy(False)
+        where = published.permalink or f"media {published.media_id}"
+        self.say(f"Published {published.slides} slide{'s' if published.slides != 1 else ''} as "
+                 f"@{self.account.username}: {where}. The tunnel is closed.", GOOD)
+        if published.permalink and messagebox.askyesno(
+                "Published", f"The post is live on Instagram as @{self.account.username}:\n{published.permalink}\n\n"
+                "Open it in your browser?", parent=self.root):
+            webbrowser.open(published.permalink, new=2)
+
+    def _set_busy(self, busy: bool):
+        self.busy = busy
+        self.make_button.config(state="disabled" if busy else "normal")
+        self._update_publish()
 
     # ---------------------------------------------------------------- photos
 
@@ -537,6 +1072,7 @@ class App:
             self._accent(self.make_button, True)
             self._accent(self.open_button, False)
         self._save()
+        self._update_publish()
         if self._preview_job:
             self.root.after_cancel(self._preview_job)
         self._preview_job = self.root.after(120, self.render_preview)
@@ -603,8 +1139,8 @@ class App:
             messagebox.showwarning("Can't read some photos", "Remove these first:\n\n" + "\n".join(bad),
                                    parent=self.root)
             return
-        self.busy = True
-        self.make_button.config(state="disabled")
+        self._making_key = self._key()
+        self._set_busy(True)
         settings, photos, out = self.settings(), list(self.photos), cr.default_out_dir(self.out_base)
         threading.Thread(target=self._make_worker, args=(photos, settings, out), daemon=True).start()
 
@@ -616,15 +1152,15 @@ class App:
             self.events.put(("make-failed", f"{type(e).__name__}: {e}", None))
 
     def _made(self, result: cr.Result):
-        self.busy = False
-        self.make_button.config(state="normal")
-        self.last_files = result.files
+        self.last_files, self.made_key = result.files, self._making_key
+        self._set_busy(False)
         self.open_button.config(state="normal")
         self._accent(self.open_button, True)
         self._accent(self.make_button, False)
         notes = (" " + " ".join(f"{n}." for n in result.notes)) if result.notes else ""
+        ready = self.account is not None and self._publish_block() is None
         self.say(f"Made {len(result.files)} slides in the folder “{result.folder.name}”. "
-                 f"Next: Open Instagram.{notes}",
+                 f"Next: Open Instagram{', or Publish' if ready else ''}.{notes}",
                  WARN if result.notes else GOOD)
 
     def open_instagram(self):
@@ -663,10 +1199,41 @@ class App:
                 self._made(a)
             elif kind == "make-failed":
                 from tkinter import messagebox
-                self.busy = False
-                self.make_button.config(state="normal")
+                self._set_busy(False)
                 self.say("Nothing was saved.", ACCENT)
                 messagebox.showwarning("Carousel not made", a, parent=self.root)
+            elif kind == "account":
+                if self.account and a.user_id == self.account.user_id:
+                    self.account, self.account_note = a, ""
+                    self._show_account()
+            elif kind == "account-note":
+                self.account_note = a
+                self._show_account()
+            elif kind == "cloudflared-release":
+                if a:
+                    self._offer_cloudflared(b)
+                else:
+                    self._set_busy(False)
+                    self.say(f"Nothing was posted: {b}", ACCENT)
+            elif kind == "cloudflared-ready":
+                self._set_busy(False)
+                self.say(f"cloudflared is ready ({a}), and its Cloudflare signature checks out.", GOOD)
+                self._confirm_publish()
+            elif kind == "cloudflared-failed":
+                from tkinter import messagebox
+                self._set_busy(False)
+                self.say("cloudflared wasn't installed, so nothing was posted.", ACCENT)
+                messagebox.showwarning("cloudflared not installed", a, parent=self.root)
+            elif kind == "published":
+                self._published(a)
+            elif kind == "publish-failed":
+                from tkinter import messagebox
+                self._set_busy(False)
+                if b == "token":
+                    self.account_note = " · the token is no longer valid; Connect again"
+                    self._show_account()
+                self.say(f"Not published: {a}", ACCENT)
+                messagebox.showwarning("Not published", a, parent=self.root)
         if changed:
             self._refresh_list()
         self.root.after(100, self._tick)
