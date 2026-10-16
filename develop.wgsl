@@ -8,6 +8,12 @@
 // saturation / vibrance, grading) -> post-crop vignette -> view transform (AgX or standard) -> primaries
 // (lift / gamma / gain, contrast / pivot, colour boost) -> parametric curve -> point curves -> grain -> overlays.
 //
+// Local adjustments (masks): vector brush strokes, linear and radial gradients from the recipe, rasterised here
+// per pixel in the coordinates of the uncropped, unrotated photo (Frame.g0..g4 map each output pixel back through
+// crop, straighten, perspective and lens distortion), so the preview, a zoomed region and export tiles all draw
+// the same mask. Like Lightroom, each mask's sliders are offsets added to the global sliders, weighted by the
+// mask, inside the same scene-referred stages (sharpness and noise act on the base before develop()).
+//
 // Parameter slots. gpu-preview.html and gpu_engine.py both parse the `// @param <recipe key> [length] [curve]
 // [=default]` comments below, so this list is the only definition of the parameter layout.
 const I_EXPOSURE: u32 = 0u;        // @param exposure
@@ -111,7 +117,16 @@ struct Frame {
   c: vec4<u32>,  // probe x, y; flags; source height
   d: vec4<u32>,  // scope sample grid width, height; source margin around the tile; source width
   e: vec4<f32>,  // scene airlight rgb; 1 when the detail layers are present
-  f: vec4<f32>,  // base pixels per full-resolution pixel (sharpening radius); Zone System zone to highlight + 1 (0 = none); unused
+  f: vec4<f32>,  // base pixels per full-resolution pixel (sharpening radius); Zone System zone to highlight + 1 (0 = none);
+                 // mask overlay: packed index of the shown mask + 1 (0 = none); overlay style (0 red tint, 1 grey mask)
+  // Output pixel -> source (uncropped, unrotated photo) position, all in normalised 0..1 coordinates: crop box in the
+  // straightened frame (g3), inverse straighten + perspective homography (rows g0..g2), then the lens distortion
+  // remap (g4.x). g4.yz is the source's width and height over its long edge, so distances are in long-edge units.
+  g0: vec4<f32>,
+  g1: vec4<f32>,
+  g2: vec4<f32>,
+  g3: vec4<f32>,
+  g4: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> P: array<vec4<f32>, 64>;
@@ -123,6 +138,8 @@ struct Frame {
 @group(0) @binding(5) var<storage, read_write> outBuf: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> probeOut: array<vec4<f32>, 8>;
 @group(0) @binding(7) var<storage, read_write> scopeBins: array<atomic<u32>>;
+// Masks, packed by buildMasks() (gpu-preview.html) and pack_masks() (local_edits.py); layout above masks_local().
+@group(0) @binding(8) var<storage, read> maskData: array<vec4<f32>>;
 
 const LUM2020 = vec3<f32>(0.2627002, 0.6779981, 0.0593017);
 const LUM709 = vec3<f32>(0.2126390, 0.7151687, 0.0721923);
@@ -349,21 +366,168 @@ fn calibration() -> mat3x3<f32> {
   return mat3x3<f32>(cr * d.x, cg * d.y, cb * d.z);
 }
 
+// ---------------------------------------------------------------- masks (local adjustments)
+// maskData rows (vec4):
+//   [0] mask count; 1 when a stroke uses Auto Mask; 0; 0
+//   per mask: [amount (0..2), invert, part count, rows in this mask], then 4 rows of its 16 sliders (exposure,
+//     contrast, highlights, shadows | whites, blacks, temperature, tint | texture, clarity, dehaze, saturation |
+//     sharpness, noise, colour hue, colour amount), then its parts, each [type (0 brush, 1 linear, 2 radial),
+//     mode (0 add, 1 subtract, 2 intersect), invert, rows in this part] followed by
+//     brush:  [stroke count, 0, 0, 0], then per stroke [bounding box of its points: min x, min y, max x, max y],
+//             [radius (long-edge units), feather 0..1, flow 0..1, density 0..1], [erase, auto mask, point count, 0]
+//             and its points: [x, y, 0, 0] each, or with Auto Mask [x, y, Oklab L, a], [b, 0, 0, 0]
+//     linear: [x0, y0, x1, y1]: full effect up to (x0, y0), none from (x1, y1)
+//     radial: [centre x, y, radius x, y (long-edge units)], [cos, sin of the rotation, feather 0..1, 0]
+// Positions are normalised source coordinates (sensor_pos()).
+
+// Where an output pixel sits in the uncropped, unrotated source photo (normalised): the same chain the base
+// stage's geometry applies (engine._geometry), inverted.
+fn sensor_pos(gpos: vec2<f32>) -> vec2<f32> {
+  let q = vec3<f32>(F.g3.xy + gpos / F.a.xy * F.g3.zw, 1.0);
+  let h = vec3<f32>(dot(F.g0.xyz, q), dot(F.g1.xyz, q), dot(F.g2.xyz, q));
+  let t = h.xy / h.z;
+  let s = F.g4.x;
+  if (s == 0.0) { return t; }
+  let pp = t * 2.0 - 1.0;
+  return 0.5 + 0.5 * pp * ((1.0 + s * dot(pp, pp) * 0.5) / (1.0 + max(s, 0.0)));
+}
+
+// Brush strokes, in order: each stroke covers the pixels within its radius of its path (feathered edge, scaled by
+// flow); a stroke builds up over earlier ones until it reaches its density, an erase stroke takes coverage away down
+// to 1 - density. Auto Mask keeps a stroke to colours like the ones under the brush centre when it was painted.
+fn brush_cover(start: u32, strokes: u32, s: vec2<f32>, asp: vec2<f32>, aa: f32, lab: vec3<f32>) -> f32 {
+  var a = 0.0;
+  var i = start;
+  for (var k = 0u; k < strokes; k = k + 1u) {
+    let bb = maskData[i];
+    let sp = maskData[i + 1u];
+    let hd = maskData[i + 2u];
+    let n = u32(hd.z);
+    let automask = hd.y > 0.5;
+    let stride = select(1u, 2u, automask);
+    let r = sp.x;
+    if (n > 0u && length(max(vec2<f32>(0.0), max(bb.xy - s, s - bb.zw)) * asp) < r + aa) {
+      let pt = i + 3u;
+      var prev = maskData[pt].xy;
+      var best = length((s - prev) * asp);
+      var bj = 0u;
+      var bt = 0.0;
+      for (var j = 1u; j < n; j = j + 1u) {
+        let cur = maskData[pt + j * stride].xy;
+        let ab = (cur - prev) * asp;
+        let ap = (s - prev) * asp;
+        let t = clamp(dot(ap, ab) / max(dot(ab, ab), 1e-14), 0.0, 1.0);
+        let d = length(ap - ab * t);
+        if (d < best) { best = d; bj = j - 1u; bt = t; }
+        prev = cur;
+      }
+      if (n == 1u) { bt = 0.0; }
+      var cov = (1.0 - ss(r * (1.0 - sp.y) - aa * 0.5, r + aa * 0.5, best)) * sp.z;
+      if (automask && cov > 0.0) {
+        let j1 = min(bj + 1u, n - 1u);
+        let a0 = maskData[pt + bj * 2u];
+        let a1 = maskData[pt + j1 * 2u];
+        let under = mix(vec3<f32>(a0.zw, maskData[pt + bj * 2u + 1u].x), vec3<f32>(a1.zw, maskData[pt + j1 * 2u + 1u].x), bt);
+        let dl = lab - under;
+        cov = cov * (1.0 - ss(0.05, 0.13, length(vec3<f32>(dl.x, dl.yz * 1.5))));
+      }
+      if (hd.x > 0.5) { a = min(a, max(a * (1.0 - cov), 1.0 - sp.w)); }
+      else { a = max(a, min(sp.w, a + cov * (1.0 - a))); }
+    }
+    i = i + 3u + n * stride;
+  }
+  return a;
+}
+
+// Linear gradient: full effect up to the start line through (x0, y0), fading to none at the end line through (x1, y1).
+fn linear_cover(d: vec4<f32>, s: vec2<f32>, asp: vec2<f32>, aa: f32) -> f32 {
+  let ab = (d.zw - d.xy) * asp;
+  let len = length(ab);
+  let dir = select(vec2<f32>(1.0, 0.0), ab / len, len > 1e-9);
+  return 1.0 - ss(-aa * 0.5, len + aa * 0.5, dot((s - d.xy) * asp, dir));
+}
+
+// Radial gradient: full effect inside the inner ellipse (1 - feather), fading to none at the ellipse.
+fn radial_cover(c: vec4<f32>, e: vec4<f32>, s: vec2<f32>, asp: vec2<f32>, aa: f32) -> f32 {
+  let q = (s - c.xy) * asp;
+  let rr = max(c.zw, vec2<f32>(1e-6));
+  let d = length(vec2<f32>((q.x * e.x + q.y * e.y) / rr.x, (q.y * e.x - q.x * e.y) / rr.y));
+  let px = 0.5 * aa / min(rr.x, rr.y);
+  return 1.0 - ss(1.0 - e.z - px, 1.0 + px, d);
+}
+
+struct Local {
+  t0: vec4<f32>,  // exposure, contrast, highlights, shadows
+  t1: vec4<f32>,  // whites, blacks, temperature, tint
+  t2: vec4<f32>,  // texture, clarity, dehaze, saturation
+  t3: vec4<f32>,  // sharpness, noise, colour as an Oklab a, b offset
+  sel: f32,       // the overlay mask's coverage
+};
+
+// Every mask's sliders weighted by its coverage of this pixel (times its amount), summed.
+fn masks_local(gpos: vec2<f32>, px0: vec4<f32>) -> Local {
+  var lc: Local;
+  let head = maskData[0];
+  let count = u32(head.x);
+  if (count == 0u) { return lc; }
+  let s = sensor_pos(gpos);
+  let asp = F.g4.yz;
+  let aa = F.g3.z / F.a.x * asp.x;  // one output pixel in long-edge units, for anti-aliased hard edges
+  var lab = vec3<f32>(0.0);
+  // Auto Mask compares colours with the fine luminance detail taken out (a resolution-independent blur), so noise
+  // does not speckle the mask and the preview, a zoomed region and the export agree.
+  if (head.y > 0.5) { lab = to_oklab(max(px0.xyz * exp2(-px0.w), vec3<f32>(0.0))); }
+  let shown = u32(F.f.z + 0.5);
+  var o = 1u;
+  for (var m = 0u; m < count; m = m + 1u) {
+    let h = maskData[o];
+    var mv = 0.0;
+    var po = o + 5u;
+    for (var k = 0u; k < u32(h.z); k = k + 1u) {
+      let ph = maskData[po];
+      let kind = u32(ph.x + 0.5);
+      var v = 0.0;
+      if (kind == 0u) { v = brush_cover(po + 2u, u32(maskData[po + 1u].x), s, asp, aa, lab); }
+      else if (kind == 1u) { v = linear_cover(maskData[po + 1u], s, asp, aa); }
+      else { v = radial_cover(maskData[po + 1u], maskData[po + 2u], s, asp, aa); }
+      if (ph.z > 0.5) { v = 1.0 - v; }
+      let mode = u32(ph.y + 0.5);
+      if (mode == 0u) { mv = max(mv, v); } else if (mode == 1u) { mv = mv * (1.0 - v); } else { mv = mv * v; }
+      po = po + u32(ph.w);
+    }
+    if (h.y > 0.5) { mv = 1.0 - mv; }
+    if (m + 1u == shown) { lc.sel = mv; }
+    let w = mv * h.x;
+    if (w > 0.0) {
+      lc.t0 = lc.t0 + maskData[o + 1u] * w;
+      lc.t1 = lc.t1 + maskData[o + 2u] * w;
+      lc.t2 = lc.t2 + maskData[o + 3u] * w;
+      let a4 = maskData[o + 4u];
+      var ab = lc.t3.zw;
+      if (a4.w > 0.0) { ab = ab + hue_dir(a4.z) * (a4.w / 100.0 * 0.06 * w); }
+      lc.t3 = vec4<f32>(lc.t3.xy + a4.xy * w, ab);
+    }
+    o = o + u32(h.w);
+  }
+  return lc;
+}
+
 struct Dev {
   scene: vec3<f32>,  // edited, scene-referred linear Rec.2020 (before the view transform)
   disp: vec3<f32>,   // display-referred sRGB, encoded
   gamut: f32,        // 1 when the edited colour is outside sRGB
   wrange: f32,       // custom colour range selection weight
   wskin: f32,        // skin range selection weight
+  wmask: f32,        // coverage of the mask shown as an overlay
 };
 
-fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>) -> Dev {
+fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>, lc: Local) -> Dev {
   var o: Dev;
   let has_detail = F.e.w > 0.5;
   var c = px0.xyz;
 
   // 1. Dehaze (dark-channel transmission from the base): remove or add atmospheric haze.
-  let dh = p(I_DEHAZE) / 100.0;
+  let dh = clamp((p(I_DEHAZE) + lc.t2.z) / 100.0, -1.0, 1.0);
   if (has_detail && dh != 0.0) {
     let air = F.e.xyz;
     let te = mix(1.0, clamp(px1.z, 0.05, 1.0), abs(dh));
@@ -377,19 +541,21 @@ fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>) -> Dev {
   }
 
   // 3. White balance (CAT16 von Kries) and exposure; luminance-normalised so neutrals keep brightness.
-  let t = p(I_TEMPERATURE) / 100.0;
-  let tn = p(I_TINT) / 100.0;
+  let t = (p(I_TEMPERATURE) + lc.t1.z) / 100.0;
+  let tn = (p(I_TINT) + lc.t1.w) / 100.0;
   let g = vec3<f32>(exp2(t * 0.45), exp2(-tn * 0.28), exp2(-t * 0.45));
   let wpt = WB_M1I * (g * (WB_M1 * vec3<f32>(1.0)));
-  c = WB_M1I * (g * (WB_M1 * c)) * (exp2(p(I_EXPOSURE)) / max(dot(LUM2020, wpt), 1e-4));
+  c = WB_M1I * (g * (WB_M1 * c)) * (exp2(p(I_EXPOSURE) + lc.t0.x) / max(dot(LUM2020, wpt), 1e-4));
   let rgb_wb = c;
 
   // 4. Texture, clarity and midtone detail: base detail layers re-added in log luminance (no halos: the
   //    medium and large layers come from edge-aware filters), applied as a ratio so hue is kept.
-  if (has_detail && (p(I_TEXTURE) != 0.0 || p(I_CLARITY) != 0.0 || p(I_MID_DETAIL) != 0.0)) {
+  let tex = p(I_TEXTURE) + lc.t2.x;
+  let cla = p(I_CLARITY) + lc.t2.y;
+  if (has_detail && (tex != 0.0 || cla != 0.0 || p(I_MID_DETAIL) != 0.0)) {
     let ev = log2(max(dot(LUM2020, c), 1e-7) / 0.18);
     let mids = gauss(ev, 0.0, 3.2);
-    let gain = p(I_TEXTURE) / 100.0 * 0.9 * px0.w + p(I_CLARITY) / 100.0 * 0.8 * px1.x * mids
+    let gain = tex / 100.0 * 0.9 * px0.w + cla / 100.0 * 0.8 * px1.x * mids
              + p(I_MID_DETAIL) / 100.0 * 0.6 * px1.y * mids;
     c = c * exp2(clamp(gain, -3.0, 3.0));
   }
@@ -402,7 +568,7 @@ fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>) -> Dev {
   }
 
   // 6. Tone zones: hue-preserving exposure per EV band around mid grey (blacks, shadows, highlights, whites).
-  let zones = vec4<f32>(p(I_BLACKS), p(I_SHADOWS), p(I_HIGHLIGHTS), p(I_WHITES)) / 100.0;
+  let zones = (vec4<f32>(p(I_BLACKS), p(I_SHADOWS), p(I_HIGHLIGHTS), p(I_WHITES)) + vec4<f32>(lc.t1.y, lc.t0.w, lc.t0.z, lc.t1.x)) / 100.0;
   if (any(zones != vec4<f32>(0.0))) {
     let ev = log2(max(dot(LUM2020, c), 1e-7) / 0.18);
     let gev = zones.x * 1.5 * gauss(ev, -5.0, 1.6) + zones.y * 1.4 * gauss(ev, -2.3, 1.5)
@@ -411,7 +577,7 @@ fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>) -> Dev {
   }
 
   // 7. Contrast: a power curve about mid grey in log space, applied as a luminance ratio (hue and chroma kept).
-  let con = p(I_CONTRAST) / 100.0;
+  let con = clamp((p(I_CONTRAST) + lc.t0.y) / 100.0, -1.0, 1.5);
   if (con != 0.0) {
     let y = dot(LUM2020, c);
     if (y > 1e-7) { c = c * (0.18 * pow(y / 0.18, 1.0 + con * 0.8) / y); }
@@ -465,7 +631,7 @@ fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>) -> Dev {
 
   // Saturation, and vibrance that favours muted colours and spares skin.
   let protect = 1.0 - 0.6 * (1.0 - ss(15.0, 35.0, abs(angdiff(SKIN_OKLAB_HUE, h0))));
-  C = C * max(0.0, 1.0 + p(I_SATURATION) / 100.0);
+  C = C * max(0.0, 1.0 + (p(I_SATURATION) + lc.t2.w) / 100.0);
   C = C * max(0.0, 1.0 + p(I_VIBRANCE) / 100.0 * 0.8 * (1.0 - ss(0.0, 0.18, C)) * protect);
 
   // 3-way grading + global, with luminance-aware zones (balance shifts them, blending widens the overlap).
@@ -480,7 +646,7 @@ fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>) -> Dev {
   if (p(I_HI_COLOR) > 0.0) { off = off + hue_dir(p(I_HI_HUE)) * p(I_HI_COLOR) / 100.0 * w_h * 0.06; }
   if (p(I_GL_COLOR) > 0.0) { off = off + hue_dir(p(I_GL_HUE)) * p(I_GL_COLOR) / 100.0 * 0.04; }
   off.x = off.x + p(I_CAL_SHADOW) / 100.0 * 0.03 * w_s;  // calibration shadows tint: + magenta, - green
-  off = off * ss(0.0, 0.12, L);
+  off = (off + lc.t3.zw) * ss(0.0, 0.12, L);  // masks' colour tint joins the grading offset
   L = L + (p(I_SH_LUM) * w_s + p(I_MID_LUM) * w_m + p(I_HI_LUM) * w_h) / 100.0 * 0.08;
 
   let hr = radians(h);
@@ -575,6 +741,10 @@ fn finish(dv: Dev, gpos: vec2<f32>) -> vec3<f32> {
   }
   if ((flags & FLAG_RANGE_MASK) != 0u) { o = mix(vec3<f32>(dot(LUM709, o) * 0.3), o, dv.wrange); }
   if ((flags & FLAG_SKIN_MASK) != 0u) { o = mix(vec3<f32>(dot(LUM709, o) * 0.3), o, dv.wskin); }
+  if (F.f.z > 0.5) {
+    // Mask overlay (O): a red tint over the masked area, or the mask itself in grey.
+    o = select(mix(o, vec3<f32>(0.93, 0.12, 0.10), 0.55 * dv.wmask), vec3<f32>(dv.wmask), F.f.w > 0.5);
+  }
   if ((flags & FLAG_GAMUT) != 0u && dv.gamut > 0.5) { o = mix(o, vec3<f32>(0.85, 0.2, 0.95), 0.75); }
   if ((flags & FLAG_CLIP) != 0u) {
     let hi = max(o.x, max(o.y, o.z));
@@ -604,10 +774,10 @@ fn lum_at(x: f32, y: f32) -> f32 {
   return mix(mix(a, b, fx), mix(c, d, fx), fy);
 }
 // Luminance unsharp mask on the base. Radius is in full-resolution pixels (scaled to the base); Detail limits
-// halos; Masking keeps sharpening to edges.
-fn sharpen(rgb: vec3<f32>, sx: i32, sy: i32) -> vec3<f32> {
-  let amount = p(I_SHARP) / 100.0;
-  if (amount <= 0.0) { return rgb; }
+// halos; Masking keeps sharpening to edges. `amount` is the global Amount plus masks' Sharpness (negative softens);
+// `nr` is masks' Noise: small deviations from the local mean are pulled in, edges are kept.
+fn sharpen(rgb: vec3<f32>, sx: i32, sy: i32, amount: f32, nr: f32) -> vec3<f32> {
+  if (amount == 0.0 && nr <= 0.0) { return rgb; }
   let sigma = max(0.5, p(I_SHARP_RADIUS) * F.f.x);
   let o = sigma * 1.2;
   let fx = f32(sx);
@@ -622,21 +792,36 @@ fn sharpen(rgb: vec3<f32>, sx: i32, sy: i32) -> vec3<f32> {
     }
   }
   let blur = sum / wsum;
-  let lim = (0.02 + p(I_SHARP_DETAIL) / 100.0 * 0.4) * max(blur, 1e-3);
-  var d = lim * tanh((dot(LUM2020, rgb) - blur) / lim);
-  if (p(I_SHARP_MASK) > 0.0) {
-    let edge = (abs(lum_at(fx + o, fy) - lum_at(fx - o, fy)) + abs(lum_at(fx, fy + o) - lum_at(fx, fy - o))) / max(blur, 1e-3);
-    let lo = p(I_SHARP_MASK) / 100.0 * 0.3;
-    d = d * clamp((edge - lo) / (lo * 0.5 + 0.05), 0.0, 1.0);
+  let y = dot(LUM2020, rgb);
+  var shift = 0.0;
+  if (amount != 0.0) {
+    let lim = (0.02 + p(I_SHARP_DETAIL) / 100.0 * 0.4) * max(blur, 1e-3);
+    var d = lim * tanh((y - blur) / lim);
+    if (p(I_SHARP_MASK) > 0.0) {
+      let edge = (abs(lum_at(fx + o, fy) - lum_at(fx - o, fy)) + abs(lum_at(fx, fy + o) - lum_at(fx, fy - o))) / max(blur, 1e-3);
+      let lo = p(I_SHARP_MASK) / 100.0 * 0.3;
+      d = d * clamp((edge - lo) / (lo * 0.5 + 0.05), 0.0, 1.0);
+    }
+    shift = d * amount * 1.6;
   }
-  return rgb + d * amount * 1.6;
+  if (nr > 0.0) {
+    // A downscaled base has already averaged the noise away, so the smoothing fades with the base scale.
+    let dn = y - blur;
+    let k = 0.06 * max(blur, 1e-3);
+    shift = shift - dn * nr * min(F.f.x, 1.0) * exp(-(dn * dn) / (k * k));
+  }
+  return rgb + shift;
 }
 fn develop_at(lx: u32, ly: u32, gpos: vec2<f32>) -> Dev {
   let sx = i32(lx + F.d.z);
   let sy = i32(ly + F.d.z);
   let i = src_index(sx, sy);
   let px0 = src[2u * i];
-  return develop(vec4<f32>(sharpen(px0.xyz, sx, sy), px0.w), src[2u * i + 1u], gpos);
+  let lc = masks_local(gpos, px0);
+  let amount = clamp((p(I_SHARP) + lc.t3.x) / 100.0, -0.625, 2.0);
+  var dv = develop(vec4<f32>(sharpen(px0.xyz, sx, sy, amount, clamp(lc.t3.y / 100.0, 0.0, 1.0)), px0.w), src[2u * i + 1u], gpos, lc);
+  dv.wmask = lc.sel;
+  return dv;
 }
 
 // Live preview: develop straight into the (rgba8unorm) canvas texture.

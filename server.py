@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 from camera_import import mounted_sources, photos_in, inside, sha256_file, copy_original
-import engine, ai, camera_profiles
+import engine, ai, camera_profiles, local_edits
 # Bundled read-only resources (Octane.html, assets) live in PyInstaller's extraction dir when frozen.
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 DEFAULT_LIBRARY = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'Octane' / 'Library'
@@ -34,7 +34,9 @@ NUMERIC=[('exposure',-3,3,0),('contrast',-50,70,0),('saturation',-100,100,0),('t
     # DaVinci Resolve-style primaries
     ('lift',-0.5,0.5,0),('gamma',-0.5,0.5,0),('gain',0,2,1),('rContrast',0,2,1),('rPivot',0,1,0.435),('midDetail',-100,100,0),('colorBoost',-100,100,0)]
 DEFAULT = dict({k:d for k,_,_,d in NUMERIC},crop=None,noiseMode='manual',lensCorrection=True,bwMix=[],frame={'style':'none','size':5},
-    view='auto',colorBands=[],cameraProfile='auto',stash={},**{k:list(IDENTITY_CURVE) for k in CURVES})
+    view='auto',colorBands=[],cameraProfile='auto',stash={},masks=[],spots=[],**{k:list(IDENTITY_CURVE) for k in CURVES})
+# Presets carry looks, not this photo's masks and healing spots (local_edits.LOCAL_KEYS).
+PRESET_KEYS=[k for k in DEFAULT if k not in local_edits.LOCAL_KEYS]
 TOKEN = secrets.token_urlsafe(32)
 LOCK = threading.RLock()
 CAMERA_ROOT = None  # None = scan every drive letter for a DCIM folder; a path = scan its child folders (tests)
@@ -99,7 +101,12 @@ def validate_recipe(value):
         out['crop']={k:float(c[k]) for k in ('x','y','w','h')}
         c=out['crop']
         if not all(math.isfinite(v) for v in c.values()) or c['x']<0 or c['y']<0 or c['w']<.005 or c['h']<.005 or c['x']+c['w']>1.000001 or c['y']+c['h']>1.000001: raise ValueError('Invalid crop bounds')
+    out['masks'],out['spots']=local_edits.validate(value)  # local adjustments and healing, in unframed photo coordinates
     return out
+
+def geometry_header(info):
+    """engine.geometry_params() for the GPU preview: how output pixels map back to the unframed photo (masks)."""
+    return ','.join('%.9g'%v for v in info.get('geometry') or ())
 
 def asset_path(ident):
     if not re.fullmatch('[a-f0-9]{32}',ident): raise ValueError('Invalid photo ID')
@@ -136,7 +143,9 @@ def make_crop_copy(p,meta):
         shutil.copy2(p/meta['original'],q/meta['original'])
         w,h=engine.write_base(q,BACKGROUND_WORKER.bake(p/meta['original'],edit))
         framing={k:copy.deepcopy(edit[k]) for k in FRAMING_KEYS}
-        new_edit=validate_recipe({**edit,**{k:copy.deepcopy(DEFAULT[k]) for k in FRAMING_KEYS}})
+        # Healing is baked into the new base; masks move into the new photo's frame.
+        geometry=engine.geometry_params(engine.Recipe(edit),meta.get('width') or w,meta.get('height') or h)
+        new_edit=validate_recipe({**edit,**{k:copy.deepcopy(DEFAULT[k]) for k in FRAMING_KEYS},'spots':[],'masks':local_edits.reframe_masks(edit['masks'],geometry)})
         stem,ext=os.path.splitext(meta['name'])
         now=time.time()
         new={k:v for k,v in meta.items() if k not in ('thumb','ai','cropOf')}
@@ -258,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:return self.send({'ok':False,'error':str(e)})
             if path in ('/','/Octane.html'):
                 page=(ROOT/'Octane.html').read_text(encoding='utf-8')
-                fragments=''.join((ROOT/name).read_text(encoding='utf-8') for name in ('ai-ui.html','app-ui.html','gpu-preview.html','pro-ui.html','profile-ui.html') if (ROOT/name).is_file())
+                fragments=''.join((ROOT/name).read_text(encoding='utf-8') for name in ('ai-ui.html','app-ui.html','gpu-preview.html','pro-ui.html','profile-ui.html','mask-ui.html') if (ROOT/name).is_file())
                 if fragments and '</html>' in page:i=page.rindex('</html>');page=page[:i]+fragments+page[i:]
                 return self.send(page,kind='text/html; charset=utf-8')
             if path=='/api/session':return self.send({'token':TOKEN,'app':'Octane RAW','version':3,'local':True})
@@ -371,12 +380,12 @@ class Handler(BaseHTTPRequestHandler):
                         'X-Octane-Margin':str(info['margin']),'X-Octane-Full':'%.6f,%.6f'%(info['fullWidth'],info['fullHeight']),'X-Octane-Offset':'%.6f,%.6f'%tuple(info['offset']),
                         'X-Octane-Rect':','.join('%.8f'%v for v in info['rect']),'X-Octane-Source':'%d,%d'%(info['sourceWidth'],info['sourceHeight']),
                         'X-Octane-Format':info.get('format','RAW'),'X-Octane-Render-MS':str(info['renderMS']),'X-Octane-Cache-Hit':str(info['cacheHit']).lower(),
-                        'X-Octane-Channels':'8','X-Octane-Airlight':','.join('%.6g'%v for v in info.get('airlight',(0,0,0))),'X-Octane-Base-Scale':'%.6g'%info['baseScale']})
+                        'X-Octane-Channels':'8','X-Octane-Airlight':','.join('%.6g'%v for v in info.get('airlight',(0,0,0))),'X-Octane-Base-Scale':'%.6g'%info['baseScale'],'X-Octane-Geometry':geometry_header(info)})
                 if isinstance(limit,bool) or limit not in (768,960,1200,1600,2048,2400):raise ValueError('Invalid preview size')
                 pixels,info=INTERACTIVE_WORKER.request(dict(input=str(p/meta['original']),recipe=recipe,limit=limit),base=True)
                 return self.send(pixels.tobytes(),kind='application/octet-stream',extra={'X-Octane-Width':str(pixels.shape[1]),'X-Octane-Height':str(pixels.shape[0]),
                     'X-Octane-Format':info.get('format','RAW'),'X-Octane-Render-MS':str(info.get('renderMS',0)),'X-Octane-Cache-Hit':str(info.get('cacheHit',False)).lower(),
-                    'X-Octane-Channels':'8','X-Octane-Airlight':','.join('%.6g'%v for v in info.get('airlight',(0,0,0))),'X-Octane-Base-Scale':'%.6g'%info.get('baseScale',1)})
+                    'X-Octane-Channels':'8','X-Octane-Airlight':','.join('%.6g'%v for v in info.get('airlight',(0,0,0))),'X-Octane-Base-Scale':'%.6g'%info.get('baseScale',1),'X-Octane-Geometry':geometry_header(info)})
             if parsed.path=='/api/render':
                 req=self.read_json();p=asset_path(req['id']);recipe=validate_recipe(req.get('edit',{}));mode=req.get('mode','preview')
                 if mode not in ('draft','preview','export','film','fullPreview'):raise ValueError('Invalid render mode')
@@ -481,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
         return presets.STORE if presets.STORE and presets.STORE.root==LIB/'presets' else presets.open_store(LIB/'presets')
     def presets_get(self):
         import presets
-        return self.send({'presets':self.preset_store().all(),'groups':presets.groups(list(DEFAULT))})
+        return self.send({'presets':self.preset_store().all(),'groups':presets.groups(PRESET_KEYS)})
     def presets_post(self,parsed):
         import presets
         action=parsed.path[len('/api/presets/'):];req=self.read_json();store=self.preset_store()
@@ -490,7 +499,7 @@ class Handler(BaseHTTPRequestHandler):
                 camera=None
                 if req.get('photo'):
                     camera=json.loads((asset_path(req['photo'])/'meta.json').read_text()).get('camera')
-                preset=store.save(req.get('name'),req.get('groups'),validate_recipe(req.get('edit',{})),list(DEFAULT),camera,req.get('id'))
+                preset=store.save(req.get('name'),req.get('groups'),validate_recipe(req.get('edit',{})),PRESET_KEYS,camera,req.get('id'))
                 return self.send(preset)
             if action=='rename':return self.send(store.rename(req.get('id'),req.get('name')))
             return self.send({'error':'Not found'},404)

@@ -14,6 +14,8 @@ import cv2
 import numpy as np
 import wgpu
 
+import local_edits
+
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 SHADER = ROOT / 'develop.wgsl'
 PARAM_RE = re.compile(r'const\s+I_\w+\s*:\s*u32\s*=\s*(\d+)u;[ \t]*//[ \t]*@param[ \t]+(\w+)((?:[ \t]+[^\s]+)*)')
@@ -24,6 +26,8 @@ FLAG_DITHER = 16
 TILE = 2048
 MARGIN = 8  # source pixels around each tile, for sharpening's neighbourhood
 BLUR_EDGE = 128
+FRAME_BYTES = 176  # struct Frame in develop.wgsl
+NO_GEOMETRY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1, 0]  # identity framing, square source
 
 # Oklab from linear Rec.2020: OK_M1 / OK_M2 of develop.wgsl written as row-major matrices (lms = OK_M1 @ rgb).
 OK_M1 = np.array([[0.616755738, 0.360198437, 0.023045825],
@@ -93,7 +97,7 @@ def build_params(recipe, fmt, layout, slots):
 
 
 def needs_detail(recipe):
-    return any(recipe.get(k) for k in DETAIL_KEYS)
+    return any(recipe.get(k) for k in DETAIL_KEYS) or local_edits.needs_detail(recipe)
 
 
 def needs_blur(recipe):
@@ -151,7 +155,7 @@ class GpuDevelop:
             layout='auto', compute={'module': device.create_shader_module(code=source), 'entry_point': 'main_buf'})
         u = wgpu.BufferUsage
         self.params_buf = device.create_buffer(size=self.slots * 4, usage=u.UNIFORM | u.COPY_DST)
-        self.frame_buf = device.create_buffer(size=96, usage=u.UNIFORM | u.COPY_DST)
+        self.frame_buf = device.create_buffer(size=FRAME_BYTES, usage=u.UNIFORM | u.COPY_DST)
         self.no_blur = device.create_buffer_with_data(data=np.zeros(8, np.float32), usage=u.STORAGE)
         self.device = device
 
@@ -168,12 +172,15 @@ class GpuDevelop:
             buf = self._buffers[name] = self.device.create_buffer(size=size, usage=usage)
         return buf
 
-    def develop(self, img, recipe, fmt, dither=False, aux=None, airlight=None, scale=1.0):
+    def develop(self, img, recipe, fmt, dither=False, aux=None, airlight=None, scale=1.0, geometry=None):
         """Scene-referred linear Rec.2020 (H x W x 3 float32) -> display-encoded sRGB floats in [0, 1].
         aux is the engine's detail_layers() output (H x W x 4), needed for texture, clarity, dehaze, defringe.
-        scale is base pixels per full-resolution pixel (sizes the sharpening radius)."""
+        scale is base pixels per full-resolution pixel (sizes the sharpening radius). geometry is the framing as
+        engine.geometry_params() gives it, so masks land where they were drawn."""
         h, w = img.shape[:2]
         air = list(airlight or (0.0, 0.0, 0.0)) + [1.0 if aux is not None else 0.0]
+        geom = list(geometry or NO_GEOMETRY)
+        masks = local_edits.pack_masks(recipe.get('masks'))
         out = np.empty((h, w, 3), np.float32)
         blur = oklab_blur(img) if needs_blur(recipe) else None
         # Every pixel's base data (RGB + detail layers), padded by MARGIN so tiles can read their neighbours.
@@ -199,12 +206,15 @@ class GpuDevelop:
             tw, th = min(TILE, w), min(TILE, h)
             src_buf = self._buffer('src', (tw + 2 * m) * (th + 2 * m) * 32, u.STORAGE | u.COPY_DST)
             out_buf = self._buffer('out', tw * th * 16, u.STORAGE | u.COPY_SRC)
+            mask_buf = self._buffer('masks', masks.nbytes, u.STORAGE | u.COPY_DST)
+            dev.queue.write_buffer(mask_buf, 0, masks.tobytes())
             group = dev.create_bind_group(layout=self.pipeline.get_bind_group_layout(0), entries=[
                 {'binding': 0, 'resource': {'buffer': self.params_buf, 'offset': 0, 'size': self.params_buf.size}},
-                {'binding': 1, 'resource': {'buffer': self.frame_buf, 'offset': 0, 'size': 96}},
+                {'binding': 1, 'resource': {'buffer': self.frame_buf, 'offset': 0, 'size': FRAME_BYTES}},
                 {'binding': 2, 'resource': {'buffer': src_buf, 'offset': 0, 'size': src_buf.size}},
                 {'binding': 3, 'resource': {'buffer': blur_buf, 'offset': 0, 'size': blur_buf.size}},
-                {'binding': 5, 'resource': {'buffer': out_buf, 'offset': 0, 'size': out_buf.size}}])
+                {'binding': 5, 'resource': {'buffer': out_buf, 'offset': 0, 'size': out_buf.size}},
+                {'binding': 8, 'resource': {'buffer': mask_buf, 'offset': 0, 'size': mask_buf.size}}])
             flags = FLAG_DITHER if dither else 0
             for y0 in range(0, h, th):
                 for x0 in range(0, w, tw):
@@ -212,7 +222,7 @@ class GpuDevelop:
                     tile = np.ascontiguousarray(px_all[y0:y0 + ch + 2 * m, x0:x0 + cw + 2 * m])
                     dev.queue.write_buffer(src_buf, 0, tile.tobytes())
                     dev.queue.write_buffer(self.frame_buf, 0, struct.pack(
-                        '<4f12I8f', w, h, x0, y0, cw, ch, bw, bh, 0, 0, flags, ch + 2 * m, 0, 0, m, cw + 2 * m, *air, scale, 0, 0, 0))
+                        '<4f12I8f20f', w, h, x0, y0, cw, ch, bw, bh, 0, 0, flags, ch + 2 * m, 0, 0, m, cw + 2 * m, *air, scale, 0, 0, 0, *geom))
                     encoder = dev.create_command_encoder()
                     compute = encoder.begin_compute_pass()
                     compute.set_pipeline(self.pipeline)

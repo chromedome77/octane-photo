@@ -3,7 +3,7 @@
 Two stages:
   base (CPU, cached): LibRaw decode in white-balanced camera space -> hue-preserving highlight reconstruction
       -> camera profile (camera_profiles.py) to linear Rec.2020 (32-bit float, unclipped, scene-referred) -> baseline exposure
-      -> [JPEG/AI-layer noise fallback] -> sharpen -> lens distortion -> rotate -> crop -> scale
+      -> [JPEG/AI-layer noise fallback] -> healing spots (heal.py) -> lens distortion -> rotate -> crop -> scale
   develop (GPU): develop.wgsl on the RTX 5080 (gpu_engine.py) -> 8/16-bit encode
 
 The editor fetches the base once per geometry change and runs develop.wgsl itself in WebGPU, so every colour
@@ -26,6 +26,7 @@ import rawpy
 from PIL import Image, ImageOps
 
 import camera_profiles as profiles
+import heal
 from gpu_engine import GPU, GpuError, needs_detail
 
 cv2.setNumThreads(0)  # let OpenCV pick; avoids oversubscription with the server's worker threads
@@ -90,6 +91,8 @@ class Recipe:
         self.cameraProfile = d.get('cameraProfile', 'auto')
         c = d.get('crop')
         self.crop = tuple(float(c[k]) for k in ('x', 'y', 'w', 'h')) if isinstance(c, dict) else None
+        spots = d.get('spots')
+        self.spots = spots if isinstance(spots, list) else []  # healing (heal.py), validated by server.validate_recipe
 
 
 # ---------------------------------------------------------------- RAW colour
@@ -304,9 +307,17 @@ def apply_lens_vignette(img, amount, midpoint):
 
 def apply_transform(img, vertical, horizontal, aspect, scale, offset_x, offset_y):
     """Perspective (keystone) correction as a camera rotation, then aspect, scale and offset."""
-    if not (vertical or horizontal or aspect or scale != 100 or offset_x or offset_y):
-        return img
     h, w = img.shape[:2]
+    M = transform_matrix(w, h, vertical, horizontal, aspect, scale, offset_x, offset_y)
+    if M is None:
+        return img
+    return cv2.warpPerspective(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def transform_matrix(w, h, vertical, horizontal, aspect, scale, offset_x, offset_y):
+    """apply_transform's homography (source -> output pixel indices) for a w x h image, or None for no transform."""
+    if not (vertical or horizontal or aspect or scale != 100 or offset_x or offset_y):
+        return None
     f = math.hypot(w, h)
     K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]], np.float64)
     av, ah = math.radians(vertical / 100 * 20), math.radians(horizontal / 100 * 20)
@@ -334,7 +345,7 @@ def apply_transform(img, vertical, horizontal, aspect, scale, offset_x, offset_y
             lo, hi = (lo, mid) if inside(mid) else (mid, hi)
         z = hi
         M = np.array([[z, 0, w / 2 * (1 - z)], [0, z, h / 2 * (1 - z)], [0, 0, 1]]) @ M
-    return cv2.warpPerspective(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return M
 
 
 def haze_map(img):
@@ -452,23 +463,54 @@ def apply_rotation(img, degrees):
     if abs(degrees) <= 0.0001:
         return img
     h, w = img.shape[:2]
+    return cv2.warpAffine(img, rotation_matrix(w, h, degrees), (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def rotation_matrix(w, h, degrees):
+    """apply_rotation's affine (source -> output pixel indices): straighten about the centre, zoomed to fill."""
     a = -degrees * math.pi / 180
     c, s = abs(math.cos(a)), abs(math.sin(a))
     scale = max(c + h / w * s, c + w / h * s)
-    m = cv2.getRotationMatrix2D((w / 2, h / 2), -degrees, scale)
-    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return cv2.getRotationMatrix2D((w / 2, h / 2), -degrees, scale)
+
+
+def crop_box(w, h, crop):
+    """apply_crop's pixel box (x0, y0, x1, y1) in a w x h image."""
+    x, y, cw, ch = crop
+    x0, y0 = max(0, int(round(w * x))), max(0, int(round(h * y)))
+    x1, y1 = min(w, int(round(w * (x + cw)))), min(h, int(round(h * (y + ch))))
+    if x1 - x0 < 1 or y1 - y0 < 1:
+        raise EngineError('Invalid crop')
+    return x0, y0, x1, y1
 
 
 def apply_crop(img, crop):
     if not crop:
         return img
-    x, y, cw, ch = crop
-    h, w = img.shape[:2]
-    x0, y0 = max(0, int(round(w * x))), max(0, int(round(h * y)))
-    x1, y1 = min(w, int(round(w * (x + cw)))), min(h, int(round(h * (y + ch))))
-    if x1 - x0 < 1 or y1 - y0 < 1:
-        raise EngineError('Invalid crop')
+    x0, y0, x1, y1 = crop_box(img.shape[1], img.shape[0], crop)
     return np.ascontiguousarray(img[y0:y1, x0:x1])
+
+
+def geometry_params(r, w, h):
+    """The framing that Engine._geometry applies to a w x h image, inverted for the GPU (develop.wgsl Frame.g0..g4,
+    sensor_pos()): 20 floats taking a normalised output position back to the normalised source position.
+    Rows g0..g2: homography from the straightened frame to the source frame before perspective and straighten
+    (both are pixel-index maps, so they are wrapped in index <-> normalised conversions); g3: the crop box in the
+    straightened frame; g4: lens distortion strength, then the source's width and height over its long edge."""
+    N = np.array([[w, 0, -0.5], [0, h, -0.5], [0, 0, 1]], np.float64)   # normalised (pixel centres at i + 0.5) -> index
+    H = np.eye(3)
+    if abs(r.rotation) > 0.0001:
+        H = np.linalg.inv(np.vstack([rotation_matrix(w, h, r.rotation), [0, 0, 1]])) @ H
+    M = transform_matrix(w, h, r.tfVertical, r.tfHorizontal, r.tfAspect, r.tfScale, r.tfOffsetX, r.tfOffsetY)
+    if M is not None:
+        H = np.linalg.inv(M) @ H
+    H = np.linalg.inv(N) @ H @ N
+    crop = (0.0, 0.0, 1.0, 1.0)
+    if r.crop:
+        x0, y0, x1, y1 = crop_box(w, h, r.crop)
+        crop = (x0 / w, y0 / h, (x1 - x0) / w, (y1 - y0) / h)
+    L = max(w, h)
+    return [*H[0], 0.0, *H[1], 0.0, *H[2], 0.0, *crop, r.distortion / 100 * 0.35 if r.distortion else 0.0, w / L, h / L, 0.0]
 
 
 def resize_to(img, limit):
@@ -1045,7 +1087,10 @@ class Engine:
             img = _srgb_lut()[(read_base_srgb(base) * 65535 + 0.5).astype(np.uint16)]
         else:
             img = self._kept_linear(path, r.cameraProfile)
-        img = self._geometry(np.ascontiguousarray(img, np.float32), r)
+        img = np.ascontiguousarray(img, np.float32)
+        if r.spots:
+            img = heal.apply_spots(img, r.spots)  # healing is baked too; the new photo starts with no spots
+        img = self._geometry(img, r)
         return np.clip(srgb_encode(img), 0.0, 1.0)
 
     def _kept_linear(self, path, choice):
@@ -1159,6 +1204,10 @@ class Engine:
             if (r.noise > 0 or r.noiseMode == 'auto') and (r.nrDetail != 50 or r.nrContrast > 0):
                 img = apply_luma_detail(img, r.nrDetail, r.nrContrast, scale)
             # Sharpening runs on the GPU (develop.wgsl) so it is live in the editor.
+            if r.spots:
+                img = heal.apply_spots(img, r.spots, inplace=True)  # img is this call's own array here
+        # Masks are drawn on the GPU in the unframed photo's coordinates: tell it how output pixels map back.
+        result['geometry'] = geometry_params(r, img.shape[1], img.shape[0])
         img = self._geometry(img, r)
         if limit > 0 and action != 'auto':
             img = resize_to(img, limit)
@@ -1268,7 +1317,7 @@ class Engine:
             margin = round(mn * s)
             tile = resize_base(cut(mn), (tw + 2 * margin, th + 2 * margin))
         sx, sy = tw / rw, th / rh
-        info = {k: meta[k] for k in ('format', 'width', 'height', 'airlight') if k in meta}
+        info = {k: meta[k] for k in ('format', 'width', 'height', 'airlight', 'geometry') if k in meta}
         info.update(tileWidth=tw, tileHeight=th, margin=margin, fullWidth=W * sx, fullHeight=H * sy,
                     offset=(X0 * sx, Y0 * sy), rect=(X0 / W, Y0 / H, X1 / W, Y1 / H), sourceWidth=W, sourceHeight=H,
                     baseScale=meta.get('baseScale', 1.0) * sx, cacheHit=hit, renderMS=int((time.time() - start) * 1000))
@@ -1311,7 +1360,8 @@ class Engine:
         aux, air = detail_layers(img) if needs_detail(recipe) else (None, None)
         try:
             disp = GPU.develop(img, {**recipe, 'outputSpace': 1 if space == 'p3' else 0}, result.get('format'),
-                               dither=not sixteen, aux=aux, airlight=air, scale=self.base_scale(img, result, r))
+                               dither=not sixteen, aux=aux, airlight=air, scale=self.base_scale(img, result, r),
+                               geometry=result.get('geometry'))
         except GpuError as e:
             raise EngineError(str(e))
         del img

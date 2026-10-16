@@ -102,7 +102,7 @@ body.pro.no-insp .inspector{display:none}
 body.pro .inspector>:not(.insp){display:none!important}
 .insp{display:flex;flex-direction:column;min-height:0;height:100%}
 .insp-title{flex:0 0 28px;display:flex;align-items:center;padding:0 12px;background:#262626;border-bottom:1px solid var(--line);color:#cfcfcf;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.insp-tabs{flex:0 0 46px;display:grid;grid-template-columns:repeat(4,1fr);background:#262626;border-bottom:1px solid var(--line)}
+.insp-tabs{flex:0 0 46px;display:grid;grid-template-columns:repeat(var(--tabs,4),1fr);background:#262626;border-bottom:1px solid var(--line)}
 .insp-tabs button{display:flex!important;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:0!important;padding:4px 0 2px!important;border:0!important;border-bottom:2px solid transparent!important;border-radius:0!important;background:transparent!important;color:#9a9a9a!important;font-size:11px}
 .insp-tabs button svg.ico{width:18px;height:18px}
 .insp-tabs button[aria-selected=true]{color:#f0f0f0!important;border-bottom-color:var(--tab)!important}
@@ -991,6 +991,21 @@ UI.addTool=def=>{
   if(current)t.sync?.(current.edit);
   return t;
 };
+// More extension points (mask-ui.html): an Inspector tab, Resolve-style sections and rows, opening a section, the
+// palette, section-search synonyms, and the edit hook every tool uses.
+UI.addTab=(id,label,ic,before='file')=>{
+  if(tabBodies[id])return tabBodies[id];
+  const b=el('button',{type:'button',role:'tab','data-tab':id,'aria-selected':'false'},icon(ic),document.createTextNode(label));
+  tabsBar.insertBefore(b,tabsBar.querySelector(`[data-tab="${before}"]`));TABS.splice(TABS.findIndex(t=>t[0]===before),0,[id,label,ic]);
+  tabBodies[id]=el('div',{class:'tab-body','data-tab':id,hidden:true});tabBodies[before].before(tabBodies[id]);
+  tabsBar.style.setProperty('--tabs',TABS.length);if(activeTab===id)showTab(id);return tabBodies[id];
+};
+UI.section=section;UI.el=el;UI.icon=icon;UI.store=store;UI.showTab=showTab;UI.activeTab=()=>activeTab;UI.afterEdit=afterEdit;
+UI.parts={divider,sub,note,selectRow,checkRow};UI.addWords=(id,words)=>{SEC_WORDS[id]=words};
+UI.reveal=id=>{const s=SECTIONS.find(x=>x.id===id);if(!s)return null;setMode('edit');store.set('insp',true);setPanels();showTab(s.tab);s.el.classList.remove('collapsed');s.el.querySelector(':scope>.sec-head')?.setAttribute('aria-expanded','true');s.el.scrollIntoView({block:'start'});return s};
+UI.addAction=(label,hint,run)=>ACTIONS.push([label,hint,run]);
+// Start a new undo step now, so the next edit is not merged into an edit made moments ago (one brush stroke = one step).
+UI.checkpoint=()=>{if(current)closeBurst(current,history(current))};
 // Add a photo the server just created (e.g. from a crop) right after its source, and open it.
 UI.addPhoto=(meta,afterId)=>{
   const a={...meta,edit:{...defaults(),...meta.edit},selected:true},i=assets.findIndex(x=>x.id===afterId);

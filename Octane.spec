@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('Octane.html', '.'), ('assets', 'assets'), ('develop.wgsl', '.'), ('ai-ui.html', '.'), ('app-ui.html', '.'), ('gpu-preview.html', '.'), ('pro-ui.html', '.'), ('profile-ui.html', '.')]
+datas = [('Octane.html', '.'), ('assets', 'assets'), ('develop.wgsl', '.'), ('ai-ui.html', '.'), ('app-ui.html', '.'), ('gpu-preview.html', '.'), ('pro-ui.html', '.'), ('profile-ui.html', '.'), ('mask-ui.html', '.')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('wgpu')

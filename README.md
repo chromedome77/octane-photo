@@ -23,8 +23,8 @@ used in two places, so what you see while editing is what you export.
 
 | Stage | Where | What |
 |---|---|---|
-| Base | `engine.py` (CPU, cached in RAM) | LibRaw decode in white-balanced camera space (highlight mode *Ignore*, no clipping) → hue-preserving highlight reconstruction → **camera profile** (`camera_profiles.py`, see below) to **linear Rec.2020, 32-bit float, scene-referred** → baseline exposure → colour noise reduction and luminance NR detail/contrast → chromatic aberration → lens vignetting → lens distortion → Transform (perspective, aspect, scale, offset; constrained to the frame) → rotate → crop → scale → **detail layers** (fine / medium / large log-luminance detail from edge-aware filters, dark-channel haze transmission and airlight) |
-| Develop | `develop.wgsl` on the RTX 5080 | sharpening → dehaze → calibration → white balance (CAT16) and exposure → texture / clarity / midtone detail → B&W mixer → tone zones → perceptual contrast → Oklab colour stage (colour mixer, point colour, skin, defringe, saturation / vibrance, grading) → post-crop vignette → AgX view transform → lift / gamma / gain, contrast / pivot, colour boost → parametric curve → point curves → grain |
+| Base | `engine.py` (CPU, cached in RAM) | LibRaw decode in white-balanced camera space (highlight mode *Ignore*, no clipping) → hue-preserving highlight reconstruction → **camera profile** (`camera_profiles.py`, see below) to **linear Rec.2020, 32-bit float, scene-referred** → baseline exposure → colour noise reduction and luminance NR detail/contrast → **healing spots** (`heal.py`, see *Masks and healing*) → chromatic aberration → lens vignetting → lens distortion → Transform (perspective, aspect, scale, offset; constrained to the frame) → rotate → crop → scale → **detail layers** (fine / medium / large log-luminance detail from edge-aware filters, dark-channel haze transmission and airlight) |
+| Develop | `develop.wgsl` on the RTX 5080 | **masks** rasterised per pixel → sharpening (+ masks' sharpness and noise) → dehaze → calibration → white balance (CAT16) and exposure → texture / clarity / midtone detail → B&W mixer → tone zones → perceptual contrast → Oklab colour stage (colour mixer, point colour, skin, defringe, saturation / vibrance, grading, masks' colour) → post-crop vignette → AgX view transform → lift / gamma / gain, contrast / pivot, colour boost → parametric curve → point curves → grain. Masks' sliders join the global ones at each stage |
 
 The GPU stage runs through WebGPU and wgpu (D3D12 / Vulkan compute on the RTX 5080), not CUDA: those are the APIs
 the goal names for rendering, and the same shader then serves preview and export. The base stage (LibRaw decode,
@@ -76,8 +76,52 @@ NumPy/OpenCV) is the CPU part; a base refresh takes about 0.2–0.4 s, and only 
 | Profiles, presets | Camera profiles (below), film looks with previews |
 
 Plus DaVinci Resolve-style primaries (lift, gamma, gain, contrast with pivot, midtone detail, colour boost), skin
-tone uniformity, black & white mixer, AI tools and frames. Not built yet: masking and adjustment layers, healing
-(the AI Remove area tool covers object removal), red eye, upright auto-detection.
+tone uniformity, black & white mixer, masks with dodge and burn, healing, AI tools and frames. Not built yet:
+adjustment layers with blend modes, luminosity / colour range and AI subject masks, red eye, upright auto-detection.
+
+### Masks and healing
+
+The **Masks** tab of the Inspector holds Lightroom's local tools: masks with their own sliders, and the Remove tool
+(heal and clone). Both are vector data in the recipe (`masks`, `spots`; schema in `local_edits.py`), stored in the
+coordinates of the **uncropped, unrotated photo**: x and y run 0..1 across its width and height, sizes are fractions
+of its long edge. Crop, straighten, perspective and lens distortion never move them; undo covers every change and
+*Apply crop* versions keep them.
+
+- **Masks.** Each mask has components: **brush** strokes, **linear** and **radial** gradients, each one added,
+  subtracted or intersected, and each invertible. The whole mask can be inverted, hidden, renamed and scaled by
+  *Amount* (0–200 %). Its sliders are Lightroom's local set: exposure, contrast, highlights, shadows, whites, blacks,
+  temperature, tint, texture, clarity, dehaze, saturation, sharpness (below 0 softens), noise and colour (hue and
+  amount). Like Lightroom they are offsets added to the photo's own sliders where the mask covers it, inside the same
+  scene-referred stages, before the view transform. *Effect* presets set them all at once.
+- **Brush.** Size (radius in photo pixels), feather, flow and density, plus **Auto Mask**, which keeps a stroke to
+  colours like the ones under the brush centre when it was painted (compared with fine luminance detail removed, so
+  noise doesn't speckle it and every resolution agrees). Strokes build up with flow until they reach their density;
+  erase strokes take coverage away. Brushes **A** and **B** and **Erase** keep separate settings.
+- **Dodge and burn** are brush presets on the same system: *Dodge* / *Burn* make a mask at exposure ±0.35 EV and pick
+  Brush B (soft, flow 20), so strokes build up gradually.
+- **Healing (Remove).** Click a blemish for a round spot, or paint over it for a brushed one. A source is found
+  automatically: candidates around the spot are scored on how well their surroundings match the spot's surroundings
+  along its edge (with the average difference removed, since healing matches colour and light there anyway),
+  avoiding busy areas and overlap. Drag the dashed source to choose another, or press `/` for the next best.
+  *Heal* is gradient-domain (Poisson) blending: source texture plus a membrane that matches the destination along the
+  edge, solved in a soft log space on a small multigrid, so texture comes from the source and colour and brightness
+  from the destination's edge. *Clone* copies exactly. Size, feather and opacity apply to the selected spot.
+  Spots run in the base stage, part of the base key, so the preview, the zoomed full-resolution region and exports
+  all heal from the same data. *Content-aware remove (AI)* opens the LaMa **Remove area** tool rather than
+  duplicating it.
+- **How masks render.** `develop.wgsl` draws every mask per pixel from the vector data (packed into its own storage
+  buffer by `buildMasks()` in `gpu-preview.html` and `local_edits.pack_masks()` for exports; the two produce
+  identical buffers). `engine.geometry_params()` describes the framing, and the shader runs it backwards per output
+  pixel: crop box, inverse straighten and perspective homography, lens distortion remap. So the preview, a zoomed
+  native-resolution region and export tiles draw the same mask without any rasterised mask image.
+- **On the photo.** Pins mark each mask (click to select, hover to see it), gradients have small handles (the dark
+  one rotates a radial gradient), the brush shows its size and feather, and spots show their source with an arrow.
+- **Keys:** `K` brush, `M` linear, `Shift+M` radial, `Q` heal / clone, `O` overlay, `Shift+O` overlay style (red
+  tint or grey mask), `H` hide pins, `[` `]` size, `Shift+[` `]` feather, hold `Alt` to erase, `/` new source,
+  `Delete` removes the selected spot or mask, `Esc` / `Enter` leave the tool. Hold `Space` to pan while a tool is on.
+- **Looks, presets, copy and paste** leave a photo's masks and spots alone. *Reset all adjustments* clears them
+  (undo brings them back). The section switches turn all masks, or all healing, off and on again. *Bake crop into
+  new photo* bakes the healing into the new photo and moves the masks into its frame.
 
 ### Camera profiles and the ColorChecker builder
 
@@ -450,7 +494,9 @@ ColorChecker solver · `gpu_engine.py` export renderer · `develop.wgsl` the col
 scanner · `ai.py` neural tools · `Octane.html` editor · `gpu-preview.html` WebGPU runtime · `pro-ui.html` interface
 shell · `profile-ui.html` Camera Profile tool, chart grid and Output Check · `display_color.py` ICC profiles, export
 tagging and output check · `advisor.py` optional AI suggestions (local Ollama or Codex) · `presets.py` user presets ·
-`mono.py` grayscale export for black & white photos · `ai-ui.html`, `app-ui.html` panels · `tools\icloud-uploader\` the
+`mono.py` grayscale export for black & white photos · `mask-ui.html` Masks tab (masks, brush, healing) and its tools on
+the viewer · `local_edits.py` mask and spot schema, GPU packing and reframing · `heal.py` heal and clone ·
+`tools\check_local_edits.py` checks for both · `ai-ui.html`, `app-ui.html` panels · `tools\icloud-uploader\` the
 separate iCloud Photos upload tool · `tools\instagram-carousel\` the separate Instagram carousel tool.
 
 ## Verified (2026-10-16)
@@ -501,5 +547,20 @@ AI enlarge · faithful (scratch library and scratch `OCTANE_HOME`, A7C portrait 
   - The menu lists both faithful entries.
   - With Real-ESRGAN missing, Enlarge follows the chosen model.
 - The in-app Install button was not clicked against GitHub.
+Masks and healing (scratch libraries, A7C ARWs; `tools\check_local_edits.py` repeats the first three):
+- The shader's output-to-photo mapping lands within 0.001 px of where the engine's own framing takes each pixel
+  from (crop, straighten, perspective, distortion; 1200 px to 6000 px), so masks stay on the content.
+- `buildMasks()` (JS) and `pack_masks()` (Python) gave identical buffers in 60 random cases; malformed masks and
+  spots are refused.
+- Heal on a synthetic grain image keeps the source's texture (0.250 vs 0.250), matches the surroundings' brightness
+  and leaves no seam; 100 spots take 0.75 s on a 24 MP base.
+- With 5 masks (linear, radial, brushes with erase and Auto Mask, dodge) and heal and clone spots, under crop,
+  straighten, perspective and distortion, the WebGPU preview matched the engine's render within one level, and a
+  native-resolution zoomed region (over a spot and a stroke) matched the 24 MP export within one level.
+- Driven in the browser (WebGPU) by mouse and by script: creating each mask type, handles, painting, erase, Auto
+  Mask, the overlay, dodge, size keys, Delete, undo per stroke, the section switches, switching photos, heal and
+  clone spots, moving a source and New source. *Bake crop into new photo* kept the masks' effect in place (block
+  mean difference 0.23 levels against a 9.9-level effect).
+- 12 masks with 108,000 brush points added about 4 ms of GPU time to a preview frame; packing them takes 5–13 ms.
 Not exercised: USB camera import, drag-and-drop from Explorer, the Save dialog on export, other camera brands.
 Existing edits load unchanged, but photos render differently than before (AgX tone mapping, Oklab colour tools).

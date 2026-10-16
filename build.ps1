@@ -7,7 +7,7 @@ if (-not (Test-Path .venv\Scripts\python.exe)) {
 .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --name Octane `
     --icon assets\octane.ico --version-file version_info.txt `
     --add-data "Octane.html;." --add-data "assets;assets" --add-data "develop.wgsl;." `
-    --add-data "ai-ui.html;." --add-data "app-ui.html;." --add-data "gpu-preview.html;." --add-data "pro-ui.html;." --add-data "profile-ui.html;." `
+    --add-data "ai-ui.html;." --add-data "app-ui.html;." --add-data "gpu-preview.html;." --add-data "pro-ui.html;." --add-data "profile-ui.html;." --add-data "mask-ui.html;." `
     --collect-all wgpu --collect-all rawpy --collect-all onnxruntime --collect-all pillow_heif --collect-all webview `
     --exclude-module tkinter --exclude-module matplotlib --exclude-module scipy --exclude-module numba --exclude-module llvmlite `
     app.py

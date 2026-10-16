@@ -1,0 +1,706 @@
+<!-- Masks and healing (Windows): Lightroom-style local adjustments and the Remove tool, in the Inspector's Masks tab.
+     Masks are vector data in the recipe: brush strokes, linear and radial gradients, combined as components (add,
+     subtract, intersect), each mask with its own sliders. develop.wgsl draws them on the GPU in the coordinates of the
+     uncropped, unrotated photo, so a crop or straighten never moves them. Healing spots (heal or clone, a circle or a
+     brushed stroke, with an automatically found source) run in the engine's base stage (heal.py). local_edits.py
+     holds the recipe schema; this file is the editing UI: the panels, the tools on the viewer and their handles. -->
+<style id="maskStyle">
+#maskOverlay{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;overflow:visible;z-index:3}
+#maskOverlay[hidden]{display:none}
+#maskOverlay .h{pointer-events:auto;cursor:grab}
+#maskOverlay .hd{fill:#fff;stroke:#1b1b1b;stroke-width:1.2}
+#maskOverlay .hd.rot{fill:#1b1b1b;stroke:#fff}
+#maskOverlay .bg{fill:none;stroke:#000;stroke-opacity:.55;stroke-width:3}
+#maskOverlay .ln{fill:none;stroke:#fff;stroke-width:1}
+#maskOverlay .dash{stroke-dasharray:4 4}
+#maskOverlay .pin{fill:#e8e8e8;stroke:#1b1b1b;stroke-width:1.5}
+#maskOverlay .pin.sel{fill:var(--sel,#e0773a);stroke:#fff}
+#maskOverlay .pin.off{opacity:.45}
+#maskOverlay .spot{fill:#ffffff14}
+#maskOverlay .spot.sel{stroke:var(--sel,#e0773a)}
+#maskOverlay .arrow{fill:#fff}
+#maskOverlay .erase{fill:#fff;font:600 14px "Segoe UI",sans-serif;text-anchor:middle;dominant-baseline:central;paint-order:stroke;stroke:#000;stroke-width:3px}
+body.mask-tool #photoSurface,body.mask-tool #photoSurface *{cursor:crosshair}
+body.mask-tool.mask-brush #photoSurface,body.mask-tool.mask-brush #photoSurface *{cursor:none}
+.mk-tools{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;margin:2px 0 6px}
+body.pro .mk-tools button,body.pro .mk-seg button{display:flex;align-items:center;justify-content:center;gap:5px;height:26px;min-height:26px;padding:0 6px;font-size:11px;white-space:nowrap;overflow:hidden}
+body.pro .mk-tools button[aria-pressed=true],body.pro .mk-seg button[aria-pressed=true]{border-color:var(--sel);color:#fff}
+.mk-tools svg.ico,.mk-seg svg.ico{width:14px;height:14px}
+.mk-list{display:flex;flex-direction:column;gap:2px;margin:6px 0 4px}
+.mk-row{display:grid;grid-template-columns:10px minmax(0,1fr) repeat(3,22px);align-items:center;gap:6px;height:28px;padding:0 4px 0 8px;border-radius:3px;background:#232323;border:1px solid transparent;cursor:pointer}
+.mk-row:hover{background:#2a2a2a}
+.mk-row.sel{border-color:var(--sel);background:#2e2e2e}
+.mk-row.off .mk-name{color:#777}
+.mk-dot{width:8px;height:8px;border-radius:50%;background:#777}
+.mk-row.sel .mk-dot{background:var(--sel)}
+.mk-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#ddd;font-size:12px}
+body.pro .mk-name input{width:100%;height:22px;box-sizing:border-box;padding:0 6px;border:1px solid var(--sel);border-radius:2px;background:#1a1a1a;color:#eee;font-size:12px}
+body.pro .mk-icon{display:inline-grid;place-items:center;width:22px;height:22px;min-height:22px;padding:0;border:0;background:transparent;color:#8f8f8f}
+body.pro .mk-icon:hover:not(:disabled){color:#fff;background:transparent}
+body.pro .mk-icon[aria-pressed=true]{color:var(--sel)}
+.mk-icon svg.ico{width:14px;height:14px}
+.mk-parts{display:flex;flex-direction:column;gap:2px;margin:0 0 4px 16px}
+.mk-part{display:grid;grid-template-columns:16px minmax(0,1fr) 92px 22px 22px;align-items:center;gap:6px;height:26px;padding:0 4px 0 6px;border-radius:3px;cursor:pointer;color:#b9b9b9;font-size:11.5px}
+.mk-part:hover{background:#2a2a2a}
+.mk-part.sel{background:#353535;color:#eee}
+.mk-part>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mk-part svg.ico{width:14px;height:14px}
+body.pro .mk-part select{height:20px!important;min-height:20px!important;max-height:20px;line-height:18px!important;font-size:11px!important;padding:0 18px 0 6px!important;background-position:right 6px center}
+.mk-addrow{display:flex;gap:4px;align-items:center;flex-wrap:wrap;margin:4px 0 2px 16px;font-size:11px;color:var(--dim)}
+.mk-addrow b{font-weight:400;min-width:52px}
+body.pro .mk-addrow button{height:20px;min-height:20px;padding:0 7px;font-size:11px}
+.mk-seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;margin:2px 0 6px}
+.mk-swatch{display:inline-block;width:12px;height:12px;border-radius:2px;border:1px solid #555;vertical-align:-2px;margin-left:6px}
+</style>
+
+<script id="maskScript">
+(()=>{
+'use strict';
+const G=window.OctaneGPU,UI=window.OctaneUI;
+if(!G||!UI||!UI.section)return;
+const {el,icon,store}=UI,{divider,sub,note,selectRow,checkRow}=UI.parts;
+const viewport=$('photoViewport'),surface=$('photoSurface'),body=document.body;
+const NS='http://www.w3.org/2000/svg';
+const r6=v=>Math.round(v*1e6)/1e6,r4=v=>Math.round(v*1e4)/1e4,lim=(v,a,b)=>Math.min(b,Math.max(a,v));
+const ICON={
+  masks:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="9.5" cy="10" r="5.5"/><rect x="10.5" y="10.5" width="9" height="9" rx="1"/></svg>',
+  brush:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M14 4.5l5.5 5.5-7.5 7.5H6.5V12z"/><path d="M11 7.5l5.5 5.5M4 20.5h7"/></svg>',
+  linear:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1.5"/><path d="M4 9.5h16"/><path d="M4 14.5h16" stroke-dasharray="2 2"/></svg>',
+  radial:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4" stroke-dasharray="2 2"/></svg>',
+  heal:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="2.5" y="8.5" width="19" height="7" rx="3.5" transform="rotate(-45 12 12)"/><path d="M10.6 10.6h.01M13.4 13.4h.01M10.6 13.4h.01M13.4 10.6h.01" stroke-width="2"/></svg>',
+  eye:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.5"/></svg>',
+  eyeOff:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z" opacity=".45"/><path d="M4 4l16 16"/></svg>',
+  trash:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13"/></svg>',
+  dodge:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/></svg>',
+  burn:'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 14.5A7.5 7.5 0 1 1 9.5 5a6 6 0 0 0 9.5 9.5z"/></svg>'};
+
+// ---------------------------------------------------------------- state
+const SLOTS=[['A','Brush A'],['B','Brush B'],['E','Erase']];
+// Brush A: a general brush; B: soft and low flow, for building up dodge and burn; E: the eraser (Alt while painting).
+const BRUSH_DEFAULTS={A:{size:100,feather:60,flow:100,density:100,auto:false},B:{size:220,feather:85,flow:20,density:100,auto:false},E:{size:100,feather:60,flow:100,density:100,auto:false}};
+const brushes=Object.fromEntries(Object.entries(BRUSH_DEFAULTS).map(([k,d])=>[k,{...d,...(store.get('maskBrush'+k,null)||{})}]));
+const saveBrushes=()=>{for(const k in brushes)store.set('maskBrush'+k,brushes[k])};
+const healSet={mode:'heal',size:40,feather:50,opacity:100,...(store.get('healTool',null)||{})};
+// tool: brush | linear | radial | heal | null. pending: what the next component makes ({mode: new | add | subtract | intersect}).
+const S={tool:null,pending:null,maskId:null,part:-1,spot:-1,slot:store.get('maskSlot','A'),overlay:store.get('maskOverlay',false),
+  style:store.get('maskOverlayStyle',0),hide:false,hover:null,drag:null,cursor:null,space:false,alt:false,blocked:false};
+const masks=()=>current?.edit?.masks||[];
+const mask=()=>masks().find(m=>m.id===S.maskId)||null;
+const part=()=>{const m=mask();return m&&m.parts[S.part]||null};
+const spots=()=>current?.edit?.spots||[];
+const longEdge=()=>Math.max(current?.width||1,current?.height||1);
+const geom=()=>G.base&&current&&G.base.id===current.id?G.base.geom:null;
+const onPhotoPage=()=>!!current&&!cropping&&body.dataset.mode!=='catalog';
+const ready=()=>onPhotoPage()&&!!geom()&&!S.blocked;
+
+// ---------------------------------------------------------------- geometry: output (what you see) <-> source (unframed photo)
+// toSource is develop.wgsl's sensor_pos(); toOutput inverts it by Newton's method. Positions are normalised 0..1.
+function toSource(o,g=geom()){
+  const qx=g[12]+o[0]*g[14],qy=g[13]+o[1]*g[15],z=g[8]*qx+g[9]*qy+g[10];
+  const x=(g[0]*qx+g[1]*qy+g[2])/z,y=(g[4]*qx+g[5]*qy+g[6])/z,s=g[16];
+  if(!s)return [x,y];
+  const px=x*2-1,py=y*2-1,k=(1+s*(px*px+py*py)*.5)/(1+Math.max(s,0));
+  return [.5+.5*px*k,.5+.5*py*k];
+}
+function toOutput(src,g=geom()){
+  let o=[src[0],src[1]];const e=1e-5;
+  for(let i=0;i<30;i++){
+    const f=toSource(o,g),fx=toSource([o[0]+e,o[1]],g),fy=toSource([o[0],o[1]+e],g);
+    const a=(fx[0]-f[0])/e,b=(fy[0]-f[0])/e,c=(fx[1]-f[1])/e,d=(fy[1]-f[1])/e,det=a*d-b*c||1e-12,rx=f[0]-src[0],ry=f[1]-src[1];
+    o=[o[0]-(d*rx-b*ry)/det,o[1]-(a*ry-c*rx)/det];
+    if(Math.abs(rx)+Math.abs(ry)<1e-10)break;
+  }
+  return o;
+}
+// Source long-edge units per output unit along x and y at o, and the tilt of the output x axis in the source.
+function frameAt(o,g=geom()){
+  const e=.002,a=toSource(o,g),b=toSource([o[0]+e,o[1]],g),c=toSource([o[0],o[1]+e],g),A=[g[17],g[18]];
+  const ex=[(b[0]-a[0])*A[0]/e,(b[1]-a[1])*A[1]/e],ey=[(c[0]-a[0])*A[0]/e,(c[1]-a[1])*A[1]/e];
+  return {sx:Math.hypot(...ex),sy:Math.hypot(...ey),tilt:Math.atan2(ex[1],ex[0])*180/Math.PI};
+}
+// Source long-edge units per CSS pixel on screen at o (sizes of brush cursors and spots).
+function unitsPerPx(o,g=geom()){const r=canvas.getBoundingClientRect(),f=frameAt(o,g);return (f.sx/r.width+f.sy/r.height)/2}
+const outPos=e=>{const r=canvas.getBoundingClientRect();return [(e.clientX-r.left)/r.width,(e.clientY-r.top)/r.height]};
+const pairs=a=>{const out=[];for(let i=0;i+1<a.length;i+=2)out.push([a[i],a[i+1]]);return out};
+
+// ---------------------------------------------------------------- edits
+const newId=()=>Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4);
+function nextName(base){const names=new Set(masks().map(m=>m.name));let n=1;while(names.has(base+' '+n))n++;return base+' '+n}
+// After an edit in place: re-pack the GPU masks, save (undo), redraw.
+function touch(){G.maskVersion++;invalidate()}
+function commit(settle=true){touch();UI.afterEdit(settle);if(settle)renderList()}
+function addMask(name,adjust){
+  const m={id:newId(),name:name&&!masks().some(x=>x.name===name)?name:nextName(name||'Mask'),on:true,invert:false,amount:100,adjust:{...(adjust||{})},parts:[]};
+  current.edit.masks=[...masks(),m];S.maskId=m.id;S.part=-1;return m;
+}
+function makePart(type,mode,s){
+  if(type==='brush')return {type,mode,invert:false,strokes:[]};
+  if(type==='linear')return {type,mode,invert:false,x0:r6(s[0]),y0:r6(s[1]),x1:r6(s[0]),y1:r6(s[1])};
+  return {type,mode,invert:false,cx:r6(s[0]),cy:r6(s[1]),rx:.0005,ry:.0005,angle:0,feather:50};
+}
+// The component a tool draws into: the selected brush component (brush), else a new component of the selected mask,
+// else a new mask, as `S.pending` says.
+function targetPart(type,s){
+  const pend=S.pending,p=part();S.pending=null;
+  if(!pend&&type==='brush'&&p&&p.type==='brush')return p;
+  let m=mask();
+  if(!m||pend?.mode==='new')m=addMask(pend?.name,pend?.adjust);
+  if(m.parts.length>=16){status('A mask has at most 16 components.');return null}
+  const q=makePart(type,['subtract','intersect'].includes(pend?.mode)?pend.mode:'add',s);
+  m.parts=[...m.parts,q];S.part=m.parts.length-1;
+  return q;
+}
+function select(id,partIdx){
+  S.maskId=id;const m=mask();S.part=m?Math.min(m.parts.length-1,partIdx??(m.parts.length?0:-1)):-1;
+  renderList();syncAdjust();syncOverlay();invalidate();
+}
+function deleteMask(id){
+  const ms=masks(),i=ms.findIndex(m=>m.id===id);if(i<0)return;
+  UI.checkpoint?.();
+  current.edit.masks=ms.filter(m=>m.id!==id);
+  if(S.maskId===id){const n=current.edit.masks[Math.min(i,current.edit.masks.length-1)];S.maskId=n?.id||null;S.part=n?.parts.length?0:-1}
+  commit(true);syncAdjust();syncOverlay();status('Mask deleted · Ctrl+Z restores it');
+}
+function deletePart(i){
+  const m=mask();if(!m)return;
+  UI.checkpoint?.();
+  m.parts=m.parts.filter((_,k)=>k!==i);if(!m.parts.length)return deleteMask(m.id);
+  S.part=Math.min(S.part,m.parts.length-1);commit(true);
+}
+
+// ---------------------------------------------------------------- tools
+const HINTS={brush:'Brush: paint on the photo · hold Alt to erase · [ ] size · Shift+[ ] feather · Esc when done',
+  linear:'Linear gradient: drag from where the effect is full to where it fades out',
+  radial:'Radial gradient: drag from the centre outwards · drag the handles to reshape, the dark one to rotate',
+  heal:'Remove: click a blemish or paint over it · drag the dashed source to choose another · / finds a new source · Delete removes the spot'};
+function setTool(t,pending=null){
+  if(t&&!ready()){status(onPhotoPage()?'Wait for the GPU preview, then try again.':'Open a photo on the Photo page first.');t=null}
+  S.tool=t;S.pending=t?pending:null;S.drag=null;
+  if(t){if(UI.activeTab()!=='masks')UI.showTab('masks');status(HINTS[t])}
+  if(t==='heal'&&S.spot>=spots().length)S.spot=-1;
+  body.classList.toggle('mask-tool',!!t);body.classList.toggle('mask-brush',t==='brush'||t==='heal');
+  document.querySelectorAll('[data-mask-tool]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.maskTool===t&&(b.dataset.pending||'')===(pending?.mode||''))));
+  healBtn?.setAttribute('aria-pressed',String(t==='heal'));
+  syncOverlay();invalidate();
+}
+// The overlay shows the selected (or hovered) mask: always with O, else while hovering a mask's row or pin.
+function syncOverlay(){
+  const show=S.hover||(S.overlay&&(S.tool||UI.activeTab()==='masks')?S.maskId:null);
+  const id=show&&masks().some(m=>m.id===show)?show:null;
+  if(G.maskOverlayId!==id||G.maskOverlayStyle!==S.style){G.maskOverlayId=id;G.maskOverlayStyle=S.style;queueRender()}
+}
+function setOverlay(on){S.overlay=on;store.set('maskOverlay',on);overlayCheck.checked=on;syncOverlay();status(on?'Mask overlay on (O)':'Mask overlay off (O)')}
+
+// ---------------------------------------------------------------- brush strokes
+const brush=()=>brushes[S.slot];
+function sampleLab(o){
+  // Auto Mask reference: the unedited base colour under the brush centre with fine luminance detail removed (as
+  // develop.wgsl compares it), averaged over 3 x 3 preview pixels.
+  const b=G.base,px=b.pixels,x=lim(Math.floor(o[0]*b.w),1,b.w-2),y=lim(Math.floor(o[1]*b.h),1,b.h-2),c=[0,0,0];
+  for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){const k=((y+j)*b.w+x+i)*8,f=Math.pow(2,-px[k+3]);for(let n=0;n<3;n++)c[n]+=Math.max(0,px[k+n]*f)/9}
+  return G.oklab(c).map(r4);
+}
+function addPoint(stroke,o,force){
+  const g=geom(),s=toSource(o,g),A=[g[17],g[18]],n=stroke.pts.length;
+  const x=r6(lim(s[0],-1,2)),y=r6(lim(s[1],-1,2));
+  if(n&&!force&&Math.hypot((x-stroke.pts[n-2])*A[0],(y-stroke.pts[n-1])*A[1])<Math.max(stroke.r*.15,.6/longEdge()))return false;
+  stroke.pts.push(x,y);if(stroke.auto)stroke.col.push(...sampleLab(o));
+  return true;
+}
+function newStroke(p,erase){
+  const b=erase?brushes.E:brush();
+  const s={r:r6(lim(b.size/longEdge(),.0001,.5)),feather:b.feather,flow:b.flow,density:b.density,erase,auto:!!b.auto,pts:[]};
+  if(s.auto)s.col=[];
+  p.strokes.push(s);return s;
+}
+// Brush and spot points per photo are capped (local_edits.MAX_POINTS): painting stops short of the cap with a note.
+const POINT_BUDGET=118000;
+const pointCount=()=>masks().reduce((n,m)=>n+m.parts.reduce((k,p)=>k+(p.strokes||[]).reduce((j,s)=>j+s.pts.length/2,0),0),0)+spots().reduce((n,s)=>n+s.pts.length/2,0);
+function strokeMove(e){
+  const d=S.drag,list=e.getCoalescedEvents?.()||[e];
+  for(const ev of (list.length?list:[e])){
+    if(d.budget--<=0){if(!d.full){d.full=true;status('This photo has as many brush points as it can hold: merge or delete some masks to paint more.')}break}
+    if(d.stroke.pts.length>=4000){const last=d.stroke.pts.slice(-2);d.stroke=newStroke(d.part,d.stroke.erase);d.stroke.pts.push(...last);if(d.stroke.auto)d.stroke.col.push(...sampleLab(outPos(ev)))}
+    addPoint(d.stroke,outPos(ev),false);
+  }
+  touch();queueRender();
+}
+
+// ---------------------------------------------------------------- gradients
+function gradientCreateMove(d,o){
+  const p=d.part,g=geom();
+  if(p.type==='linear'){const s=toSource(o,g);p.x1=r6(lim(s[0],-1,2));p.y1=r6(lim(s[1],-1,2));return}
+  const f=frameAt(d.start,g);
+  p.rx=r6(lim(Math.abs(o[0]-d.start[0])*f.sx,.0005,4));p.ry=r6(lim(Math.abs(o[1]-d.start[1])*f.sy,.0005,4));p.angle=Math.round(f.tilt*100)/100;
+}
+function gradientCreateEnd(d,moved){
+  const p=d.part,g=geom();
+  if(moved)return;
+  // A click without a drag: a default-sized gradient.
+  if(p.type==='linear'){const s=toSource([d.start[0],Math.min(1,d.start[1]+.25)],g);p.x1=r6(s[0]);p.y1=r6(s[1])}
+  else{const f=frameAt(d.start,g);p.rx=r6(.15);p.ry=r6(.1);p.angle=Math.round(f.tilt*100)/100}
+}
+// Handle drags on a selected component.
+function handleMove(d,o){
+  const g=geom(),s=toSource(o,g),A=[g[17],g[18]],p=d.part;
+  const ds=[s[0]-d.s0[0],s[1]-d.s0[1]];
+  const put=(k,v)=>{p[k]=r6(lim(v,-1,2))};
+  if(d.h==='lin0'){put('x0',s[0]);put('y0',s[1])}
+  else if(d.h==='lin1'){put('x1',s[0]);put('y1',s[1])}
+  else if(d.h==='linC'){put('x0',d.p0.x0+ds[0]);put('y0',d.p0.y0+ds[1]);put('x1',d.p0.x1+ds[0]);put('y1',d.p0.y1+ds[1])}
+  else if(d.h==='radC'){put('cx',d.p0.cx+ds[0]);put('cy',d.p0.cy+ds[1])}
+  else{
+    const a=(p.angle||0)*Math.PI/180,v=[(s[0]-p.cx)*A[0],(s[1]-p.cy)*A[1]];
+    if(d.h==='radX')p.rx=r6(lim(Math.abs(v[0]*Math.cos(a)+v[1]*Math.sin(a)),.0005,4));
+    else if(d.h==='radY')p.ry=r6(lim(Math.abs(-v[0]*Math.sin(a)+v[1]*Math.cos(a)),.0005,4));
+    else if(d.h==='radR')p.angle=Math.round(Math.atan2(v[1],v[0])*180/Math.PI*100)/100;
+  }
+}
+
+// ---------------------------------------------------------------- healing spots
+const SOFT=0.002;
+// Bilinear samples of the preview base (output space, base pixels) as soft-log luminance and scaled Oklab a, b.
+function sampler(b){
+  const W=b.w,H=b.h,px=b.pixels;
+  return (x,y)=>{
+    const fx=lim(x-.5,0,W-1.001),fy=lim(y-.5,0,H-1.001),ix=fx|0,iy=fy|0,tx=fx-ix,ty=fy-iy,o=(iy*W+ix)*8,c=[0,0,0];
+    for(let k=0;k<3;k++)c[k]=Math.max(0,(px[o+k]*(1-tx)+px[o+8+k]*tx)*(1-ty)+(px[o+W*8+k]*(1-tx)+px[o+W*8+8+k]*tx)*ty);
+    const lab=G.oklab(c);
+    return [Math.log2(.2627*c[0]+.678*c[1]+.0593*c[2]+SOFT),lab[1]*25,lab[2]*25];
+  };
+}
+// Where to take a spot's pixels from: candidates around the spot, scored on how well their surroundings match the
+// spot's surroundings along its edge (with the average difference removed, since healing matches colour and
+// brightness there anyway), avoiding busy areas and overlap with the spot. Returns the source offset (dx, dy).
+function findSource(spot,g=geom(),avoid=null){
+  const b=G.base;if(!b||b.id!==current?.id)return [.05,0];
+  const P=pairs(spot.pts).map(s=>{const o=toOutput(s,g);return [o[0]*b.w,o[1]*b.h]});
+  const c0=P.reduce((a,p)=>[a[0]+p[0]/P.length,a[1]+p[1]/P.length],[0,0]);
+  const f0=frameAt([c0[0]/b.w,c0[1]/b.h],g),R=Math.max(1.5,spot.r/((f0.sx/b.w+f0.sy/b.h)/2));
+  // The destination path resampled every half radius (at most 60 points).
+  let path=[P[0]];
+  for(let i=1;i<P.length;i++){const a=path[path.length-1],q=P[i],n=Math.floor(Math.hypot(q[0]-a[0],q[1]-a[1])/(R*.5));for(let k=1;k<=n;k++)path.push([a[0]+(q[0]-a[0])*k/n,a[1]+(q[1]-a[1])*k/n])}
+  if(path.length>60)path=path.filter((_,i)=>i%Math.ceil(path.length/60)===0);
+  const ring=[],inner=[];
+  if(path.length===1){
+    for(let i=0;i<32;i++){const t=i/32*2*Math.PI;ring.push([path[0][0]+Math.cos(t)*R*1.3,path[0][1]+Math.sin(t)*R*1.3])}
+    for(let i=0;i<12;i++){const t=i/12*2*Math.PI;inner.push([path[0][0]+Math.cos(t)*R*.55,path[0][1]+Math.sin(t)*R*.55])}
+    inner.push(path[0]);
+  }else{
+    path.forEach((p,i)=>{const a=path[Math.max(0,i-1)],q=path[Math.min(path.length-1,i+1)],dx=q[0]-a[0],dy=q[1]-a[1],l=Math.hypot(dx,dy)||1,n=[-dy/l,dx/l];
+      ring.push([p[0]+n[0]*R*1.3,p[1]+n[1]*R*1.3],[p[0]-n[0]*R*1.3,p[1]-n[1]*R*1.3]);inner.push(p);
+      if(i===0||i===path.length-1){const t=i===0?-1:1;ring.push([p[0]+dx/l*t*R*1.3,p[1]+dy/l*t*R*1.3])}});
+  }
+  const f=sampler(b),D=ring.map(([x,y])=>f(x,y));
+  const variance=v=>{const m=v.reduce((a,x)=>a+x,0)/v.length;return v.reduce((a,x)=>a+(x-m)*(x-m),0)/v.length};
+  const ringVar=variance(D.map(v=>v[0]));
+  const all=[...ring,...inner],inside=(x,y)=>x>=2&&y>=2&&x<=b.w-2&&y<=b.h-2;
+  const minGap=(ox,oy)=>{let m=Infinity;for(const a of path)for(const q of path){const d=Math.hypot(a[0]+ox-q[0],a[1]+oy-q[1]);if(d<m)m=d}return m};
+  const found=[];
+  for(const k of [2.4,3,3.8,4.8,6,7.5,9.5,12]){
+    for(let i=0;i<24;i++){
+      const t=(i+(k*7%1))/24*2*Math.PI,ox=Math.cos(t)*k*R,oy=Math.sin(t)*k*R;
+      if(!all.every(([x,y])=>inside(x+ox,y+oy)))continue;
+      if(path.length>1&&minGap(ox,oy)<2.2*R)continue;
+      const C=ring.map(([x,y])=>f(x+ox,y+oy)),mean=[0,0,0];
+      C.forEach((c,n)=>{for(let j=0;j<3;j++)mean[j]+=(D[n][j]-c[j])/C.length});
+      let ssd=0;C.forEach((c,n)=>{for(let j=0;j<3;j++){const e=D[n][j]-c[j]-mean[j];ssd+=e*e}});
+      const busy=Math.max(0,variance(inner.map(([x,y])=>f(x+ox,y+oy)[0]))-1.5*ringVar-.01);
+      found.push({s:ssd/C.length+.5*busy+.004*k,ox,oy});
+    }
+  }
+  if(!found.length)found.push({s:0,ox:(c0[0]>b.w/2?-1:1)*2.4*R,oy:0});
+  found.sort((a,q)=>a.s-q.s);
+  // The best candidate, or with `avoid` (the current source, for "New source") the best one at least a radius away.
+  const s0=toSource([c0[0]/b.w,c0[1]/b.h],g),A=[g[17],g[18]];
+  for(const c of found){
+    const s1=toSource([(c0[0]+c.ox)/b.w,(c0[1]+c.oy)/b.h],g),d=[r6(lim(s1[0]-s0[0],-1,1)),r6(lim(s1[1]-s0[1],-1,1))];
+    if(!avoid||Math.hypot((d[0]-avoid[0])*A[0],(d[1]-avoid[1])*A[1])>spot.r*1.5)return d;
+  }
+  return [avoid?r6(lim(-avoid[0],-1,1)):.05,avoid?r6(lim(-avoid[1],-1,1)):0];
+}
+function addSpot(outPts){
+  const g=geom(),src=outPts.map(o=>toSource(o,g)).map(s=>[r6(lim(s[0],0,1)),r6(lim(s[1],0,1))]);
+  const spot={mode:healSet.mode,pts:src.flat(),r:r6(lim(healSet.size/longEdge(),.0002,.25)),feather:healSet.feather,opacity:healSet.opacity,dx:0,dy:0};
+  [spot.dx,spot.dy]=findSource(spot,g);
+  current.edit.spots=[...spots(),spot];S.spot=current.edit.spots.length-1;
+  commitSpots();status((spot.mode==='heal'?'Healed':'Cloned')+' a spot · drag the dashed source to change it · / finds a new one');
+}
+function commitSpots(settle=true){UI.afterEdit(settle);syncHeal();invalidate()}
+function deleteSpot(i){if(i<0||i>=spots().length)return;UI.checkpoint?.();current.edit.spots=spots().filter((_,k)=>k!==i);S.spot=-1;commitSpots();status('Spot removed · Ctrl+Z restores it')}
+function newSource(){const s=spots()[S.spot];if(!s||!ready())return;[s.dx,s.dy]=findSource(s,geom(),[s.dx,s.dy]);commitSpots();status('New source for spot '+(S.spot+1))}
+
+// ---------------------------------------------------------------- the viewer: overlay (pins, handles, spots, cursor)
+const svg=document.createElementNS(NS,'svg');svg.id='maskOverlay';svg.setAttribute('aria-hidden','true');surface.append(svg);
+let raf=0;
+function invalidate(){if(!raf)raf=requestAnimationFrame(draw)}
+const pinOf=m=>{const p=m.parts[0];if(!p)return null;if(p.type==='brush'){const s=p.strokes.find(x=>x.pts.length);return s?[s.pts[0],s.pts[1]]:null}return p.type==='linear'?[(p.x0+p.x1)/2,(p.y0+p.y1)/2]:[p.cx,p.cy]};
+function draw(){
+  raf=0;
+  const g=geom(),on=onPhotoPage()&&!!g&&(S.tool||UI.activeTab()==='masks');
+  if(!on){svg.hidden=true;svg.innerHTML='';return}
+  svg.hidden=false;
+  const r=canvas.getBoundingClientRect(),W=r.width,H=r.height,A=[g[17],g[18]];
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
+  const P=s=>{const o=toOutput(s,g);return [o[0]*W,o[1]*H]},f=v=>v.toFixed(1);
+  const line=(a,b,cls='')=>`<path class="bg" d="M${f(a[0])} ${f(a[1])}L${f(b[0])} ${f(b[1])}"/><path class="ln ${cls}" d="M${f(a[0])} ${f(a[1])}L${f(b[0])} ${f(b[1])}"/>`;
+  const poly=(pts,cls='',close=true)=>{const d='M'+pts.map(p=>f(p[0])+' '+f(p[1])).join('L')+(close?'Z':'');return `<path class="bg" d="${d}"/><path class="ln ${cls}" d="${d}"/>`};
+  const dot=(p,h,cls='hd',extra='')=>`<circle class="h ${cls}" data-h="${h}" ${extra} cx="${f(p[0])}" cy="${f(p[1])}" r="5"/>`;
+  let out='',top='';  // out: lines and shapes, clipped to the photo; top: pins and handles, never clipped
+  if(!S.hide&&S.tool==='heal'){
+    spots().forEach((s,i)=>{
+      const pts=pairs(s.pts),R=s.r/unitsPerPx(toOutput(pts[0],g),g),sel=i===S.spot,cls=sel?' sel':'';
+      const dest=pts.map(P),src=pts.map(q=>P([q[0]+s.dx,q[1]+s.dy]));
+      const shape=(ps,role,dash)=>ps.length===1?`<circle class="bg" cx="${f(ps[0][0])}" cy="${f(ps[0][1])}" r="${f(R)}"/><circle class="h spot ln${cls}${dash}" data-h="${role}" data-i="${i}" cx="${f(ps[0][0])}" cy="${f(ps[0][1])}" r="${f(R)}"/>`
+        :`<path class="h spot${cls}" data-h="${role}" data-i="${i}" d="M${ps.map(p=>f(p[0])+' '+f(p[1])).join('L')}" style="stroke:#ffffff${sel?'40':'24'};stroke-width:${f(2*R)};stroke-linecap:round;stroke-linejoin:round;fill:none"/>`+poly(ps,'ln'+cls+dash,false);
+      const c=a=>a.reduce((m,p)=>[m[0]+p[0]/a.length,m[1]+p[1]/a.length],[0,0]),cd=c(dest),cs=c(src),L=Math.hypot(cd[0]-cs[0],cd[1]-cs[1]);
+      out+=shape(src,'spotS',' dash')+shape(dest,'spotD','');
+      if(L>R*1.2){const u=[(cd[0]-cs[0])/L,(cd[1]-cs[1])/L],a=[cs[0]+u[0]*R,cs[1]+u[1]*R],b=[cd[0]-u[0]*(R+2),cd[1]-u[1]*(R+2)];
+        out+=line(a,b)+`<path class="arrow" d="M${f(b[0])} ${f(b[1])}l${f(-u[0]*7-u[1]*3.5)} ${f(-u[1]*7+u[0]*3.5)}l${f(u[1]*7)} ${f(-u[0]*7)}Z"/>`}
+    });
+  }else if(!S.hide){
+    for(const m of masks()){const q=pinOf(m);if(!q)continue;const p=P(q);top+=`<circle class="h pin${m.id===S.maskId?' sel':''}${m.on?'':' off'}" data-h="pin" data-id="${m.id}" cx="${f(p[0])}" cy="${f(p[1])}" r="5"><title>${m.name.replace(/[<&"]/g,'')}</title></circle>`}
+    const p=part();
+    if(p&&p.type==='linear'){
+      const a=P([p.x0,p.y0]),b=P([p.x1,p.y1]),mid=[(a[0]+b[0])/2,(a[1]+b[1])/2];let dx=b[0]-a[0],dy=b[1]-a[1];const l=Math.hypot(dx,dy)||1;
+      const n=[-dy/l*4000,dx/l*4000],across=c=>line([c[0]-n[0],c[1]-n[1]],[c[0]+n[0],c[1]+n[1]],c===mid?'dash':'');
+      out+=across(a)+across(mid)+across(b)+line(a,b,'dash');top+=dot(a,'lin0')+dot(b,'lin1')+dot(mid,'linC');
+    }else if(p&&p.type==='radial'){
+      const an=(p.angle||0)*Math.PI/180,ca=Math.cos(an),sa=Math.sin(an);
+      const at=(u,v)=>P([p.cx+(u*ca-v*sa)/A[0],p.cy+(u*sa+v*ca)/A[1]]);
+      const ell=k=>Array.from({length:72},(_,i)=>{const t=i/72*2*Math.PI;return at(Math.cos(t)*p.rx*k,Math.sin(t)*p.ry*k)});
+      out+=poly(ell(1));if((p.feather??50)>0)out+=poly(ell(1-(p.feather??50)/100),'dash');
+      top+=dot(P([p.cx,p.cy]),'radC')+dot(at(p.rx,0),'radX')+dot(at(0,p.ry),'radY')+dot(at(-p.rx,0),'radX')+dot(at(0,-p.ry),'radY')+dot(at(p.rx*.6,0),'radR','hd rot');  // rotate: inside the ellipse, so it stays reachable at the photo's edge
+    }
+  }
+  if(S.cursor&&(S.tool==='brush'||S.tool==='heal')&&!S.drag?.h){
+    const erase=S.tool==='brush'&&(S.alt||S.slot==='E'),b=S.tool==='heal'?healSet:erase?brushes.E:brush();
+    const c=[S.cursor[0]*W,S.cursor[1]*H],R=b.size/longEdge()/unitsPerPx(S.cursor,g),R2=R*(1-b.feather/100);
+    out+=`<circle class="bg" cx="${f(c[0])}" cy="${f(c[1])}" r="${f(R)}"/><circle class="ln" cx="${f(c[0])}" cy="${f(c[1])}" r="${f(R)}"/>`;
+    if(R2>2&&S.tool==='brush')out+=`<circle class="ln dash" cx="${f(c[0])}" cy="${f(c[1])}" r="${f(R2)}"/>`;
+    out+=erase?`<text class="erase" x="${f(c[0])}" y="${f(c[1])}">−</text>`:`<path class="bg" d="M${f(c[0]-3)} ${f(c[1])}h6M${f(c[0])} ${f(c[1]-3)}v6"/><path class="ln" d="M${f(c[0]-3)} ${f(c[1])}h6M${f(c[0])} ${f(c[1]-3)}v6"/>`;
+  }
+  svg.innerHTML=`<defs><clipPath id="mkClip"><rect width="${f(W)}" height="${f(H)}"/></clipPath></defs><g clip-path="url(#mkClip)">${out}</g>${top}`;
+}
+new ResizeObserver(invalidate).observe(canvas);
+document.addEventListener('octane-gpu',()=>{invalidate()});
+
+// ---------------------------------------------------------------- pointer
+const capture=e=>{try{viewport.setPointerCapture(e.pointerId)}catch{}};  // keep the drag when the pointer leaves the photo
+viewport.addEventListener('pointerdown',e=>{
+  if(e.button!==0||S.space||!ready())return;
+  const h=e.target.closest?.('#maskOverlay .h');
+  if(!h&&!S.tool)return;
+  if(!h&&!e.target.closest('#photoSurface'))return;
+  e.preventDefault();e.stopPropagation();
+  UI.checkpoint?.();  // every stroke, gradient, spot and handle drag is its own undo step
+  const o=outPos(e),g=geom();
+  if(h){
+    const kind=h.dataset.h;
+    if(kind==='pin'){select(h.dataset.id,0);return}
+    if(kind==='spotD'||kind==='spotS'){const i=+h.dataset.i,s=spots()[i];S.spot=i;syncHeal();S.drag={id:e.pointerId,h:kind,spot:s,s0:toSource(o,g),p0:{pts:[...s.pts],dx:s.dx,dy:s.dy},moved:false}}
+    else{const p=part();if(!p)return;S.drag={id:e.pointerId,h:kind,part:p,s0:toSource(o,g),p0:{...p},moved:false}}
+    capture(e);interacting=true;invalidate();return;
+  }
+  if(S.tool==='brush'){
+    const p=targetPart('brush',toSource(o,g));if(!p)return;
+    const stroke=newStroke(p,S.slot==='E'||e.altKey||S.alt);addPoint(stroke,o,true);
+    S.drag={id:e.pointerId,kind:'stroke',part:p,stroke,budget:POINT_BUDGET-pointCount()};renderList();syncAdjust();
+  }else if(S.tool==='linear'||S.tool==='radial'){
+    const p=targetPart(S.tool,toSource(o,g));if(!p)return;
+    S.drag={id:e.pointerId,kind:'create',part:p,start:o,x:e.clientX,y:e.clientY,moved:false};renderList();syncAdjust();
+  }else if(S.tool==='heal'){
+    S.drag={id:e.pointerId,kind:'spot',pts:[o],x:e.clientX,y:e.clientY,moved:false};
+  }
+  capture(e);interacting=true;touch();queueRender();syncOverlay();
+},true);
+viewport.addEventListener('pointermove',e=>{
+  if(S.tool==='brush'||S.tool==='heal'){S.cursor=outPos(e);S.alt=e.altKey;invalidate()}
+  const d=S.drag;if(!d||e.pointerId!==d.id)return;
+  e.stopPropagation();
+  const o=outPos(e);
+  if(d.kind==='stroke'){strokeMove(e);return}
+  if(d.kind==='create'){d.moved||=Math.hypot(e.clientX-d.x,e.clientY-d.y)>4;if(d.moved){gradientCreateMove(d,o);touch();queueRender()}return}
+  if(d.kind==='spot'){
+    d.moved||=Math.hypot(e.clientX-d.x,e.clientY-d.y)>4;
+    const last=d.pts[d.pts.length-1],r=canvas.getBoundingClientRect(),R=healSet.size/longEdge()/unitsPerPx(o);
+    if(Math.hypot((o[0]-last[0])*r.width,(o[1]-last[1])*r.height)>Math.max(2,R*.3)&&d.pts.length<1000)d.pts.push(o);
+    drawPendingSpot(d);return;
+  }
+  d.moved=true;
+  if(d.h==='spotD'||d.h==='spotS'){
+    const s=toSource(o),dx=s[0]-d.s0[0],dy=s[1]-d.s0[1],sp=d.spot;
+    if(d.h==='spotS'){sp.dx=r6(lim(d.p0.dx+dx,-1,1));sp.dy=r6(lim(d.p0.dy+dy,-1,1))}
+    else{  // the destination moves, its source stays put
+      sp.pts=d.p0.pts.map((v,i)=>r6(lim(v+(i%2?dy:dx),0,1)));
+      sp.dx=r6(lim(d.p0.dx-(sp.pts[0]-d.p0.pts[0]),-1,1));sp.dy=r6(lim(d.p0.dy-(sp.pts[1]-d.p0.pts[1]),-1,1));
+    }
+    invalidate();return;  // the spot re-renders when the drag ends (it changes the base)
+  }
+  handleMove(d,o);touch();queueRender();
+},true);
+function endDrag(e){
+  const d=S.drag;if(!d||e.pointerId!==d.id)return;
+  e.stopPropagation();S.drag=null;
+  try{viewport.releasePointerCapture(e.pointerId)}catch{}
+  if(d.kind==='stroke'){commit(true);syncAdjust()}
+  else if(d.kind==='create'){gradientCreateEnd(d,d.moved);commit(true);setTool(null);syncAdjust()}
+  else if(d.kind==='spot'){addSpot(d.moved&&d.pts.length>1?d.pts:[d.pts[0]])}
+  else if(d.h==='spotD'||d.h==='spotS'){if(d.moved)commitSpots();else invalidate()}
+  else if(d.moved)commit(true);
+  settleInteraction();syncOverlay();invalidate();
+}
+viewport.addEventListener('pointerup',endDrag,true);viewport.addEventListener('pointercancel',endDrag,true);
+viewport.addEventListener('pointerleave',()=>{if(S.cursor){S.cursor=null;invalidate()}});
+// A spot being painted: drawn on the overlay until the stroke ends (then the engine heals it).
+function drawPendingSpot(d){
+  draw();const r=canvas.getBoundingClientRect(),R=healSet.size/longEdge()/unitsPerPx(d.pts[0]);
+  const path=document.createElementNS(NS,'path');
+  path.setAttribute('d','M'+d.pts.map(p=>(p[0]*r.width).toFixed(1)+' '+(p[1]*r.height).toFixed(1)).join('L'));
+  path.setAttribute('style',`fill:none;stroke:#ffffff55;stroke-width:${2*R};stroke-linecap:round;stroke-linejoin:round`);svg.append(path);
+}
+svg.addEventListener('pointerover',e=>{const h=e.target.closest?.('.pin');if(h&&S.hover!==h.dataset.id){S.hover=h.dataset.id;syncOverlay()}});
+svg.addEventListener('pointerout',e=>{if(e.target.closest?.('.pin')&&S.hover){S.hover=null;syncOverlay()}});
+
+// ---------------------------------------------------------------- keyboard
+const typingIn=t=>t instanceof Element&&t.closest('input:not([type=range]):not([type=checkbox]),textarea,select,[contenteditable=true]');
+document.addEventListener('keydown',e=>{
+  if(e.key==='Alt'&&S.tool==='brush'){e.preventDefault();S.alt=true;invalidate();return}
+  if(e.isComposing||e.ctrlKey||e.metaKey||e.altKey||document.querySelector('.drawer.open')||$('palette')?.hidden===false||cropping||typingIn(e.target))return;
+  if(body.dataset.mode!=='edit'||!current)return;
+  if(e.key===' '&&S.tool){S.space=true;return}
+  const k=e.key,lower=k.toLowerCase();
+  const run=()=>{
+    if(lower==='k'&&!e.repeat)return setTool(S.tool==='brush'?null:'brush',mask()?null:{mode:'new'}),true;
+    if(lower==='m'&&!e.repeat)return setTool(e.shiftKey?'radial':'linear',{mode:'new'}),true;
+    if(lower==='q'&&!e.repeat)return setTool(S.tool==='heal'?null:'heal'),true;
+    if(lower==='o'&&!e.repeat){if(e.shiftKey){S.style=S.style?0:1;store.set('maskOverlayStyle',S.style);styleSelect.value=S.style;if(!S.overlay)setOverlay(true);else syncOverlay()}else setOverlay(!S.overlay);return true}
+    if(lower==='h'&&!e.repeat&&(S.tool||UI.activeTab()==='masks')){S.hide=!S.hide;invalidate();return true}
+    if((k==='['||k===']'||k==='{'||k==='}')&&(S.tool==='brush'||S.tool==='heal')){
+      const up=k===']'||k==='}',feather=e.shiftKey||k==='{'||k==='}',b=S.tool==='heal'?healSet:(S.alt?brushes.E:brush());
+      if(feather)b.feather=lim(b.feather+(up?10:-10),0,100);else b.size=Math.round(lim(b.size*(up?1.15:1/1.15),1,2000));
+      if(S.tool==='heal'){store.set('healTool',healSet);const s=spots()[S.spot];if(s&&!feather){s.r=r6(lim(healSet.size/longEdge(),.0002,.25));commitSpots()}else if(s){s.feather=healSet.feather;commitSpots()}syncHeal()}
+      else{saveBrushes();syncBrush()}
+      invalidate();return true;
+    }
+    if(k==='/'&&S.tool==='heal'){newSource();return true}
+    if((k==='Delete'||k==='Backspace')&&!e.repeat){
+      if(S.tool==='heal'&&S.spot>=0){deleteSpot(S.spot);return true}
+      if((S.tool||UI.activeTab()==='masks')&&mask()){deleteMask(S.maskId);return true}
+    }
+    if((k==='Escape'||k==='Enter')&&S.tool){setTool(null);return true}
+    return false;
+  };
+  if(run())e.preventDefault();
+});
+document.addEventListener('keyup',e=>{if(e.key===' ')S.space=false;if(e.key==='Alt'&&S.alt){S.alt=false;invalidate()}});
+window.addEventListener('blur',()=>{S.space=false;S.alt=false});
+
+// ---------------------------------------------------------------- panel helpers
+// A Resolve-style row (label, slider, value box, reset) bound to get / set. log: the slider moves on a log scale.
+function row(label,{min,max,step=1,def=0,get,set,fmt,hue=false,log=false}){
+  const dec=String(step).includes('.')?String(step).split('.')[1].length:0,show=fmt||(v=>(+v).toFixed(dec));
+  const input=el('input',{type:'range',min:log?0:min,max:log?1000:max,step:log?1:step});
+  if(hue)input.classList.add('hue-track');
+  const box=el('input',{class:'vbox',type:'text',inputmode:'decimal','aria-label':label+' value'});
+  const reset=el('button',{type:'button',class:'reset-btn',title:'Reset '+label},icon('reset'));
+  const toSlider=v=>log?Math.round(Math.log(v/min)/Math.log(max/min)*1000):v,fromSlider=v=>log?min*Math.pow(max/min,v/1000):v;
+  const snap=v=>{v=lim(v,min,max);return log?Math.round(v):Math.round(v/step)*step};
+  const r={el:el('div',{class:'row'},el('span',{class:'row-label',text:label,title:label}),input,box,reset),
+    sync(){const v=get();if(v==null)return;input.value=toSlider(v);if(document.activeElement!==box)box.value=show(v)},
+    disable(d){input.disabled=box.disabled=reset.disabled=d}};
+  const apply=(v,settle)=>{set(+snap(v).toFixed(dec),settle);r.sync()};
+  input.addEventListener('pointerdown',()=>{interacting=true});
+  input.addEventListener('input',()=>apply(fromSlider(+input.value),false));
+  input.addEventListener('change',()=>{apply(fromSlider(+input.value),true);settleInteraction()});
+  box.addEventListener('change',()=>{const v=parseFloat(box.value);if(isFinite(v))apply(v,true);else r.sync()});
+  box.addEventListener('keydown',e=>{if(e.key==='Enter')box.blur();else if(e.key==='Escape'){box.blur();r.sync()}});
+  reset.onclick=()=>apply(def,true);
+  return r;
+}
+const btn=(text,title,onclick,ic,attrs={})=>el('button',{type:'button',title,onclick,...attrs},ic?icon(ic):null,text?document.createTextNode(text):null);
+
+// ---------------------------------------------------------------- Masks tab
+UI.addTab('masks','Masks',ICON.masks,'file');
+UI.addWords('masks','local adjustments masking mask brush linear radial gradient graduated filter dodge burn overlay');
+UI.addWords('maskBrush','brush size feather flow density auto mask erase');
+UI.addWords('maskAdjust','local mask exposure contrast effect dodge burn soften skin teeth iris sky colour color');
+UI.addWords('heal','heal healing clone remove spot blemish dust sensor retouch content aware');
+let list,overlayCheck,styleSelect,healBtn;
+
+const masksSec=UI.section({id:'masks',tab:'masks',title:'Masks',keys:['masks'],build(b,s){
+  const tool=(type,pending,label,title,ic)=>btn(label,title,()=>{
+    if(S.tool===type&&S.pending?.mode===pending)return setTool(null);
+    setTool(type,pending?{mode:pending}:null);
+  },ic,{'data-mask-tool':type,'data-pending':pending||''});
+  const dodge=(name,ev)=>btn(name,name+': a new brush mask with Exposure '+(ev>0?'+':'')+ev+' on soft, low-flow Brush B, to build up gradually',()=>{
+    if(!ready())return setTool(null);
+    S.slot='B';store.set('maskSlot','B');syncBrush();setTool('brush',{mode:'new',name,adjust:{exposure:ev}});
+  },ev>0?ICON.dodge:ICON.burn);
+  overlayCheck=el('input',{type:'checkbox'});overlayCheck.checked=S.overlay;overlayCheck.onchange=()=>setOverlay(overlayCheck.checked);
+  styleSelect=el('select',{'aria-label':'Overlay style'},el('option',{value:'0',text:'Red tint'}),el('option',{value:'1',text:'Grey mask'}));
+  styleSelect.value=String(S.style);styleSelect.onchange=()=>{S.style=+styleSelect.value;store.set('maskOverlayStyle',S.style);syncOverlay()};
+  list=el('div',{class:'mk-list',role:'list'});
+  b.append(sub('Create new mask'),
+    el('div',{class:'mk-tools'},tool('brush','new','Brush','New brush mask (K)',ICON.brush),tool('linear','new','Linear','New linear gradient (M)',ICON.linear),tool('radial','new','Radial','New radial gradient (Shift+M)',ICON.radial)),
+    el('div',{class:'mk-tools',style:'grid-template-columns:1fr 1fr'},dodge('Dodge',.35),dodge('Burn',-.35)),
+    list,checkRow('',overlayCheck,'Show overlay (O)'),selectRow('Overlay',styleSelect),
+    note('Masks follow the photo, not the frame: crop, straighten and perspective never move them. Pins mark each mask; H hides them.'));
+  s.sync=()=>{reconcile();renderList();syncOverlay();invalidate()};
+  s.controls=blocked=>{S.blocked=blocked;if(blocked&&S.tool)setTool(null);b.querySelectorAll('button,input,select').forEach(n=>n.disabled=blocked);renderList()};
+}});
+
+const PART_LABEL={brush:'Brush',linear:'Linear gradient',radial:'Radial gradient'};
+function renderList(){
+  if(!list)return;
+  const ms=masks();list.replaceChildren();
+  if(!ms.length){list.append(el('p',{class:'note',text:'No masks yet. Brush (K), Linear (M) or Radial (Shift+M) makes one; each mask has its own sliders below.'}))}
+  for(const m of ms){
+    const sel=m.id===S.maskId;
+    const name=el('span',{class:'mk-name',text:m.name,title:m.name+' · double-click to rename'});
+    const vis=el('button',{type:'button',class:'mk-icon',title:m.on?'Hide this mask':'Show this mask','aria-pressed':String(!m.on)},icon(m.on?ICON.eye:ICON.eyeOff));
+    const inv=el('button',{type:'button',class:'mk-icon',title:'Invert mask','aria-pressed':String(!!m.invert)},icon('mono'));
+    const del=el('button',{type:'button',class:'mk-icon',title:'Delete mask (Delete)'},icon(ICON.trash));
+    vis.onclick=e=>{e.stopPropagation();m.on=!m.on;commit(true)};
+    inv.onclick=e=>{e.stopPropagation();m.invert=!m.invert;commit(true)};
+    del.onclick=e=>{e.stopPropagation();deleteMask(m.id)};
+    name.ondblclick=e=>{e.stopPropagation();rename(m,name)};
+    const r=el('div',{class:'mk-row'+(sel?' sel':'')+(m.on?'':' off'),role:'listitem','data-id':m.id},el('span',{class:'mk-dot'}),name,vis,inv,del);
+    r.onclick=()=>select(m.id,sel?S.part:0);
+    r.onpointerenter=()=>{S.hover=m.id;syncOverlay()};r.onpointerleave=()=>{S.hover=null;syncOverlay()};
+    list.append(r);
+    if(!sel)continue;
+    const parts=el('div',{class:'mk-parts'});
+    m.parts.forEach((p,i)=>{
+      const mode=el('select',{'aria-label':'Component mode',title:'How this component combines with the ones above'},...[['add','Add'],['subtract','Subtract'],['intersect','Intersect']].map(([v,t])=>el('option',{value:v,text:t})));
+      mode.value=p.mode;mode.onclick=e=>e.stopPropagation();mode.onchange=()=>{p.mode=mode.value;commit(true)};
+      const pinv=el('button',{type:'button',class:'mk-icon',title:'Invert component','aria-pressed':String(!!p.invert)},icon('mono'));
+      const pdel=el('button',{type:'button',class:'mk-icon',title:'Delete component'},icon(ICON.trash));
+      pinv.onclick=e=>{e.stopPropagation();p.invert=!p.invert;commit(true)};pdel.onclick=e=>{e.stopPropagation();deletePart(i)};
+      const label=PART_LABEL[p.type]+(p.type==='brush'?' · '+p.strokes.length+(p.strokes.length===1?' stroke':' strokes'):'');
+      const pr=el('div',{class:'mk-part'+(i===S.part?' sel':'')},icon(ICON[p.type]),el('span',{text:label,title:label}),mode,pinv,pdel);
+      pr.onclick=()=>{S.part=i;renderList();invalidate();if(p.type==='brush'&&S.tool!=='brush')setTool('brush')};
+      parts.append(pr);
+    });
+    const adder=(mode,label)=>el('div',{class:'mk-addrow'},el('b',{text:label}),...['brush','linear','radial'].map(t=>btn(PART_LABEL[t].split(' ')[0],label+' '+PART_LABEL[t].toLowerCase(),()=>setTool(t,{mode}),null,{'data-mask-tool':t,'data-pending':mode})));
+    parts.append(adder('add','Add'),adder('subtract','Subtract'));
+    const p=part();
+    if(p?.type==='radial'){
+      const fr=row('Feather',{min:0,max:100,def:50,get:()=>part()?.feather,set:(v,settle)=>{const q=part();if(q){q.feather=v;commit(settle)}}});fr.sync();parts.append(fr.el);
+    }
+    list.append(parts);
+  }
+  document.querySelectorAll('[data-mask-tool]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.maskTool===S.tool&&(b.dataset.pending||'')===(S.pending?.mode||''))));
+  if(S.blocked)list.querySelectorAll('button,select').forEach(n=>n.disabled=true);
+}
+function rename(m,span){
+  const input=el('input',{type:'text',value:m.name,maxlength:'60','aria-label':'Mask name'});
+  span.replaceChildren(input);input.focus();input.select();
+  const done=ok=>{const v=input.value.trim();if(ok&&v&&v!==m.name&&!masks().some(x=>x!==m&&x.name===v)){m.name=v;commit(true)}else renderList()};
+  input.onkeydown=e=>{e.stopPropagation();if(e.key==='Enter')done(true);else if(e.key==='Escape')done(false)};
+  input.onblur=()=>done(true);input.onclick=e=>e.stopPropagation();
+}
+// After undo, another photo or a reset: keep the selection only where it still exists.
+function reconcile(){
+  if(S.maskId&&!mask()){S.maskId=null;S.part=-1}
+  const m=mask();if(m&&S.part>=m.parts.length)S.part=m.parts.length-1;
+  if(S.spot>=spots().length)S.spot=-1;
+}
+
+// Brush settings: A, B and Erase, each with size, feather, flow, density and Auto Mask (kept between sessions).
+const brushSec=UI.section({id:'maskBrush',tab:'masks',title:'Brush',keys:[],toggle:false,build(b,s){
+  const seg=el('div',{class:'mk-seg',role:'group','aria-label':'Brush'},...SLOTS.map(([k,label])=>btn(label,label+(k==='E'?' (hold Alt while painting)':''),()=>{S.slot=k;store.set('maskSlot',k);syncBrush();invalidate()},null,{'data-slot':k})));
+  const auto=el('input',{type:'checkbox'});auto.onchange=()=>{brush().auto=auto.checked;saveBrushes()};
+  const rows=[
+    row('Size (px)',{min:1,max:2000,log:true,def:BRUSH_DEFAULTS.A.size,get:()=>brush().size,set:v=>{brush().size=v;saveBrushes();invalidate()}}),
+    row('Feather',{min:0,max:100,def:60,get:()=>brush().feather,set:v=>{brush().feather=v;saveBrushes();invalidate()}}),
+    row('Flow',{min:1,max:100,def:100,get:()=>brush().flow,set:v=>{brush().flow=v;saveBrushes()}}),
+    row('Density',{min:1,max:100,def:100,get:()=>brush().density,set:v=>{brush().density=v;saveBrushes()}})];
+  b.append(seg,...rows.map(r=>r.el),checkRow('',auto,'Auto Mask (stay inside similar colours)'),
+    note('Size is the radius in photo pixels. Flow builds up with each stroke up to Density. Erase removes from the selected brush component.'));
+  s.sync=()=>{seg.querySelectorAll('[data-slot]').forEach(x=>x.setAttribute('aria-pressed',String(x.dataset.slot===S.slot)));rows.forEach(r=>r.sync());auto.checked=!!brush().auto};
+  s.controls=blocked=>{rows.forEach(r=>r.disable(blocked));auto.disabled=blocked;seg.querySelectorAll('button').forEach(x=>x.disabled=blocked)};
+}});
+const syncBrush=()=>brushSec.sync();
+
+// Mask sliders, Lightroom's set; Effect presets set them all at once (Dodge and Burn are the D&B brush presets).
+const EFFECTS=[['custom','Custom',null],['dodge','Dodge (lighten)',{exposure:.35}],['burn','Burn (darken)',{exposure:-.35}],
+  ['softenSkin','Soften skin',{texture:-50,clarity:-30,sharpness:-20}],['teeth','Teeth whitening',{exposure:.3,saturation:-60}],
+  ['iris','Iris enhance',{exposure:.3,clarity:35,saturation:35}],['sky','Darken sky',{exposure:-.6,highlights:-25,saturation:15,dehaze:15}],
+  ['brighten','Brighten',{exposure:.6,shadows:20}],['warm','Warm',{temperature:25}],['cool','Cool',{temperature:-25}]];
+const ADJ=[['exposure','Exposure',-4,4,.01],['contrast','Contrast'],['highlights','Highlights'],['shadows','Shadows'],['whites','Whites'],['blacks','Blacks'],null,
+  ['temperature','Temp'],['tint','Tint'],null,['texture','Texture'],['clarity','Clarity'],['dehaze','Dehaze'],null,['saturation','Saturation'],
+  ['sharpness','Sharpness'],['noise','Noise',0,100],null,['colorHue','Color Hue',0,360,1,true],['colorSat','Color Amount',0,100]];
+let syncAdjust=()=>{};
+UI.section({id:'maskAdjust',tab:'masks',title:'Mask Adjustments',keys:[],toggle:false,build(b,s){
+  const effect=el('select',{'aria-label':'Effect preset'},...EFFECTS.map(([id,name])=>el('option',{value:id,text:name})));
+  effect.onchange=()=>{const m=mask(),fx=EFFECTS.find(x=>x[0]===effect.value);if(!m||!fx?.[2])return syncAll();m.adjust={...fx[2]};commit(true);syncAll()};
+  const swatch=el('span',{class:'mk-swatch'});
+  const amount=row('Amount %',{min:0,max:200,def:100,get:()=>mask()?.amount??100,set:(v,settle)=>{const m=mask();if(m){m.amount=v;commit(settle)}}});
+  const rows=ADJ.map(a=>a&&row(a[1],{min:a[2]??-100,max:a[3]??100,step:a[4]??1,hue:!!a[5],get:()=>mask()?.adjust?.[a[0]]??0,
+    set:(v,settle)=>{const m=mask();if(!m)return;const adj={...m.adjust};if(v)adj[a[0]]=v;else delete adj[a[0]];m.adjust=adj;commit(settle);syncEffect()}}));
+  const head=el('p',{class:'note'});
+  b.append(head,selectRow('Effect',effect),amount.el,divider(),...rows.map(r=>r?r.el:divider()),
+    el('div',{class:'btn-row'},btn('Reset sliders','Set this mask\'s sliders to 0',()=>{const m=mask();if(!m)return;m.adjust={};m.amount=100;commit(true);syncAll()})),
+    note('These add to the photo\'s own sliders where the mask covers it, in the same scene-referred stages. Sharpness below 0 softens; Noise smooths fine luminance noise.'));
+  rows.find(r=>r&&r.el.querySelector('.hue-track'))?.el.querySelector('.row-label').append(swatch);
+  function syncEffect(){const m=mask(),a=m?.adjust||{};const fx=EFFECTS.find(([,,v])=>v&&Object.keys({...v,...a}).every(k=>(v[k]||0)===(a[k]||0)));effect.value=fx?fx[0]:'custom'}
+  function syncAll(){
+    const m=mask(),off=!m||S.blocked;
+    head.textContent=m?'Editing “'+m.name+'”'+(m.on?'':' (hidden)'):'Select or create a mask to edit its sliders.';
+    [amount,...rows.filter(Boolean)].forEach(r=>{r.sync();r.disable(off)});effect.disabled=off;
+    if(!m){rows.filter(Boolean).forEach(r=>{r.el.querySelector('input[type=range]').value=0;r.el.querySelector('.vbox').value=''})}
+    const a=m?.adjust||{};swatch.style.background=a.colorSat?`hsl(${a.colorHue||0} ${Math.round(40+a.colorSat*.6)}% 50%)`:'transparent';
+    syncEffect();
+  }
+  syncAdjust=syncAll;s.sync=syncAll;s.controls=()=>syncAll();
+}});
+
+// ---------------------------------------------------------------- Healing (Lightroom's Remove: heal and clone)
+let syncHeal=()=>{};
+UI.section({id:'heal',tab:'masks',title:'Healing',keys:['spots'],build(b,s){
+  healBtn=btn('Remove spots (Q)','Heal or clone spots: click a blemish or paint over it',()=>setTool(S.tool==='heal'?null:'heal'),ICON.heal,{'aria-pressed':'false'});
+  const mode=el('select',{'aria-label':'Healing mode'},el('option',{value:'heal',text:'Heal (match colour and light)'}),el('option',{value:'clone',text:'Clone (copy exactly)'}));
+  const selected=()=>spots()[S.spot];
+  const setAll=(k,v,settle)=>{healSet[k]=v;store.set('healTool',healSet);const sp=selected();if(sp){if(k==='size')sp.r=r6(lim(v/longEdge(),.0002,.25));else sp[k]=v;if(settle)commitSpots(true);else invalidate()}else invalidate()};
+  mode.onchange=()=>setAll('mode',mode.value,true);
+  const rows=[row('Size (px)',{min:2,max:1500,log:true,def:40,get:()=>{const sp=selected();return sp?Math.round(sp.r*longEdge()):healSet.size},set:(v,settle)=>setAll('size',v,settle)}),
+    row('Feather',{min:0,max:100,def:50,get:()=>selected()?.feather??healSet.feather,set:(v,settle)=>setAll('feather',v,settle)}),
+    row('Opacity',{min:0,max:100,def:100,get:()=>selected()?.opacity??healSet.opacity,set:(v,settle)=>setAll('opacity',v,settle)})];
+  const info=el('p',{class:'note'});
+  const findBtn=btn('New source (/)','Search again for the best matching source',newSource),delBtn=btn('Delete spot','Delete the selected spot (Delete)',()=>deleteSpot(S.spot));
+  const aiBtn=btn('Content-aware remove (AI)…','Fill an area from its surroundings with the LaMa “Remove area” AI tool (Effects → AI Tools)',openAiRemove);
+  b.append(el('div',{class:'btn-row'},healBtn),selectRow('Mode',mode),...rows.map(r=>r.el),el('div',{class:'btn-row'},findBtn,delBtn),info,divider(),
+    el('div',{class:'btn-row'},aiBtn),note('Heal takes texture from the source and colour and brightness from around the spot (gradient-domain blending). For larger objects use the AI tool.'));
+  syncHeal=()=>{
+    const sp=selected(),n=spots().length;
+    mode.value=sp?.mode||healSet.mode;rows.forEach(r=>r.sync());
+    findBtn.disabled=delBtn.disabled=!sp||S.blocked;mode.disabled=S.blocked;rows.forEach(r=>r.disable(S.blocked));healBtn.disabled=S.blocked;
+    info.textContent=n?n+(n===1?' spot':' spots')+(sp?' · spot '+(S.spot+1)+' selected ('+sp.mode+')':' · click a spot to select it'):'No spots yet.';
+  };
+  s.sync=()=>{reconcile();syncHeal();invalidate()};s.controls=()=>syncHeal();
+}});
+function openAiRemove(){
+  setTool(null);UI.reveal('ai');
+  const d=document.querySelector('#aiTools details[data-tool="remove"]');if(d){d.open=true;d.scrollIntoView({block:'center'})}
+  const paint=$('aiPaint');if(paint&&!paint.disabled&&paint.getAttribute('aria-pressed')!=='true')paint.click();
+}
+
+// ---------------------------------------------------------------- hooks
+UI.addAction('Brush mask','K',()=>setTool('brush',mask()?null:{mode:'new'}));
+UI.addAction('Linear gradient mask','M',()=>setTool('linear',{mode:'new'}));
+UI.addAction('Radial gradient mask','Shift+M',()=>setTool('radial',{mode:'new'}));
+UI.addAction('Dodge brush','',()=>masksSec.el.querySelector('[title^="Dodge"]').click());
+UI.addAction('Burn brush','',()=>masksSec.el.querySelector('[title^="Burn"]').click());
+UI.addAction('Remove spots (heal / clone)','Q',()=>setTool(S.tool==='heal'?null:'heal'));
+UI.addAction('Mask overlay','O',()=>setOverlay(!S.overlay));
+UI.addAction('Content-aware remove (AI)','',openAiRemove);
+// Leaving the Masks tab hides pins and handles; another photo or mode drops the tool.
+document.querySelector('.insp-tabs')?.addEventListener('click',()=>setTimeout(()=>{if(S.tool&&UI.activeTab()!=='masks')setTool(null);syncOverlay();invalidate()}));
+let lastId=null;
+document.addEventListener('octane-gpu',()=>{if(current?.id!==lastId){lastId=current?.id;S.maskId=null;S.part=-1;S.spot=-1;if(S.tool)setTool(null);renderList();syncAdjust();syncHeal()}});
+new MutationObserver(()=>{if(S.tool&&!onPhotoPage())setTool(null);invalidate()}).observe(body,{attributes:true,attributeFilter:['data-mode']});
+$('cropToggle')?.addEventListener('click',()=>setTimeout(()=>{if(cropping&&S.tool)setTool(null);invalidate()}));
+syncBrush();renderList();syncAdjust();syncHeal();
+})();
+</script>
