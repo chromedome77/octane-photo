@@ -297,14 +297,21 @@ def apply_ca(img, red, blue):
     h, w = img.shape[:2]
     out = np.empty(img.shape, img.dtype)
     in_bands(lambda a, b: np.copyto(out[a:b], img[a:b]), h)
+    for c, m in ca_matrices(w, h, red, blue):
+        plane = np.empty((h, w), img.dtype)
+        in_bands(lambda a, b: np.copyto(plane[a:b], img[a:b, :, c]), h)
+        plane = warp(plane, m, (w, h))
+        in_bands(lambda a, b: np.copyto(out[a:b, :, c], plane[a:b]), h)
+    return out
+
+
+def ca_matrices(w, h, red, blue):
+    """apply_ca's warps of a w x h image: (channel, 2x3 matrix) for each plane it scales."""
+    out = []
     for c, amount in ((0, red), (2, blue)):
         if amount:
             s = 1 + amount / 100 * 0.002
-            m = np.float32([[s, 0, (1 - s) * w / 2], [0, s, (1 - s) * h / 2]])
-            plane = np.empty((h, w), img.dtype)
-            in_bands(lambda a, b: np.copyto(plane[a:b], img[a:b, :, c]), h)
-            plane = warp(plane, m, (w, h))
-            in_bands(lambda a, b: np.copyto(out[a:b, :, c], plane[a:b]), h)
+            out.append((c, np.float32([[s, 0, (1 - s) * w / 2], [0, s, (1 - s) * h / 2]])))
     return out
 
 
@@ -313,19 +320,25 @@ def apply_lens_vignette(img, amount, midpoint):
     if not amount:
         return img
     h, w = img.shape[:2]
+    gain = vignette_gain(w, h, amount, midpoint)
+    out = np.empty(img.shape, np.result_type(img.dtype, np.float32))
+    # 32-row bands keep the temporaries small
+    in_bands(lambda a, b: np.multiply(img[a:b], gain(a, b)[..., None], out=out[a:b]), h, h)
+    return out
+
+
+def vignette_gain(w, h, amount, midpoint):
+    """apply_lens_vignette's gain for a w x h image: gain(a, b) for rows a..b-1."""
     ys = (np.arange(h, dtype=np.float32) + 0.5 - h / 2) / (h / 2)
     xs = (np.arange(w, dtype=np.float32) + 0.5 - w / 2) / (w / 2)
     xx = xs[None, :] ** 2 * (w * w)
     lo = 0.1 + midpoint / 100 * 0.6
-    out = np.empty(img.shape, np.result_type(img.dtype, np.float32))
 
-    def band(a, b):
+    def gain(a, b):
         r = np.sqrt(xx + ys[a:b, None] ** 2 * (h * h)) / math.hypot(w, h)
         t = np.clip((r - lo) / (1.05 - lo), 0.0, 1.0)
-        np.multiply(img[a:b], np.exp2(amount / 100 * 1.5 * t * t * (3 - 2 * t))[..., None], out=out[a:b])
-
-    in_bands(band, h, h)  # 32-row bands keep the temporaries small
-    return out
+        return np.exp2(amount / 100 * 1.5 * t * t * (3 - 2 * t))
+    return gain
 
 
 def apply_transform(img, vertical, horizontal, aspect, scale, offset_x, offset_y):
@@ -585,22 +598,30 @@ def apply_distortion(img, distortion):
     if not distortion:
         return img
     h, w = img.shape[:2]
-    s = distortion / 100 * 0.35
-    cx, cy, hx, hy = w / 2, h / 2, w / 2, h / 2
-    xs = (np.arange(w, dtype=np.float32) + 0.5 - cx) / hx
-    ys = (np.arange(h, dtype=np.float32) + 0.5 - cy) / hy
+    maps = distortion_maps(w, h, distortion)
     out = np.empty(img.shape, img.dtype)
 
     def band(a, b):  # output rows only read their own rows of the maps
-        px, py = np.meshgrid(xs, ys[a:b])
-        r2 = (px * px + py * py) * 0.5
-        k = (1 + s * r2) / (1 + max(s, 0.0))
-        map_x = (cx + hx * px * k - 0.5).astype(np.float32)
-        map_y = (cy + hy * py * k - 0.5).astype(np.float32)
+        map_x, map_y = maps(a, b)
         cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR, dst=out[a:b], borderMode=cv2.BORDER_REPLICATE)
 
     in_bands(band, h, h)
     return out
+
+
+def distortion_maps(w, h, distortion):
+    """apply_distortion's remap of a w x h image: maps(a, b) gives the source coordinates of output rows a..b-1."""
+    s = distortion / 100 * 0.35
+    cx, cy, hx, hy = w / 2, h / 2, w / 2, h / 2
+    xs = (np.arange(w, dtype=np.float32) + 0.5 - cx) / hx
+    ys = (np.arange(h, dtype=np.float32) + 0.5 - cy) / hy
+
+    def maps(a, b):
+        px, py = np.meshgrid(xs, ys[a:b])
+        r2 = (px * px + py * py) * 0.5
+        k = (1 + s * r2) / (1 + max(s, 0.0))
+        return (cx + hx * px * k - 0.5).astype(np.float32), (cy + hy * py * k - 0.5).astype(np.float32)
+    return maps
 
 
 def apply_rotation(img, degrees):
@@ -633,6 +654,127 @@ def apply_crop(img, crop):
         return img
     x0, y0, x1, y1 = crop_box(img.shape[1], img.shape[0], crop)
     return np.ascontiguousarray(img[y0:y1, x0:x1])
+
+
+# ---------------------------------------------------------------- crop-aware framing
+# With a crop, Engine._geometry works back from the crop box to the rows each stage reads, then runs each stage on
+# those rows alone. Rows stay full width: a row's warp coordinates and its remap do not depend on the other rows, but
+# a narrower remap would move OpenCV's scalar-tail columns. A stage remaps from a cut of its source rows with the maps
+# shifted onto the cut. That is exact: the shift is an integer no larger than any coordinate, so each float32
+# coordinate keeps its fraction, and the cut holds every tap and reaches the frame edge wherever a tap is clamped.
+def _tap_rows(lo, hi, h):
+    """Source rows [s0, s1) of an h-row frame that bilinear taps at y coordinates lo..hi read, plus a row each side,
+    clamped to the frame. Non-finite or huge coordinates (OpenCV's integer conversion saturates them) take the whole
+    frame."""
+    if not (abs(lo) < 2 ** 20 and abs(hi) < 2 ** 20):
+        return 0, h
+    return min(max(math.floor(lo) - 1, 0), h - 1), min(max(math.floor(hi) + 2, 0), h - 1) + 1
+
+
+def _remap_stage(maps, h, bounded):
+    """A remap of an h-row frame as a row stage: need(a, b) gives the source rows [s0, s1) that output rows a..b-1
+    read, run(src, s0, a, b) computes those output rows from src, which holds source rows s0... maps(a, b) gives the
+    float32 source coordinates of output rows a..b-1. bounded: rows a and b - 1 bound the y coordinates of the rows
+    between them, up to rounding that the margin row covers; otherwise the stage reads the whole frame."""
+    def need(a, b):
+        if not bounded:
+            return 0, h
+        sy = np.concatenate([maps(y, y + 1)[1] for y in (a, b - 1)])
+        return _tap_rows(sy.min(), sy.max(), h)
+
+    def run(src, s0, a, b):
+        out = np.empty((b - a,) + src.shape[1:], np.float32)
+
+        def band(i, j):
+            sx, sy = maps(a + i, a + j)
+            if s0:
+                sy -= np.float32(s0)
+            cv2.remap(src, sx, sy, cv2.INTER_LINEAR, dst=out[i:j], borderMode=cv2.BORDER_REPLICATE)
+
+        in_bands(band, b - a, b - a)
+        return out
+    return need, run
+
+
+def _warp_stage(M, w, h, lanes):
+    """warp(img, M, (w, h)) of a w x h image as a row stage. Down each column, OpenCV's float32 coordinates are
+    monotone for an affine map, and within rounding of monotone for a perspective one whose divisor keeps its sign
+    over the frame."""
+    m = _warp_matrix(M)
+    bounded = True
+    if len(m) == 9:  # the divisor is linear, so its sign at the frame's corners holds everywhere between them
+        ws = [float(m[6]) * x + float(m[7]) * y + float(m[8]) for x in (0, w - 1) for y in (0, h - 1)]
+        bounded = min(ws) > 0 or max(ws) < 0
+    return _remap_stage(lambda a, b: _warp_maps(m, a, b, w, lanes), h, bounded)
+
+
+def _ca_stage(w, h, red, blue, lanes):
+    """apply_ca as a row stage: green keeps its rows, red and blue are warps."""
+    planes = [(c, _warp_stage(M, w, h, lanes)) for c, M in ca_matrices(w, h, red, blue)]
+
+    def need(a, b):
+        rows = [(a, b)] + [stage[0](a, b) for _, stage in planes]
+        return min(s0 for s0, _ in rows), max(s1 for _, s1 in rows)
+
+    def run(src, s0, a, b):
+        out = np.empty((b - a,) + src.shape[1:], src.dtype)
+        in_bands(lambda i, j: np.copyto(out[i:j], src[a - s0 + i:a - s0 + j]), b - a)
+        for c, (plane_need, plane_run) in planes:
+            p0, p1 = plane_need(a, b)
+            plane = np.empty((p1 - p0, w), src.dtype)
+            in_bands(lambda i, j: np.copyto(plane[i:j], src[p0 - s0 + i:p0 - s0 + j, :, c]), p1 - p0)
+            plane = plane_run(plane, p0, a, b)
+            in_bands(lambda i, j: np.copyto(out[i:j, :, c], plane[i:j]), b - a)
+        return out
+    return need, run
+
+
+def _vignette_stage(w, h, amount, midpoint):
+    """apply_lens_vignette as a row stage: per pixel, so each output row reads its own row."""
+    gain = vignette_gain(w, h, amount, midpoint)
+
+    def run(src, s0, a, b):
+        out = np.empty((b - a,) + src.shape[1:], np.result_type(src.dtype, np.float32))
+        in_bands(lambda i, j: np.multiply(src[a - s0 + i:a - s0 + j], gain(a + i, a + j)[..., None], out=out[i:j]),
+                 b - a, b - a)
+        return out
+    return (lambda a, b: (a, b)), run
+
+
+def crop_framing_fits(img):
+    """crop_framing handles float32 RGB images that warp() remaps in bands."""
+    return (img.dtype == np.float32 and img.ndim == 3 and img.shape[2] == 3 and img.flags.c_contiguous
+            and max(img.shape[:2]) < 32767 and _warp_lanes() > 0)
+
+
+def crop_framing(img, r):
+    """Engine._geometry for a recipe with a crop: the same pixels, from only the rows of each stage that the crop
+    needs."""
+    h, w = img.shape[:2]
+    lanes = _warp_lanes()
+    stages = []
+    if r.caRed or r.caBlue:
+        stages.append(_ca_stage(w, h, r.caRed, r.caBlue, lanes))
+    if r.lensVignette:
+        stages.append(_vignette_stage(w, h, r.lensVignette, r.lensVigMid))
+    if r.distortion:
+        # Down each column the distortion map follows py * (1 + s (px^2 + py^2) / 2) with |px|, |py| < 1, whose slope
+        # 1 + s px^2 / 2 + 3 s py^2 / 2 stays positive for s = distortion / 100 * 0.35 > -0.5.
+        stages.append(_remap_stage(distortion_maps(w, h, r.distortion), h, r.distortion / 100 * 0.35 > -0.5))
+    M = transform_matrix(w, h, r.tfVertical, r.tfHorizontal, r.tfAspect, r.tfScale, r.tfOffsetX, r.tfOffsetY)
+    if M is not None:
+        stages.append(_warp_stage(M, w, h, lanes))
+    if abs(r.rotation) > 0.0001:
+        stages.append(_warp_stage(rotation_matrix(w, h, r.rotation), w, h, lanes))
+    x0, y0, x1, y1 = crop_box(w, h, r.crop)
+    rows = [(y0, y1)]  # the output rows each stage computes, last stage first, then the source rows the first reads
+    for need, _ in reversed(stages):
+        rows.append(need(*rows[-1]))
+    s0, s1 = rows.pop()
+    out = img[s0:s1]
+    for (_, run), (a, b) in zip(stages, reversed(rows)):
+        out, s0 = run(out, s0, a, b), a
+    return np.ascontiguousarray(out[y0 - s0:y1 - s0, x0:x1])
 
 
 def geometry_params(r, w, h):
@@ -1244,7 +1386,9 @@ class Engine:
     @staticmethod
     def _geometry(img, r):
         """Lens corrections and framing, shared by the base stage and the ColorChecker builder (so the builder
-        samples exactly the picture its grid was placed on)."""
+        samples exactly the picture its grid was placed on). With a crop, only the rows it needs are computed."""
+        if r.crop and crop_framing_fits(img):
+            return crop_framing(img, r)
         img = apply_ca(img, r.caRed, r.caBlue)
         img = apply_lens_vignette(img, r.lensVignette, r.lensVigMid)
         img = apply_distortion(img, r.distortion)
