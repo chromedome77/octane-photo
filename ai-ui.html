@@ -1,0 +1,239 @@
+<!-- AI tools (Windows): settings dialog + Develop section + area-removal brush. Injected by build step / inlined into Octane.html. -->
+<style id="aiStyle">
+#aiBtn{display:inline-flex;align-items:center;gap:6px}
+#aiBtn i{width:7px;height:7px;border-radius:50%;background:#6b7a80;display:inline-block}
+#aiBtn.ready i{background:#3ddc97}
+#aiDialog{width:min(760px,94vw)}
+.ai-help{font-size:11px;line-height:1.6;color:var(--dim);margin:0 0 14px}
+.ai-model{display:grid;grid-template-columns:1fr auto;gap:4px 14px;align-items:center;padding:12px 0;border-top:1px solid var(--line)}
+.ai-model strong{font-size:12px;font-weight:600}.ai-model span{font-size:10px;color:var(--dim);line-height:1.5}
+.ai-chip{font-size:9px;letter-spacing:1px;padding:3px 7px;border:1px solid var(--line);border-radius:99px;color:var(--dim)}
+.ai-chip.on{color:#3ddc97;border-color:#3ddc9755}
+.ai-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.ai-prog{margin:12px 0 0}.ai-prog progress{width:100%;height:6px;accent-color:var(--cyan)}
+.ai-prog .row{display:flex;justify-content:space-between;gap:10px;font-size:10px;color:var(--dim);margin-top:5px}
+#aiTools .ai-tool{border-bottom:1px solid var(--line)}
+#aiTools .ai-tool>summary{cursor:pointer;list-style:none;padding:12px 0;font-size:11px;font-weight:600;letter-spacing:.5px;display:flex;align-items:center}
+#aiTools .ai-tool>summary::before{content:"▸";margin-right:7px;color:var(--cyan)}
+#aiTools .ai-tool[open]>summary::before{content:"▾"}
+#aiTools .ai-tool-body{padding:0 0 15px}
+#aiTools .ai-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#aiTools .ai-row select{width:auto;padding:7px}
+#aiTools button{font-size:10px;padding:7px 10px}
+#aiTools .ai-limit{display:flex;gap:7px;align-items:center;flex-wrap:wrap;font-size:11px;margin:0 0 14px;padding:10px 0;border-bottom:1px solid var(--line)}
+#aiTools .ai-limit input[type=number]{width:74px;background:#0b131a;color:#e4f0f1;border:1px solid var(--line);padding:5px;font:11px ui-monospace,monospace}
+#aiMask{position:absolute;inset:0;width:100%;height:100%;opacity:.55;pointer-events:none;z-index:6;touch-action:none}
+#aiMask.paint{pointer-events:auto;cursor:crosshair}
+.ai-set select{width:auto;min-width:240px}
+</style>
+
+<aside class="drawer" id="aiDialog" role="dialog" aria-label="AI tools setup">
+  <div class="dialog-head"><h2>AI tools · setup</h2><button id="aiClose" aria-label="Close AI setup">×</button></div>
+  <p class="ai-help">The AI tools run <b>entirely on this PC</b> using open models.
+    The models are downloaded once from Hugging Face (pinned to an exact version and checked with SHA-256). Your photos are never uploaded.</p>
+  <div id="aiModels"></div>
+  <div class="ai-actions" style="margin-top:14px">
+    <button class="primary" id="aiInstall">Download &amp; set up everything</button>
+    <button id="aiCancelSetup" hidden>Cancel</button>
+    <span id="aiInstallNote" class="ai-help" style="margin:0"></span>
+  </div>
+  <div class="ai-prog" id="aiSetupProg" hidden><progress value="0" max="1"></progress><div class="row"><span class="msg">…</span><span class="pct"></span></div></div>
+  <h3 style="font-size:12px;margin:22px 0 8px;font-weight:600">Processor</h3>
+  <div class="ai-set ai-actions">
+    <select id="aiDevice" aria-label="Processor"><option value="auto">Automatic · fastest GPU, else CPU</option><option value="cpu">CPU only</option></select>
+    <button id="aiRetest">Re-test speed</button>
+  </div>
+  <p class="ai-help" id="aiHw" style="margin-top:10px"></p>
+  <p class="ai-help">Models folder: <span id="aiFolder"></span></p>
+</aside>
+
+<template id="aiToolsTemplate">
+<details class="develop-section" id="aiTools" open>
+  <summary>AI tools <span id="aiSummary">setup needed</span></summary>
+  <p class="control-note" id="aiNote">Neural tools edit the pixels of this photo and are applied before your other adjustments. <button type="button" id="aiOpenSetup">Set up AI…</button></p>
+  <label class="ai-limit" title="After any AI tool runs, shrink the result so its longest side is no larger than this"><input type="checkbox" id="aiLimitOn"> Limit AI results to <input type="number" id="aiLimit" min="256" max="30000" step="100" value="3000" aria-label="Maximum long edge in pixels"> px long edge</label>
+  <details class="ai-tool" data-tool="deblur"><summary>Remove camera shake</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name">Strength</span><output id="aiDeblurV">100</output></span><input id="aiDeblur" type="range" min="10" max="100" value="100"></label><div class="ai-row"><button id="aiRunDeblur" type="button">Remove shake</button></div></div></details>
+  <details class="ai-tool" data-tool="dehaze"><summary>Remove haze</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name">Strength</span><output id="aiDehazeV">80</output></span><input id="aiDehaze" type="range" min="10" max="100" value="80"></label><div class="ai-row"><button id="aiRunDehaze" type="button">Remove haze</button></div></div></details>
+  <details class="ai-tool" data-tool="sharpen"><summary>AI sharpen</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name">Strength</span><output id="aiSharpenV">60</output></span><input id="aiSharpen" type="range" min="10" max="100" value="60"></label><div class="ai-row"><button id="aiRunSharpen" type="button">Sharpen</button></div></div></details>
+  <details class="ai-tool" data-tool="detail"><summary>Detail enhance</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name">Strength</span><output id="aiDetailV">60</output></span><input id="aiDetail" type="range" min="10" max="100" value="60"></label><div class="ai-row"><button id="aiRunDetail" type="button">Enhance detail</button></div></div></details>
+  <details class="ai-tool" data-tool="denoise"><summary>AI noise reduction</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name">Strength</span><output id="aiDenoiseV">80</output></span><input id="aiDenoise" type="range" min="10" max="100" value="80"></label><div class="ai-row"><button id="aiRunDenoise" type="button">Reduce noise</button></div></div></details>
+  <details class="ai-tool" data-tool="enlarge"><summary>AI enlarge · adds detail</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name" title="Natural texture for skin and fabric (0 = raw network output)">Texture</span><output id="aiEnlargeTexV">70</output></span><input id="aiEnlargeTex" type="range" min="0" max="100" value="70"></label><div class="ai-row" id="aiEnlargeModelRow" hidden><select id="aiEnlargeModel" aria-label="AI enlarge model"></select></div><div class="ai-row"><select id="aiScale" aria-label="Enlarge factor" title="2× is recommended"><option value="2">2×</option><option value="4">4×</option></select><button id="aiRunEnlarge" type="button">Enlarge</button></div><p class="control-note" id="aiEnlargeNote" style="margin:8px 0 0"></p></div></details>
+  <details class="ai-tool" data-tool="remove"><summary>Remove area</summary><div class="ai-tool-body"><p class="control-note" style="margin:0 0 8px">Paint over what to remove, then press Remove. Needs rotation and lens distortion at 0 (cropping is fine).</p><label class="control"><span class="control-head"><span class="control-name">Brush size</span><output id="aiBrushV">40</output></span><input id="aiBrush" type="range" min="6" max="200" value="40"></label><div class="ai-row"><button id="aiPaint" type="button" aria-pressed="false">Paint</button><button id="aiClearMask" type="button">Clear</button><button id="aiRunRemove" type="button">Remove</button></div></div></details>
+  <div class="ai-prog" id="aiToolProg" hidden><progress value="0" max="1"></progress><div class="row"><span class="msg">…</span><button id="aiCancelRun" type="button">Cancel</button></div></div>
+  <div class="ai-row" id="aiHistoryRow" hidden style="margin-top:6px"><span class="control-note" id="aiHistory" style="margin:0"></span><button id="aiRevert" type="button">↺ Revert AI edits</button></div>
+</details>
+</template>
+
+<script id="aiScript">
+(()=>{
+const $$=id=>document.getElementById(id);
+let ai=null,polling=null,paintOn=false,drawing=false,maskDirty=false,lastPoint=null,busy=false;
+const fmtMB=b=>Math.round(b/1e6)+' MB';
+
+// ---- placement
+const exportBtn=$$('export');
+const aiBtn=document.createElement('button');aiBtn.id='aiBtn';aiBtn.type='button';aiBtn.title='AI tools: setup and models';aiBtn.innerHTML='<i></i>AI';
+exportBtn.parentNode.insertBefore(aiBtn,exportBtn);
+const camera=[...document.querySelectorAll('.develop-section>summary')].find(s=>s.textContent.startsWith('Camera details'));
+camera.parentElement.before(document.getElementById('aiToolsTemplate').content.cloneNode(true));
+try{const open=JSON.parse(localStorage.getItem('octaneAiOpen')||'{}');for(const d of document.querySelectorAll('#aiTools details.ai-tool')){if(d.dataset.tool in open)d.open=!!open[d.dataset.tool]}}catch{}
+for(const d of document.querySelectorAll('#aiTools details.ai-tool'))d.addEventListener('toggle',()=>{try{const o=JSON.parse(localStorage.getItem('octaneAiOpen')||'{}');o[d.dataset.tool]=d.open;localStorage.setItem('octaneAiOpen',JSON.stringify(o))}catch{}});
+const mask=document.createElement('canvas');mask.id='aiMask';$$('photoSurface').appendChild(mask);
+const mctx=mask.getContext('2d');
+
+// ---- status / setup dialog
+async function refresh(){
+  try{ai=await(await api('/api/ai/status')).json()}catch(e){ai=null}
+  render();
+}
+function render(){
+  const ready=!!(ai&&ai.ready);
+  aiBtn.classList.toggle('ready',ready);
+  // AI enlarge model menu (pluggable backends; shown once more than one is registered).
+  const eb=(ai&&ai.enlargeBackends)||[],msel=$$('aiEnlargeModel'),keep=msel.value;
+  msel.replaceChildren(...eb.map(b=>{const o=document.createElement('option');o.value=b.name;o.textContent=b.label+(b.available?'':' (not set up)');o.disabled=!b.available;o.title=b.note||'';return o}));
+  if(keep&&eb.some(b=>b.name===keep))msel.value=keep;$$('aiEnlargeModelRow').hidden=eb.length<2;
+  $$('aiSummary').textContent=!ai?'unavailable':ready?(ai.active||(ai.directml&&ai.device!=='cpu'?'GPU ready':'CPU')):'setup needed';
+  $$('aiNote').hidden=ready;
+  if(ai){
+    const box=$$('aiModels');box.replaceChildren();
+    for(const [id,m] of Object.entries(ai.models)){
+      const row=document.createElement('div');row.className='ai-model';
+      row.innerHTML=`<div><strong></strong><br><span class="about"></span><br><span class="meta"></span></div><div class="ai-actions"><span class="ai-chip"></span><button type="button"></button></div>`;
+      row.querySelector('strong').textContent=m.title+' · '+m.name;
+      row.querySelector('.about').textContent=m.about;
+      row.querySelector('.meta').textContent=fmtMB(m.bytes)+' · '+m.license+(id==='inpaint'?' · runs on CPU':'');
+      const chip=row.querySelector('.ai-chip');chip.textContent=m.installed?'INSTALLED':'NOT INSTALLED';chip.classList.toggle('on',m.installed);
+      const b=row.querySelector('button');b.textContent=m.installed?'Remove':'Install';b.disabled=busy;
+      b.onclick=m.installed?async()=>{if(!await nativeConfirm('Remove '+m.name+'? You can install it again later.',{title:'AI models'}))return;try{await jsonPost('/api/ai/remove-model',{model:id});}catch(e){nativeAlert(e.message,{level:'error',title:'AI models'})}refresh()}:()=>install([id]);
+      box.append(row);
+    }
+    const missing=Object.values(ai.models).filter(m=>!m.installed);
+    $$('aiInstall').hidden=!missing.length;$$('aiInstall').textContent='Download & set up '+(missing.length===Object.keys(ai.models).length?'everything':'missing models')+' ('+fmtMB(missing.reduce((s,m)=>s+m.bytes,0))+')';
+    $$('aiInstall').disabled=busy;
+    $$('aiDevice').value=ai.device;
+    const cal=(ai.calibration||[]).map(r=>(r.device==='dml'?'GPU adapter '+r.index:'CPU')+': '+r.ms+' ms/tile').join(' · ');
+    $$('aiHw').textContent=(ai.directml?'DirectML GPU acceleration available. ':'No DirectML GPU found; using the CPU (much slower). ')+(ai.gpus.length?'Graphics: '+ai.gpus.join(', ')+'. ':'')+(cal?'Speed test: '+cal+'.':'')+(ai.dmlDevice!==null&&ai.dmlDevice!==undefined?' Using GPU adapter '+ai.dmlDevice+'.':'');
+    $$('aiFolder').textContent=ai.folder;
+  }
+  gate();
+}
+function gate(){
+  const ready=!!(ai&&ai.ready),has=!!current&&connected;
+  const inst=m=>!!(ai&&ai.models[m]&&ai.models[m].installed);
+  for(const [id,model] of [['aiRunDetail','enhance'],['aiRunEnlarge','enhance'],['aiRunDenoise','denoise'],['aiRunDeblur','deblur'],['aiRunDehaze','dehaze'],['aiRunSharpen','denoise'],['aiRunRemove','inpaint'],['aiPaint','inpaint'],['aiClearMask','inpaint'],['aiRevert',null]])$$(id).disabled=!(model?inst(model):ai&&ai.runtime)||!has||busy;
+  const c=current;
+  if(c){
+    const cr=c.edit&&c.edit.crop,w=Math.round((c.width||0)*(cr?cr.w:1)),h=Math.round((c.height||0)*(cr?cr.h:1)),s=+$$('aiScale').value,lim=limitValue();
+    let ow=w*s,oh=h*s;if(lim&&Math.max(ow,oh)>lim){const k=lim/Math.max(ow,oh);ow=Math.round(ow*k);oh=Math.round(oh*k)}
+    const mp=ow*oh/1e6;
+    $$('aiEnlargeNote').textContent=w?`${w} × ${h} → ${ow} × ${oh} (${mp.toFixed(0)} MP)${lim?' · limited to '+lim+' px':''}${mp>150?' · too large, choose 2×':''}${cr?' · makes a new photo from the crop':''}`:'';
+    if(mp>150)$$('aiRunEnlarge').disabled=true;
+    const a=c.ai;$$('aiHistoryRow').hidden=!a;if(a)$$('aiHistory').textContent='AI applied: '+a.ops.map(o=>({denoise:'noise reduction',detail:'detail',deblur:'shake removal',dehaze:'haze removal',sharpen:'AI sharpen',enlarge:'enlarge '+o.scale+'×',remove:'area removal'}[o.op])).join(' → ');
+    const e=c.edit||{};const blocked=(+e.rotation||0)!==0||(+e.distortion||0)!==0;
+    $$('aiRunRemove').disabled=$$('aiRunRemove').disabled||blocked;$$('aiPaint').disabled=$$('aiPaint').disabled||blocked;
+    $$('aiRunRemove').title=blocked?'Set rotation and distortion to 0 to remove areas':'';
+  }
+}
+aiBtn.onclick=()=>{refresh();$$('aiDialog').showModal()};
+$$('aiOpenSetup').onclick=aiBtn.onclick;$$('aiClose').onclick=()=>$$('aiDialog').close();
+$$('aiDevice').onchange=async e=>{try{await jsonPost('/api/ai/settings',{device:e.target.value})}catch(x){nativeAlert(x.message,{level:'error',title:'AI processor'})}refresh()};
+
+// ---- jobs
+function showProg(el,job){el.hidden=false;el.querySelector('progress').value=job.progress||0;const m=el.querySelector('.msg');m.textContent=job.message||job.label||'Working…';const p=el.querySelector('.pct');if(p)p.textContent=Math.round((job.progress||0)*100)+'%'}
+async function track(job,progEl){
+  busy=true;gate();let last=job;
+  try{
+    for(;;){
+      showProg(progEl,last);
+      if(last.state!=='running')break;
+      await new Promise(r=>setTimeout(r,350));
+      last=await(await api('/api/ai/job?id='+last.id)).json();
+    }
+  }finally{progEl.hidden=true;busy=false}
+  if(last.state==='error')throw Error(last.message||'The AI task failed.');
+  if(last.state==='cancelled')throw Error('Cancelled');
+  return last;
+}
+let activeJob=null;
+async function startJob(path,body,progEl,cancelBtn){
+  const r=await api(path,body);activeJob=await r.json();
+  cancelBtn.onclick=()=>jsonPost('/api/ai/cancel',{id:activeJob.id}).catch(()=>{});
+  return track(activeJob,progEl);
+}
+async function install(ids){
+  $$('aiInstallNote').textContent='';$$('aiCancelSetup').hidden=false;
+  try{await startJob('/api/ai/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({models:ids||undefined})},$$('aiSetupProg'),$$('aiCancelSetup'));$$('aiInstallNote').textContent='Ready. AI tools are enabled.'}
+  catch(e){$$('aiInstallNote').textContent=e.message}
+  $$('aiCancelSetup').hidden=true;refresh();
+}
+$$('aiInstall').onclick=()=>{
+    install(null);
+};
+$$('aiRetest').onclick=async()=>{busy=true;gate();try{await startJob('/api/ai/recalibrate',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},$$('aiSetupProg'),$$('aiCancelSetup'))}catch(e){$$('aiInstallNote').textContent=e.message}busy=false;refresh()};
+
+// ---- running a tool on the current photo
+async function applyResult(job){
+  const res=job.result;
+  // A cropped photo: the tool made a new photo from the crop (the original keeps its crop box). Open it.
+  if(res&&res.newPhoto&&window.OctaneUI?.addPhoto){clearMask();window.OctaneUI.addPhoto(res.newPhoto,res.sourceId);status('New photo from the crop · '+res.width+' × '+res.height+' · the original keeps its crop box');gate();return}
+  if(!res||!current||current.id!==res.id)return;
+  current.width=res.width;current.height=res.height;current.ai=res.ai;
+  try{if(typeof flushSaves==='function')await flushSaves()}catch{}
+  clearMask();gate();queueRender();status('AI edit applied · '+res.width+' × '+res.height+' · '+(res.provider||''));
+}
+async function run(op,extra={},body){
+  if(!current||busy)return;
+  const a=current,q=new URLSearchParams({id:a.id,op,...extra});const lim=limitValue();if(lim)q.set('maxEdge',lim);
+  const c=a.edit&&a.edit.crop;if(op==='remove'&&c){q.set('cx',c.x);q.set('cy',c.y);q.set('cw',c.w);q.set('ch',c.h)}
+  const label={denoise:'AI noise reduction',detail:'Detail enhance',enlarge:'AI enlarge',remove:'Area removal',deblur:'Camera shake removal',dehaze:'Haze removal',sharpen:'AI sharpen'}[op];
+  status(label+' running…');
+  try{
+    const job=await startJob('/api/ai/run?'+q,{method:'POST',body},$$('aiToolProg'),$$('aiCancelRun'));
+    await applyResult(job);
+  }catch(e){status(label+': '+e.message);if(e.message!=='Cancelled')nativeAlert(e.message,{level:'error',title:label+' failed'})}
+  gate();
+}
+function limitValue(){if(!$$('aiLimitOn').checked)return 0;const v=Math.round(+$$('aiLimit').value);return v>=256&&v<=30000?v:0}
+try{const sv=JSON.parse(localStorage.getItem('octaneAiLimit')||'null');if(sv){$$('aiLimitOn').checked=!!sv.on;$$('aiLimit').value=sv.px||3000}}catch{}
+for(const id of ['aiLimitOn','aiLimit'])$$(id).onchange=()=>{try{localStorage.setItem('octaneAiLimit',JSON.stringify({on:$$('aiLimitOn').checked,px:+$$('aiLimit').value}))}catch{}gate()};
+$$('aiLimit').oninput=gate;
+$$('aiRunDeblur').onclick=()=>run('deblur',{strength:$$('aiDeblur').value});
+$$('aiRunDehaze').onclick=()=>run('dehaze',{strength:$$('aiDehaze').value});
+$$('aiRunSharpen').onclick=()=>run('sharpen',{strength:$$('aiSharpen').value});
+$$('aiRunDetail').onclick=()=>run('detail',{strength:$$('aiDetail').value});
+$$('aiRunDenoise').onclick=()=>run('denoise',{strength:$$('aiDenoise').value});
+$$('aiRunEnlarge').onclick=async()=>{const s=+$$('aiScale').value;if(!await nativeConfirm('Enlarge this photo '+s+'× with AI? This can take a minute or more. It can be reverted afterwards.',{title:'AI enlarge'}))return;run('enlarge',{scale:s,strength:$$('aiEnlargeTex').value,model:$$('aiEnlargeModel').value||'realesrgan'})};
+$$('aiScale').onchange=gate;
+for(const [s,o] of [['aiDehaze','aiDehazeV'],['aiSharpen','aiSharpenV'],['aiDeblur','aiDeblurV'],['aiDetail','aiDetailV'],['aiEnlargeTex','aiEnlargeTexV'],['aiDenoise','aiDenoiseV'],['aiBrush','aiBrushV']])$$(s).oninput=e=>{$$(o).textContent=e.target.value};
+$$('aiRevert').onclick=async()=>{
+  if(!current||!await nativeConfirm('Remove all AI edits from this photo and return to the original RAW decode?',{title:'Revert AI edits'}))return;
+  try{const meta=await(await jsonPost('/api/ai/revert',{id:current.id})).json();current.width=meta.width;current.height=meta.height;delete current.ai;gate();queueRender();status('AI edits reverted')}catch(e){nativeAlert(e.message,{level:'error',title:'Revert AI edits'})}
+};
+
+// ---- area-removal brush
+function sizeMask(){if(mask.width!==$$('photo').width||mask.height!==$$('photo').height){mask.width=$$('photo').width;mask.height=$$('photo').height;maskDirty=false}}
+function clearMask(){sizeMask();mctx.clearRect(0,0,mask.width,mask.height);maskDirty=false}
+function setPaint(on){paintOn=on;mask.classList.toggle('paint',on);$$('aiPaint').setAttribute('aria-pressed',String(on));$$('aiPaint').textContent=on?'Painting… (done)':'Paint';if(on){sizeMask();if(typeof cropping!=='undefined'&&cropping)status('Finish cropping before painting.')}}
+$$('aiPaint').onclick=()=>setPaint(!paintOn);
+$$('aiClearMask').onclick=clearMask;
+function pt(e){const r=mask.getBoundingClientRect();return[(e.clientX-r.left)*mask.width/r.width,(e.clientY-r.top)*mask.height/r.height,mask.width/r.width]}
+function stroke(e){
+  const[x,y,k]=pt(e);mctx.lineCap=mctx.lineJoin='round';mctx.strokeStyle=mctx.fillStyle='#ff3b6b';mctx.lineWidth=+$$('aiBrush').value*k;
+  mctx.beginPath();if(lastPoint){mctx.moveTo(lastPoint[0],lastPoint[1]);mctx.lineTo(x,y);mctx.stroke()}else{mctx.arc(x,y,mctx.lineWidth/2,0,7);mctx.fill()}
+  lastPoint=[x,y];maskDirty=true;
+}
+mask.addEventListener('pointerdown',e=>{if(!paintOn)return;e.preventDefault();e.stopPropagation();drawing=true;lastPoint=null;mask.setPointerCapture(e.pointerId);stroke(e)});
+mask.addEventListener('pointermove',e=>{if(drawing){e.stopPropagation();stroke(e)}});
+for(const t of['pointerup','pointercancel'])mask.addEventListener(t,e=>{drawing=false;lastPoint=null});
+$$('aiRunRemove').onclick=()=>{
+  sizeMask();if(!maskDirty){nativeAlert('Paint over the area you want removed first.',{title:'Remove area'});return}
+  mask.toBlob(b=>{if(!b)return;setPaint(false);run('remove',{},b)},'image/png');
+};
+// the painted mask belongs to one photo/view: drop it when the view changes
+const photoCanvas=$$('photo');new MutationObserver(()=>{if(mask.width!==photoCanvas.width||mask.height!==photoCanvas.height)clearMask()}).observe(photoCanvas,{attributes:true,attributeFilter:['width','height']});
+document.addEventListener('click',e=>{if(e.target.closest&&e.target.closest('#gallery,.thumb'))clearMask()},true);
+setInterval(()=>{gate()},1500);
+refresh();
+})();
+</script>

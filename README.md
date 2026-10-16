@@ -1,0 +1,321 @@
+# Octane for Windows
+
+A pro RAW editor for tone and colour control, Sony-first, built for one machine (Core Ultra 7 265KF, RTX 5080,
+64 GB, Windows 11). Nothing leaves the PC; the photo service listens on `127.0.0.1` only. The single, off-by-default
+exception is the opt-in *Cloud AI* source in Output Check, which sends a 1024 px preview through your Codex login. The product direction
+is in [update_plans/goal.md](update_plans/goal.md).
+
+## Run
+
+- **Installed build:** run `dist\Octane\Octane.exe` (copy the whole `Octane` folder anywhere). Needs the WebView2
+  runtime (ships with Windows 11) and the NVIDIA driver.
+- **From source:** `python -m venv .venv`, `.venv\Scripts\python -m pip install -r requirements.txt`, then `Octane.bat`.
+- **Build the exe:** `.\build.ps1` (PyInstaller, one-folder build).
+- Options: `--data-dir <folder>` (library location), `--browser` (use the default browser instead of the window), `--debug`.
+
+The library (imported working copies, edits, previews) is stored in `%LOCALAPPDATA%\Octane\Library`.
+Originals are never modified. Exports go wherever you choose in the Save dialog.
+
+## How it works
+
+The editor UI runs in WebView2. RAW processing has two stages, and the colour stage is a single GPU shader
+used in two places, so what you see while editing is what you export.
+
+| Stage | Where | What |
+|---|---|---|
+| Base | `engine.py` (CPU, cached in RAM) | LibRaw decode in white-balanced camera space (highlight mode *Ignore*, no clipping) → hue-preserving highlight reconstruction → **camera profile** (`camera_profiles.py`, see below) to **linear Rec.2020, 32-bit float, scene-referred** → baseline exposure → colour noise reduction and luminance NR detail/contrast → chromatic aberration → lens vignetting → lens distortion → Transform (perspective, aspect, scale, offset; constrained to the frame) → rotate → crop → scale → **detail layers** (fine / medium / large log-luminance detail from edge-aware filters, dark-channel haze transmission and airlight) |
+| Develop | `develop.wgsl` on the RTX 5080 | sharpening → dehaze → calibration → white balance (CAT16) and exposure → texture / clarity / midtone detail → B&W mixer → tone zones → perceptual contrast → Oklab colour stage (colour mixer, point colour, skin, defringe, saturation / vibrance, grading) → post-crop vignette → AgX view transform → lift / gamma / gain, contrast / pivot, colour boost → parametric curve → point curves → grain |
+
+The GPU stage runs through WebGPU and wgpu (D3D12 / Vulkan compute on the RTX 5080), not CUDA: those are the APIs
+the goal names for rendering, and the same shader then serves preview and export. The base stage (LibRaw decode,
+NumPy/OpenCV) is the CPU part; a base refresh takes about 0.2–0.4 s, and only base-stage settings trigger one.
+
+- **Live preview:** the editor fetches the float base once per base change (`/api/base`, 8 float16 channels) and
+  runs `develop.wgsl` in WebGPU every frame (about 3–5 ms for a 1200 px preview in WebView2). Colour, tone,
+  sharpening and effects sliders never go back to the server. Base requests are coalesced (one in flight; the latest
+  settings are fetched when it lands) and colour edits stay live on the previous base meanwhile. `gpu-preview.html`
+  holds this runtime, plus GPU scopes, pixel probes and Looks thumbnails.
+- **Renders and exports:** `gpu_engine.py` runs the same `develop.wgsl` through wgpu-native, in 2048 px tiles with
+  an 8 px overlap (sharpening reads neighbours), so sensor size is not limited by GPU buffers. Preview and export
+  were checked to match pixel for pixel (within one level of dither), including sharpening and the detail-layer tools.
+- The shader's `// @param` comments define the parameter layout; the JS and Python runners both parse them, so the
+  three cannot drift apart.
+
+### Pipeline details
+
+- **Highlight reconstruction:** a channel that hit its ceiling is rebuilt from the chroma of nearby unclipped bright
+  pixels (pull-push fill), so clipped Sony highlights keep their hue instead of going magenta. *Highlight rebuild* at
+  0 clips to neutral white instead.
+- **Tone mapper:** AgX (Troy Sobotka's) with a movable white point (default +5 EV above mid grey; 6.5 EV reproduces
+  Blender). *AgX Punchy* adds the punchy look. JPEGs default to a standard display-referred transform.
+- **Tone zones:** blacks, shadows, highlights and whites are exposure changes per EV band around mid grey, applied as
+  a luminance ratio, so hue and chroma are kept. **Contrast** is a power curve about mid grey in log space.
+- **Colour (Oklab LCh):** colour editor with 8 hue bands and smooth falloff, plus one custom range (centre, width,
+  falloff, eyedropper, mask view). Saturation and vibrance act on chroma (vibrance spares skin). **Skin tone
+  uniformity** pulls hue toward the range centre and saturation and lightness toward the local average.
+  **3-way grading** with wheels, per-zone luminance, a global tint, balance and blending.
+- **Curves:** a free point curve (up to 8 points; click to add, drag, double-click to remove) for RGB, R, G, B and
+  luma (brightness only), plus Lightroom's parametric curve (highlights, lights, darks, shadows with three split
+  points), on the display image after the tone mapper. Older five-point curves are converted on load.
+
+### Lightroom tools
+
+| Panel | Controls |
+|---|---|
+| Basic | Color temp, tint, exposure, contrast, highlights, shadows, whites, blacks, **texture, clarity, dehaze**, vibrance, saturation, auto |
+| Tone curve | Point curve (RGB / R / G / B / luma), parametric curve with splits |
+| Color mixer | Hue, saturation, luminance for 8 bands |
+| Point color | Eyedropper, centre, width, falloff, hue / saturation / luminance shift, mask view |
+| Color grading | Shadows / midtones / highlights wheels, per-zone luminance, global, blending, balance |
+| Detail | Sharpening amount, radius, detail, masking; noise reduction luminance (+ auto), detail, contrast; colour, detail, smoothness |
+| Lens corrections | Distortion, vignetting + midpoint, chromatic aberration (red/cyan, blue/yellow), defringe (purple, green) |
+| Transform | Vertical, horizontal, aspect, scale, X / Y offset (auto-constrained) |
+| Effects | Post-crop vignetting (amount, midpoint, roundness, feather, highlights), grain (amount, size, roughness) |
+| Calibration | Shadows tint, red / green / blue primary hue and saturation |
+| Crop | Ratio presets, lock aspect, numeric left / right / top / bottom, angle, on-viewer crop |
+| Profiles, presets | Camera profiles (below), film looks with previews |
+
+Plus DaVinci Resolve-style primaries (lift, gamma, gain, contrast with pivot, midtone detail, colour boost), skin
+tone uniformity, black & white mixer, AI tools and frames. Not built yet: masking and adjustment layers, healing
+(the AI Remove area tool covers object removal), red eye, upright auto-detection.
+
+### Camera profiles and the ColorChecker builder
+
+A camera profile turns white-balanced camera RGB into the linear Rec.2020 working space, before every other tool.
+It lives in the base stage, so it reaches the live preview (it is part of `G.baseKey`) and exports alike. The editor
+caches the decode in camera space, so switching profiles never re-decodes the RAW.
+
+- **Profiles work like DNG profiles.** A profile has one or two *calibrations*. Each one stores the colour
+  temperature it was measured at, a forward matrix (white-balanced camera RGB → Rec.2020, neutral preserving) and an
+  optional **hue/sat map**. With two calibrations (for example tungsten and daylight), matrix and map are blended by
+  the shot's colour temperature in mired, the way DNG blends ColorMatrix1 and ColorMatrix2. The shot's temperature
+  comes from its as-shot white balance, via the body's colour matrix. The tool shows it, for example
+  "shot at 6320 K … dual 2837 K / 6432 K, 1% / 99%".
+- **The hue/sat map works in Oklab LCh.** For each hue (36 nodes) it holds a hue shift, a chroma scale and a
+  lightness scale. It fades in with relative chroma, so neutrals are never touched, and it doesn't depend on
+  exposure. It adds about 1 s to a 24 MP export.
+- **Per-body default:** each camera model has a body default. Out of the box it is **Octane Standard**, the body's
+  Adobe D65 matrix. That is the same rendering as before, so existing edits look unchanged. For Sony bodies in
+  `SONY_BODIES` (the ILCE-7C so far) the matrix is pinned in the code, so a LibRaw update can't change it. Any
+  profile can be made the default for its body; photos set to *Body default* (`cameraProfile: 'auto'`, the recipe
+  default) follow it.
+- **Recipe field:** `cameraProfile` is `'auto'` (body default), `'standard'`, or a profile ID. It is validated in
+  `validate_recipe`. A profile made for another body is refused with a clear message.
+- **Storage:** profiles are JSON files in `<library>\profiles\` (`defaults.json` maps camera model → profile).
+  Deleting a profile puts the photos that used it back on their body default. AI layers keep the profile they were
+  made with.
+
+**Building a profile from a ColorChecker** (Inspector → RAW → **Camera Profile**):
+1. Shoot an X-Rite / Calibrite **ColorChecker Classic** (24 patches) in RAW, evenly lit and not clipped. Import it.
+2. Click **Place grid**, then drag the four corners onto the outer corners of the patch area (drag inside the grid to
+   move it). Orientation doesn't matter: all 8 placements are tried and the best fit wins.
+3. Click **Measure chart**. Octane samples each patch in camera space (trimmed means, without highlight rebuild,
+   with the photo's crop and lens corrections), then fits the matrix:
+   - It skips clipped patches and flags uneven ones.
+   - It fits the illuminant's white point together with the matrix, because the grey patches aren't perfectly
+     neutral (White 9.5 is b* +2.9).
+   - It minimises **CIEDE2000** against X-Rite's post-2014 reference L\*a\*b\* (D50) values. A Levenberg–Marquardt
+     fit starts from a weighted least-squares guess.
+   - With **Fit a hue/sat map** on, it then fits the map to what the matrix leaves. The map is kept only if it cuts
+     the mean error by at least 3%.
+4. The report shows **ΔE 2000 for every patch** as a 6 × 4 swatch grid (reference vs. the profile's rendering, green
+   under 2, amber under 4). It also shows the mean, max (and which patch), the matrix-only mean, the chart's colour
+   temperature and the matrix. The grid cells on the photo get the same colours.
+5. **Save** as a new profile, or add the fit to an existing profile of the same body. A fit 25 mired or more away
+   from the profile's only calibration makes it dual-illuminant; a closer one replaces the nearest calibration. Tick
+   *Use on this photo* or *Make it the default*. Saved profiles can be picked per photo in the Profile menu, reopened
+   with **Report**, or deleted.
+
+No measured second illuminant ships for any body. To make the ILCE-7C default dual-illuminant, shoot the chart under
+tungsten and under daylight and save both into one profile.
+
+## Interface
+
+Modelled on the DaVinci Resolve Photo page:
+
+- **Top bar:** Media Pool / Effects / Photo Album toggles, project title, undo and redo, Ctrl+K search,
+  colour-critical mode, Import, USB, AI, Quick Export, Metadata, Inspector.
+- **Media Pool** (left): the library as a thumbnail grid. **Effects** swaps it for the Looks library, each look
+  rendered on the current photo on the GPU. **Photo Album** fills the window with the grid; a click opens a photo in
+  the Photo page (Ctrl/Shift-click selects).
+- **Viewer:** zoom and file name above; crop, compare, full-screen, **Auto Balance** (white balance from neutral areas
+  + auto exposure), look picker and reset below; an EXIF strip (ISO, shutter, aperture, focal length, body, lens).
+  **Zooming stays on the GPU:** past the preview's resolution the viewer fetches just the visible region at native
+  resolution (`/api/base` with `region`), cut from a full-resolution base the engine builds once per photo and
+  setting, and develops it with the same shader over the preview. Sliders stay live at 100%; panning or zooming
+  fetches a new region once the view settles (wheel ticks are coalesced). On a 24 MP A7C file: first zoom ~1.5 s
+  (~3.3 s if the RAW has not been decoded at full size yet), then ~0.2 s per pan, ~4 ms per slider redraw. The
+  full-resolution RAW decode is cached as well, so exports and the CPU fallback re-use it.
+- **Crop ratios** (Source Cropping and the crop bar): Free, Original; **Instagram** square 1:1, portrait 4:5, profile
+  grid 3:4, landscape 1.91:1, Story / Reel 9:16 (with the 1080 px target size and a warning when the crop is smaller);
+  **photo / print** 3:2, 4:3, 5:4, 7:5, 14:11, 16:10, 16:9, Letter, A-series √2; **panorama / cinema** 2:1, 2.39:1,
+  65:24 (XPan), 3:1. Print and panorama ratios follow the photo's orientation; ⇄ (or X while cropping) swaps.
+  Dragging a corner, an edge or a new box in the viewer holds the ratio; switching ratio keeps the crop's centre and size.
+- **Inspector** (right): **RAW / Photo / Effects / File** tabs with the scopes on top. A **search box** (Ctrl+F)
+  above the tabs filters the Inspector to the sections whose name, controls or synonyms match ("wb", "sharp",
+  "hue sat", "vignette"), across all four tabs, opening the matches; Esc or a tab click brings the tab back. Every section collapses
+  (chevron, click the header bar), has a red **enable switch** (switching off stashes its values in the recipe and
+  restores them when switched back on) and a **reset**. Rows are Resolve-style: right-aligned label, slider, value
+  box (type a value, or drag on it to scrub; Shift for fine) and a per-row reset.
+- **Scopes:** histogram as stacked RGB lanes on a 0–1023 scale, waveform, RGB parade and an Oklab vectorscope with a
+  skin-tone line, in display or scene (log, −8…+4 EV) space; gamut and clipping overlays; a readout of scene-linear,
+  EV, display and OkLCh values under the cursor. All computed on the GPU.
+- **Page bar:** Media (import), Photo Album, Photo, Deliver (export).
+- **Keys:** Ctrl+K search, Ctrl+F section search, Ctrl+Z / Ctrl+Shift+Z undo/redo, E Photo page, G Photo Album, L Looks, S scopes,
+  C colour-critical, F full-screen viewer (Tab floats the Inspector over the photo), `\` compare.
+- **Materials:** Mica on the title bar; frosted surfaces only on floating things (search, menus, full-screen
+  Inspector). **Colour-critical mode** turns all translucency off and puts the photo on a neutral mid-grey surround.
+- **Look:** compact 22–24 px controls with 3 px corners and small round handles; Segoe UI Variable for the interface,
+  Bahnschrift for the wordmark.
+
+## Target system
+
+Built for the machine above with no fallbacks: the RTX 5080 is the only render target (WebView2 is started with
+`--force_high_performance_gpu`; the export renderer picks the discrete NVIDIA adapter), Windows 11 x64 only.
+Numba and its CPU kernels are gone.
+
+## AI tools (header **AI** button)
+
+Detail enhance, AI noise reduction, AI enlarge (2x/4x), camera-shake removal, haze removal, AI sharpen and Remove area
+live in Essentials > **AI tools**. The header **AI** button opens setup: it downloads the models (about 280 MB, once),
+verifies them, benchmarks every DirectML GPU and the CPU, and picks the fastest. Models go to `%LOCALAPPDATA%\Octane\Models`.
+
+| Tool | Model | Runs on |
+|---|---|---|
+| Detail enhance, AI enlarge | Real-ESRGAN x4plus (BSD-3) | GPU via DirectML |
+| AI noise reduction, AI sharpen | Real-ESRGAN general x4v3 (BSD-3) | GPU via DirectML |
+| Remove camera shake | NAFNet GoPro deblur (MIT) | GPU via DirectML |
+| Remove haze | PGL-Net-S, RUDB weights (Apache-2.0) | GPU via DirectML |
+| Remove area | LaMa big-lama (Apache-2.0) | CPU (its FFT layers are not supported by DirectML) |
+
+Each tool stores its result as a non-destructive base layer (`ai_base.png` beside the original, shown in the layers
+strip); your edits, crop and exports apply on top, and **Revert AI edits** deletes it. The AI layer is stored in
+display range, so highlight detail above sensor white is clipped in it. **Limit AI results to N px long edge**
+(default 3000) shrinks stored results; *Natural texture* restores fine texture after GAN upscaling.
+Models are pinned to exact Hugging Face revisions and checked by SHA-256.
+
+**AI enlarge is pluggable.** `ai.register_enlarge_backend(name, label, run, available, note)` adds a model behind the
+same tool (size limit, natural texture and new photo from a crop stay shared); a *Model* menu appears in AI enlarge
+once more than one is registered. Real-ESRGAN (ONNX on the GPU) is the only backend today: the models this PC's
+Ollama serves (127.0.0.1:11434) return text, not images. A local Ollama image model can be registered as a backend
+when one is available.
+
+## Cropping keeps the original
+
+**Apply crop** with **Keep original** ticked (the default, in the crop bar) saves the crop as a new photo, a version
+named "*name* (crop)", "(crop 2)"... placed right after the photo you cropped, which stays exactly as it was. The
+version shares the RAW (a hard link, so no extra disk space; previews are its own) and carries all your edits, with
+the crop and straighten as ordinary non-destructive settings: re-crop it, widen it back out or Ctrl+Z at any time.
+Deleting either photo leaves the other intact. Cropping a version changes that version (Ctrl+Z undoes it); untick
+Keep original to crop a photo in place.
+
+**Bake crop into new photo** (Inspector → Photo → Source Cropping) is different: it bakes the crop, straighten,
+perspective and lens corrections into the pixels of a new photo at full resolution, for AI tools that should work on
+just that area. Colour edits carry over as settings, and the original keeps its crop box. The baked base is an
+AI-style layer (`ai_base.png`), so the new photo stays editable; **Revert AI edits** on it keeps the crop.
+
+AI tools on a cropped photo work the same way: they first make the new photo from the crop and run on that, so
+AI enlarge works on just the cropped area (the size shown is the crop's), and the original is untouched.
+
+## Filmstrip exports
+
+For the **35 mm JPEG sheet** and the **interactive HTML filmstrip**, the Export drawer shows a **Photos** picker: click
+a thumbnail to leave it out or put it back (All / None; frames keep the library order). **Filmstrip style** picks the
+look (Turbo, Memory page, Taped contact, Portra stack, Mono strip, Night contact, Classic, or the editable B&W collage).
+The interactive page embeds the photos in colour and carries every style as CSS, so its **Theme** menu switches the
+look live (colours, film-stock edge, tilt, single-column portrait layouts, black-and-white or warm tone), and **Save
+selected JPEG** renders the frames in the theme on screen. The page is self-contained (no network, no RAW data).
+
+## Export colour space
+
+The Export drawer has a **Colour space** choice for the engine-rendered formats (16-bit PNG, compact HEIF):
+**sRGB** (default, works everywhere) or **Display P3** (iPhone, iPad, Mac). For P3 the shader's view transform and
+display-space steps use P3 primaries (`outputSpace` in `develop.wgsl`; same sRGB transfer curve), and the matching ICC
+profile is embedded by `display_color.py`. A P3 export fails rather than going out untagged if that module is missing.
+Converting a P3 export back to sRGB through its embedded profile matches the sRGB export (median 0, 95th percentile 2
+levels). The live preview stays sRGB; framed JPEG and filmstrip exports are built in the browser and stay sRGB.
+
+How the tagging works (`display_color.py`):
+- The ICC v4 profiles are generated in code: matrix plus parametric sRGB curve, D50 PCS, Bradford `chad`. Converting
+  through LittleCMS matches the maths (sRGB exactly, P3 within 1 level).
+- PNG gets an `iCCP` chunk and JPEG an `APP2 ICC_PROFILE` segment.
+- HEIC is tagged by setting the primaries of the encoder's `nclx` colour box (12 = Display P3). That changes one byte
+  and needs no re-encode.
+
+## Output Check and AI suggestions
+
+Inspector → File → **Output Check** shows how the current edit will hold up on screens Octane can't control. iPhones,
+iPads and Macs show a profile-tagged export exactly as edited. Other screens can't be corrected, but **Check this
+photo** measures a 1024 px render for what they lose first:
+- shadow detail below L\* 12, which phones at low brightness and cheap or glossy panels crush;
+- clipped whites;
+- strongly saturated skin, which uncalibrated wide-gamut monitors push orange;
+- very saturated colour;
+- a dark overall photo.
+
+**AI suggestions** are optional and **Off** by default. They propose at most four global slider values (Exposure,
+Contrast, Highlights, Shadows, Whites, Blacks, Vibrance, Saturation, Color Temp, Tint), each with a reason, and nothing
+changes until you click Apply (undo works as usual). Sources (`advisor.py`):
+- **Local AI (Ollama):** a vision model in your Ollama on this PC (it picks the largest, e.g. `gemma4:26b`), called
+  through `/api/chat` with a JSON schema. Nothing leaves the PC. A cold start of the 26B model took about 3.5 minutes
+  on this machine.
+- **Cloud AI (Codex · OpenAI):** your own Codex CLI (`codex exec`, signed in with `codex login`), read-only and
+  ephemeral, constrained by a JSON schema. It sends the 1024 px preview and the slider values to OpenAI, so it's
+  marked *not recommended for private photos* and the server refuses it without an explicit opt-in. An answer took
+  about 26 s.
+
+## My Presets
+
+Lightroom-style user presets live in Inspector → Photo → **My Presets**, right under the built-in looks.
+
+- **Save as preset…** names the current photo's settings and lets you tick which groups the preset carries:
+  - Basic tone; White balance & color; Presence; Curves.
+  - Color editor & skin; Color grading & primaries; Black & white.
+  - Detail & noise; Effects (vignette, grain, frame); Calibration.
+  - RAW decode & camera profile; Lens corrections; Crop & transform.
+
+  Lens corrections and Crop & transform start unticked, as in Lightroom. A setting the editor gains later that no group
+  covers goes into *Other tools*, so nothing is silently dropped.
+- **Applying:** each preset is a thumbnail of the photo you're editing, rendered on the GPU. Click it to apply. Only
+  the saved settings change; the rest of the photo, including its crop, stays as it was. Ctrl+Z undoes it.
+- **Camera profiles in presets:** a custom profile is only applied to photos from the body it was made for. Other
+  photos keep their own profile.
+- **Managing:** select a preset to *Update from photo* (re-save it, groups editable), *Rename* or *Delete*. Photos it
+  was applied to keep their settings.
+- **Storage:** presets are JSON files in `<library>\presets\` (`presets.py`), so they travel with the library.
+- **One photo to another without saving:** right-click → Copy edit style / Paste edit style.
+
+## Dialogs
+
+No browser pop-ups: confirmations and alerts are real Windows message boxes (`/api/ui/message`), file and folder
+choosers are native, and Export, Camera import and AI setup are in-page drawers (Esc closes them).
+
+## Files
+
+`app.py` desktop shell · `server.py` loopback API · `engine.py` base stage · `camera_profiles.py` camera profiles and
+ColorChecker solver · `gpu_engine.py` export renderer · `develop.wgsl` the colour pipeline · `camera_import.py` card
+scanner · `ai.py` neural tools · `Octane.html` editor · `gpu-preview.html` WebGPU runtime · `pro-ui.html` interface
+shell · `profile-ui.html` Camera Profile tool, chart grid and Output Check · `display_color.py` ICC profiles, export
+tagging and output check · `advisor.py` optional AI suggestions (local Ollama or Codex) · `presets.py` user presets ·
+`ai-ui.html`, `app-ui.html` panels.
+
+## Verified (2026-10-16)
+
+On this machine with Sony A7C ARWs: camera-space decode, highlight reconstruction, GPU render and 24 MP 16-bit
+export, `/api/base`, WebGPU inside the WebView2 window on the RTX 5080 (Edge 155, NVIDIA Blackwell adapter,
+about 3 ms per preview frame), preview/export parity, scopes and readouts, colour editor with mask view, grading
+wheels, skin uniformity, Looks thumbnails, Catalog, palette and colour-critical mode.
+Camera profiles: the CIEDE2000 code matches Sharma's published test pairs. A noise-free linear synthetic camera is
+recovered exactly (ΔE 0.00). Two synthetic ColorChecker DNGs tagged ILCE-7C (D65 and 2856 K, with a hue twist no
+matrix can absorb) were built through the editor's grid and Measure button:
+- Daylight chart: mean ΔE00 0.25 / max 0.77 (matrix only 0.91 / 2.65).
+- Tungsten chart: 0.29 / 0.77, paired into a dual profile.
+
+Applied to DSC04086.ARW (A7C), the profile changed both the WebView2 live preview and the 24 MP 16-bit export by the
+same amount (mean 0.69 levels, max about 35, mostly in saturated foliage). No real ColorChecker RAW was available,
+so real-chart accuracy is untested.
+Lightroom tools and Resolve layout: every new control renders through both runners; preview/export parity checked
+with sharpening, texture, clarity, dehaze, vignette, calibration, parametric and luma curves on (±1 level). Sharpening
+changes no longer refetch the base (about 4 ms per redraw). A UI audit found no clipped text or oversized controls.
+Not exercised: USB camera import, drag-and-drop from Explorer, the Save dialog on export, other camera brands.
+Existing edits load unchanged, but photos render differently than before (AgX tone mapping, Oklab colour tools).

@@ -1,0 +1,463 @@
+<!-- Camera profile (Inspector > RAW): pick the photo's camera profile or the body default, and build a profile from
+     a ColorChecker Classic shot: drag a 4-corner grid onto the chart, Octane fits a forward matrix plus an optional
+     Oklab hue/sat map against X-Rite's reference values and reports delta E 2000 per patch. The maths and storage
+     live in camera_profiles.py; the profile is applied in the base stage (engine.py), so it reaches the live preview
+     (G.baseKey) and exports alike. Registered through OctaneUI.addTool (pro-ui.html).
+     Also the File tab's Output Check: risks on other screens (display_color.py) and optional, off-by-default AI
+     suggestions (advisor.py) from a local Ollama model or, opt-in, the user's Codex CLI in the cloud.
+     And My Presets (Photo tab, under Source Looks): Lightroom-style user presets stored by presets.py. -->
+<style id="profileStyle">
+#chartLayer{position:absolute;inset:0;line-height:normal;z-index:4;touch-action:none}
+#chartLayer[hidden]{display:none}
+#chartLayer svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+#chartLayer .cc-quad{fill:#ffffff10;stroke:#fff;stroke-width:1.5;cursor:move}
+#chartLayer .cc-cell{fill:none;stroke:#ffffffd0;stroke-width:1.2;pointer-events:none}
+#chartLayer .cc-cell.ok{stroke:#4ade80}#chartLayer .cc-cell.mid{stroke:#fbbf24}#chartLayer .cc-cell.bad{stroke:#f87171}#chartLayer .cc-cell.off{stroke:#ffffff55;stroke-dasharray:3 3}
+#chartLayer{overflow:visible}
+#chartLayer .cc-handle{position:absolute;box-sizing:border-box;width:11px!important;height:11px!important;min-width:0!important;min-height:0!important;margin:-5.5px 0 0 -5.5px;padding:0!important;border-radius:50%!important;border:1.5px solid #fff!important;background:var(--sel,#e0773a)!important;box-shadow:0 0 0 1px #0009,0 1px 3px #000a;cursor:grab;overflow:visible}
+#chartLayer .cc-handle:active{cursor:grabbing}
+#chartLayer .cc-tag{position:absolute;transform:translate(-50%,-150%);padding:1px 6px;border-radius:3px;background:#000b;color:#fff;font:11px var(--font-ui,'Segoe UI');white-space:nowrap;pointer-events:none}
+.cc-text{width:100%;height:24px;box-sizing:border-box;padding:0 8px;border-radius:4px;background:var(--box,#1a1a1a);border:1px solid var(--box-line,#3c3c3c);color:var(--text,#ddd)}
+.cc-summary{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin:4px 0 8px}
+.cc-stat{background:var(--box,#1a1a1a);border:1px solid var(--box-line,#3c3c3c);border-radius:4px;padding:4px 6px;font-size:11px;color:var(--dim,#999)}
+.cc-stat b{display:block;font:500 15px var(--font-display,'Segoe UI');color:#fff;font-variant-numeric:tabular-nums}
+.cc-swatches{display:grid;grid-template-columns:repeat(6,1fr);gap:3px;margin:0 0 6px}
+.cc-swatch{position:relative;aspect-ratio:1;border-radius:3px;overflow:hidden;box-shadow:inset 0 0 0 1px #0007}
+.cc-swatch span{position:absolute;right:2px;bottom:2px;padding:0 3px;border-radius:3px;background:#000b;font:600 10px var(--font-ui,'Segoe UI');font-variant-numeric:tabular-nums}
+.cc-swatch.ok span{color:#4ade80}.cc-swatch.mid span{color:#fbbf24}.cc-swatch.bad span{color:#f87171}
+.cc-swatch.off{opacity:.45}.cc-swatch.off span{color:#ddd}
+.cc-matrix{font:11px/1.5 Consolas,monospace;color:var(--dim,#999);background:var(--box,#1a1a1a);border:1px solid var(--box-line,#3c3c3c);border-radius:4px;padding:4px 6px;margin:4px 0 6px;white-space:pre}
+.cc-list{display:grid;gap:4px;margin:0 0 4px}
+.cc-item{display:grid;grid-template-columns:1fr auto auto;gap:6px;align-items:center;background:var(--box,#1a1a1a);border:1px solid var(--box-line,#3c3c3c);border-radius:4px;padding:4px 6px}
+.cc-item small{display:block;color:var(--dim,#999);font-size:11px}
+.cc-item button{min-height:22px;height:22px;padding:0 8px;font-size:11px}
+.cc-busy{opacity:.6;pointer-events:none}
+.oc-f{font-size:11.5px;line-height:1.45;margin:4px 2px;color:var(--text,#ddd)}
+.oc-f b{display:inline-block;min-width:34px;font-weight:600}
+.oc-warn b{color:#fbbf24}.oc-ok b{color:#4ade80}.oc-info b{color:var(--dim,#999)}
+.oc-warning{color:#e9b866}
+.pr-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:2px 0 6px}
+.pr-tile{display:flex!important;flex-direction:column;gap:3px;padding:3px!important;height:auto!important;min-height:0!important;border-radius:4px!important;text-align:left;background:var(--box,#1a1a1a)!important}
+.pr-tile[aria-pressed=true]{border-color:var(--sel,#e0773a)!important}
+.pr-tile img,.pr-tile .pr-thumb{display:block;width:100%;aspect-ratio:3/2;object-fit:cover;border-radius:3px;background:#111}
+.pr-name{font-size:11px;color:var(--text,#ddd);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pr-checks{display:grid;grid-template-columns:1fr 1fr;gap:2px 8px;margin:0 2px 4px}
+.pr-check{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text,#ddd);min-height:22px}
+.pr-check input{margin:0}
+.pr-selected{display:block;font-size:11.5px;color:var(--dim,#999);text-align:center;margin-top:2px}
+</style>
+
+<script id="profileScript">
+(()=>{
+'use strict';
+const UI=window.OctaneUI,G=window.OctaneGPU;
+if(!UI?.addTool)return;
+const el=(tag,attrs={},...kids)=>{const n=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(k==='class')n.className=v;else if(k==='text')n.textContent=v;else if(k.startsWith('on'))n.addEventListener(k.slice(2),v);else n.setAttribute(k,v)}n.append(...kids.filter(Boolean));return n};
+const row=(label,control,cls='row wide')=>el('div',{class:cls},el('span',{class:'row-label',text:label}),control,el('span'));
+const check=(label,input,text)=>el('div',{class:'row check'},el('span',{class:'row-label',text:label}),el('label',{},input,document.createTextNode(text)),el('span'));
+const ICON='<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14M15 5v14M3 12h18"/></svg>';
+const grade=d=>d<2?'ok':d<4?'mid':'bad';
+const kelvin=k=>Math.round(k/10)*10+' K';
+
+// Profile list for the current photo's camera, refreshed on photo change and after every profile change.
+let t=null,info=null,infoFor=null,stamp=0,draft=null,report=null,busy=false,defaultAllowed=false,loads=0;
+G.profileStamp=()=>stamp;
+async function load(force){
+  const a=current;if(!a){info=null;render();return}
+  if(!force&&infoFor===a.id+'|'+a.edit.cameraProfile)return;
+  infoFor=a.id+'|'+a.edit.cameraProfile;
+  const token=++loads;let next;
+  try{next=await(await api('/api/profiles?photo='+a.id+'&choice='+encodeURIComponent(a.edit.cameraProfile||'auto'))).json()}catch(e){next={error:e.message,profiles:[]}}
+  if(token!==loads||current!==a)return;
+  info=next;render();
+}
+function changed(){stamp++;infoFor=null;load(true);queueRender()}
+function choose(value){
+  if(!current||current.edit.cameraProfile===value)return;
+  current.edit.cameraProfile=value;picker.value=value;save(current);queueRender();load(true);
+}
+const name=p=>p.name+' · '+p.calibrations.map(c=>kelvin(c.cct)).join(' / ')+(p.calibrations.some(c=>c.hueSat)?' · hue/sat':'');
+
+// ---------------------------------------------------------------- profile picker and body default
+const picker=el('select',{id:'cameraProfileSelect','aria-label':'Camera profile'});
+const pickerNote=el('p',{class:'note'});
+const defaultBtn=el('button',{type:'button'});
+picker.addEventListener('change',()=>choose(picker.value));
+defaultBtn.onclick=async()=>{
+  if(!current||!info?.camera)return;
+  const value=picker.value==='auto'?'standard':picker.value;
+  try{await jsonPost('/api/profiles/default',{camera:info.camera,profile:value});
+    if(current.edit.cameraProfile!=='auto')choose('auto');status('Default profile for the '+info.camera+' updated');changed()}
+  catch(e){status(e.message)}
+};
+
+// ---------------------------------------------------------------- ColorChecker builder
+const gridBtn=el('button',{type:'button','aria-pressed':'false',text:'Place grid'});
+const measureBtn=el('button',{type:'button',class:'primary',text:'Measure chart'});
+const hueSat=el('input',{type:'checkbox',id:'ccHueSat',checked:''});
+const buildNote=el('p',{class:'note'});
+const reportBox=el('div',{class:'cc-report'});
+const saveName=el('input',{type:'text',class:'cc-text',maxlength:'60','aria-label':'Profile name'});
+const saveTarget=el('select',{'aria-label':'Save to'});
+const saveUse=el('input',{type:'checkbox',checked:''}),saveDefault=el('input',{type:'checkbox'});
+const defaultLabel=el('span',{text:'Body default'});
+const saveBtn=el('button',{type:'button',class:'primary',text:'Save profile'});
+const saveBox=el('div',{class:'cc-save',hidden:''},row('Name',saveName),row('Save to',saveTarget),check('',saveUse,'Use on this photo'),
+  el('div',{class:'row check'},el('span',{class:'row-label'}),el('label',{},saveDefault,defaultLabel),el('span')),el('div',{class:'btn-row'},saveBtn));
+const listBox=el('div',{class:'cc-list'});
+
+function canBuild(){return !!current&&!!info?.raw&&!info.ai}
+
+function render(){
+  const a=current,i=info;
+  picker.replaceChildren();
+  if(!a||!i){pickerNote.textContent='Select a photo.';listBox.replaceChildren();return}
+  if(!i.raw){pickerNote.textContent='JPEGs are already rendered by the camera; camera profiles apply to RAW files.';buildNote.textContent='Build profiles from a RAW of the chart.';listBox.replaceChildren();defaultAllowed=false;controls();return}
+  const byId=Object.fromEntries(i.profiles.map(p=>[p.id,p])),def=byId[i.default];
+  picker.append(el('option',{value:'auto',text:'Body default · '+(def?def.name:'Octane Standard')}),el('option',{value:'standard',text:'Octane Standard'}),...i.profiles.map(p=>el('option',{value:p.id,text:name(p)})));
+  picker.value=a.edit.cameraProfile in byId||['auto','standard'].includes(a.edit.cameraProfile)?a.edit.cameraProfile:'auto';
+  const parts=[];
+  if(i.error)parts.push(i.error);
+  else parts.push(i.camera+' · shot at '+kelvin(i.shotCCT)+' (as-shot white balance). Rendering with '+i.label+'.');
+  if(i.ai)parts.push('This photo has an AI layer, which keeps the profile it was made with; revert AI edits to change it.');
+  pickerNote.textContent=parts.join(' ');
+  const sel=picker.value;
+  defaultBtn.textContent=sel==='auto'?(def?'Reset '+i.camera+' default to Octane Standard':'Octane Standard is the '+i.camera+' default'):'Make default for all '+i.camera+' photos';
+  defaultAllowed=!((sel==='auto'&&!def)||(sel!=='auto'&&(sel===i.default||(sel==='standard'&&!i.default))));
+  defaultLabel.textContent='Make it the '+i.camera+' default';
+  buildNote.textContent=i.ai?'Revert AI edits before building a profile from this photo.':'';
+  renderList();renderTargets();controls();
+}
+function renderList(){
+  const i=info;
+  if(!i?.profiles.length){listBox.replaceChildren(el('p',{class:'note',text:'No custom profiles for the '+(i?.camera||'camera')+' yet. Octane Standard uses the body’s Adobe D65 matrix'+(i?.standard?.detail?.includes('pinned')?', pinned for this body.':'.')}));return}
+  listBox.replaceChildren(...i.profiles.map(p=>{
+    const fit=p.calibrations.map(c=>kelvin(c.cct)+(c.mean!=null?' · mean ΔE '+c.mean:'')).join(' | ');
+    const show=el('button',{type:'button',text:'Report'}),del=el('button',{type:'button',text:'Delete'});
+    show.onclick=async()=>{try{const full=await(await api('/api/profiles/'+p.id)).json(),cals=full.calibrations,last=cals.at(-1);draft=null;saveBox.hidden=true;
+      showReport(last.fit,last.matrix,full.name+(cals.length>1?' · '+kelvin(last.cct)+' calibration (the other is '+kelvin(cals[0].cct)+')':''))}catch(e){status(e.message)}};
+    del.onclick=async()=>{
+      if(!await nativeConfirm('Delete the camera profile "'+p.name+'"? Photos that use it go back to their body default.',{title:'Delete camera profile',danger:true}))return;
+      try{const r=await(await api('/api/profiles/'+p.id,{method:'DELETE'})).json();
+        for(const x of assets)if(x.edit?.cameraProfile===p.id)x.edit.cameraProfile='auto';
+        status('Deleted "'+r.name+'"'+(r.photosReset?' · '+r.photosReset+' photo'+(r.photosReset===1?'':'s')+' back to the body default':''));values();changed()}
+      catch(e){status(e.message)}};
+    return el('div',{class:'cc-item'},el('div',{},document.createTextNode(p.name),el('small',{text:fit+(p.calibrations.length===2?' · dual illuminant':'')})),show,del)}));
+}
+function renderTargets(){
+  const opts=[el('option',{value:'new',text:'New profile'})];
+  for(const p of info?.profiles||[]){
+    const pair=draft&&p.calibrations.length===1&&Math.abs(1e6/p.calibrations[0].cct-1e6/draft.cct)>=25;
+    opts.push(el('option',{value:p.id,text:pair?'Add to "'+p.name+'" (dual '+kelvin(p.calibrations[0].cct)+' + '+kelvin(draft.cct)+')':'Replace nearest calibration in "'+p.name+'"'}));
+  }
+  const keep=saveTarget.value;saveTarget.replaceChildren(...opts);saveTarget.value=[...saveTarget.options].some(o=>o.value===keep)?keep:'new';
+}
+
+// ---------------------------------------------------------------- report
+function showReport(fit,matrix,title){
+  report=fit;
+  const stat=(label,value,sub)=>el('div',{class:'cc-stat'},el('b',{text:value}),document.createTextNode(label),sub?el('div',{text:sub}):null);
+  const sw=fit.patches.map(p=>el('div',{class:'cc-swatch '+(p.used?grade(p.de):'off'),
+    title:p.name+'\nreference L*a*b* '+p.ref.join(' / ')+'\nprofile L*a*b* '+p.lab.join(' / ')+'\nΔE00 '+p.de+' (matrix only '+p.deMatrix+')'+(p.clipped?'\nclipped: not used':p.used?'':'\nnot used')+(p.uneven?'\nuneven inside the sample square: check the grid':''),
+    style:`background:linear-gradient(135deg,rgb(${p.refRGB}) 50%,rgb(${p.rgb}) 50%)`},el('span',{text:p.used?p.de.toFixed(1):p.clipped?'clip':'—'})));
+  const m=matrix.map(r=>r.map(v=>(v>=0?' ':'')+v.toFixed(4)).join('  ')).join('\n');
+  const uneven=fit.patches.filter(p=>p.uneven).map(p=>p.name);
+  reportBox.replaceChildren(
+    el('div',{class:'sub',text:title}),
+    el('div',{class:'cc-summary'},stat('mean ΔE00',fit.mean.toFixed(2),'matrix only '+fit.meanMatrix.toFixed(2)),stat('max ΔE00',fit.max.toFixed(2),fit.worst),stat('chart light',kelvin(fit.cct),fit.used+' of 24 patches')),
+    el('div',{class:'cc-swatches',role:'img','aria-label':'Delta E 2000 for each of the 24 patches'},...sw),
+    el('p',{class:'note',text:'Each swatch: reference (top left) and the profile’s rendering (bottom right), with ΔE 2000 (green under 2, amber under 4). '+fit.chart+'.'+(fit.rotation||fit.mirrored?' Chart found rotated '+fit.rotation+'°'+(fit.mirrored?' and mirrored':'')+'.':'')+(uneven.length?' Uneven samples (check the grid): '+uneven.join(', ')+'.':'')}),
+    el('div',{class:'cc-matrix',title:'Forward matrix: white-balanced camera RGB to linear Rec.2020 (rows sum to 1)',text:m}));
+  drawGrid();
+}
+
+// ---------------------------------------------------------------- grid overlay on the photo
+const surface=$('photoSurface');
+const layer=el('div',{id:'chartLayer',hidden:''});
+const NS='http://www.w3.org/2000/svg',svg=document.createElementNS(NS,'svg');
+svg.setAttribute('viewBox','0 0 1 1');svg.setAttribute('preserveAspectRatio','none');
+const quad=document.createElementNS(NS,'polygon');quad.setAttribute('class','cc-quad');quad.setAttribute('vector-effect','non-scaling-stroke');
+const cells=[...Array(24)].map(()=>{const p=document.createElementNS(NS,'polygon');p.setAttribute('class','cc-cell');p.setAttribute('vector-effect','non-scaling-stroke');return p});
+svg.append(quad,...cells);layer.append(svg);
+const handles=[0,1,2,3].map(i=>{const h=el('button',{type:'button',class:'cc-handle','aria-label':'Chart corner '+(i+1)});layer.append(h);return h});
+const tag=el('div',{class:'cc-tag',text:'Dark skin'});layer.append(tag);
+surface.append(layer);
+const grids=new Map();let corners=null;
+function defaultCorners(){const r=canvas.width/canvas.height,w=.46,h=Math.min(.7,w*r/1.5);return [[.5-w/2,.5-h/2],[.5+w/2,.5-h/2],[.5+w/2,.5+h/2],[.5-w/2,.5+h/2]]}
+function mapper(p){  // unit square (u right, v down) -> quad, the same projective map as camera_profiles.homography
+  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]]=p,sx=x0-x1+x2-x3,sy=y0-y1+y2-y3;let a,b,c=x0,d,e,f=y0,g=0,h=0;
+  if(Math.abs(sx)<1e-12&&Math.abs(sy)<1e-12){a=x1-x0;b=x2-x1;d=y1-y0;e=y2-y1}
+  else{const dx1=x1-x2,dx2=x3-x2,dy1=y1-y2,dy2=y3-y2,den=dx1*dy2-dx2*dy1;g=(sx*dy2-dx2*sy)/den;h=(dx1*sy-sx*dy1)/den;a=x1-x0+g*x1;b=x3-x0+h*x3;d=y1-y0+g*y1;e=y3-y0+h*y3}
+  return (u,v)=>{const w=g*u+h*v+1;return [(a*u+b*v+c)/w,(d*u+e*v+f)/w]};
+}
+function drawGrid(){
+  if(layer.hidden||!corners)return;
+  const map=mapper(corners),win=.45,pts=a=>a.map(p=>p.join(',')).join(' ');
+  quad.setAttribute('points',pts(corners));
+  cells.forEach((cell,k)=>{const col=k%6,row=Math.floor(k/6),u0=(col+.5-win/2)/6,u1=(col+.5+win/2)/6,v0=(row+.5-win/2)/4,v1=(row+.5+win/2)/4;
+    cell.setAttribute('points',pts([map(u0,v0),map(u1,v0),map(u1,v1),map(u0,v1)]));
+    const p=report&&draft&&report.patches[k];cell.setAttribute('class','cc-cell'+(p?' '+(p.used?grade(p.de):'off'):''))});
+  // Handles sit on the corner points but are kept fully inside the photo, so a corner on the edge is never clipped.
+  const W=surface.clientWidth,H=surface.clientHeight,inset=6,clamp=(v,max)=>Math.min(max-inset,Math.max(inset,v));
+  handles.forEach((h,i)=>{h.style.left=clamp(corners[i][0]*W,W)+'px';h.style.top=clamp(corners[i][1]*H,H)+'px'});
+  const c0=map(.5/6,.5/4);tag.style.left=c0[0]*100+'%';tag.style.top=c0[1]*100+'%';tag.hidden=!(report&&draft);
+}
+function setGrid(on){
+  if(on&&(!canBuild()||cropping))return;
+  layer.hidden=!on;gridBtn.setAttribute('aria-pressed',String(on));gridBtn.textContent=on?'Hide grid':'Place grid';
+  if(on){corners=grids.get(current.id)||defaultCorners();drawGrid();status('Drag the corners onto the outer corners of the 24 patches; drag inside to move the grid.')}
+  controls();
+}
+gridBtn.onclick=()=>setGrid(layer.hidden);
+let drag=null;
+const point=e=>{const r=surface.getBoundingClientRect();return [Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))]};
+handles.forEach((h,i)=>h.addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();h.setPointerCapture(e.pointerId);drag={i}}));
+quad.addEventListener('pointerdown',e=>{e.preventDefault();e.stopPropagation();svg.setPointerCapture(e.pointerId);drag={start:point(e),from:corners.map(p=>[...p])}});
+layer.addEventListener('pointermove',e=>{
+  if(!drag)return;e.stopPropagation();
+  if(drag.i!==undefined)corners[drag.i]=point(e);
+  else{const p=point(e),dx=p[0]-drag.start[0],dy=p[1]-drag.start[1];corners=drag.from.map(([x,y])=>[x+dx,y+dy])}
+  if(draft){draft=null;saveBox.hidden=true}
+  grids.set(current.id,corners);drawGrid();
+});
+for(const ev of ['pointerup','pointercancel'])layer.addEventListener(ev,()=>{drag=null});
+new ResizeObserver(drawGrid).observe(surface);
+
+measureBtn.onclick=async()=>{
+  if(!current||!corners||busy)return;
+  const a=current,sec=t.basic.closest('.sec');busy=true;sec?.classList.add('cc-busy');controls();status('Measuring the chart and fitting the profile…');
+  try{
+    await flushSaves();
+    const r=await(await jsonPost('/api/profiles/build',{id:a.id,edit:a.edit,corners,hueSat:hueSat.checked})).json();
+    if(current!==a)return;
+    corners=r.corners;grids.set(a.id,corners);draft=r;buildNote.textContent='';
+    showReport(r.fit,r.matrix,'Fit on '+a.name);
+    saveName.value=(info?.camera||'Camera')+' ColorChecker '+kelvin(r.cct);renderTargets();saveBox.hidden=false;
+    status('Profile fitted: mean ΔE00 '+r.fit.mean.toFixed(2)+', max '+r.fit.max.toFixed(2)+' ('+r.fit.worst+'). Save it to use it.');
+  }catch(e){status(e.message);buildNote.textContent=e.message}
+  finally{busy=false;sec?.classList.remove('cc-busy');controls()}
+};
+saveBtn.onclick=async()=>{
+  if(!draft||!current)return;
+  const a=current;busy=true;controls();
+  try{
+    const r=await(await jsonPost('/api/profiles/save',{draft:draft.draft,name:saveName.value,target:saveTarget.value,setDefault:saveDefault.checked})).json();
+    draft=null;saveBox.hidden=true;drawGrid();
+    if(saveUse.checked&&current===a){a.edit.cameraProfile=saveDefault.checked?'auto':r.profile.id;save(a)}
+    status('Saved camera profile "'+r.profile.name+'"'+(r.profile.calibrations.length===2?' (dual illuminant)':'')+(saveDefault.checked?' as the '+r.profile.camera+' default':''));
+    changed();
+  }catch(e){status(e.message)}
+  finally{busy=false;controls()}
+};
+
+function photoChanged(){
+  setGrid(false);draft=null;report=null;saveBox.hidden=true;reportBox.replaceChildren();buildNote.textContent='';load(true);
+}
+
+t=UI.addTool({id:'profile',tab:'raw',cat:'pro',name:'Camera Profile',icon:ICON,keys:['cameraProfile'],
+  build(tool){
+    tool.basic.append(row('Profile',picker),pickerNote,el('div',{class:'btn-row'},defaultBtn),
+      el('p',{class:'note',text:'Applied before every other tool. A profile with two calibrations (say tungsten and daylight) is blended by each shot’s white balance, like a DNG dual-illuminant profile.'}));
+    tool.precision.append(el('div',{class:'div'}),el('div',{class:'sub',text:'ColorChecker profile builder'}),
+      el('p',{class:'note',text:'Open a RAW of an X-Rite / Calibrite ColorChecker Classic (24 patches), evenly lit and unclipped. Place the grid, drag its corners onto the outer corners of the patch area (any orientation), then measure.'}),
+      el('div',{class:'btn-row'},gridBtn,measureBtn),check('',hueSat,'Fit a hue/sat map'),
+      buildNote,reportBox,saveBox,el('div',{class:'sub',text:'Saved profiles'}),listBox);
+  },
+  sync(e){if(!current)return;picker.value=e.cameraProfile||'auto';if(infoFor?.split('|')[0]!==current.id)photoChanged();else load()},
+  controls(blocked){
+    if(cropping&&!layer.hidden)setGrid(false);
+    const off=blocked||busy;picker.disabled=off||!info?.raw;defaultBtn.disabled=off||!info?.raw||!defaultAllowed;
+    gridBtn.disabled=off||!canBuild();measureBtn.disabled=off||!canBuild()||layer.hidden;saveBtn.disabled=off}});
+// The grid only shows while its section is visible (RAW tab open, section expanded).
+const sec=t.basic.closest('.sec'),tab=t.basic.closest('.tab-body');
+const watch=()=>{if(!layer.hidden&&((tab&&tab.hidden)||sec?.classList.contains('collapsed')))setGrid(false)};
+for(const node of [sec,tab].filter(Boolean))new MutationObserver(watch).observe(node,{attributes:true,attributeFilter:['hidden','class']});
+render();
+
+// ---------------------------------------------------------------- Output Check (File tab)
+// Measures how the current edit holds up on screens Octane can't control (display_color.output_check), and, only when
+// the user turns it on, asks their Codex CLI for slider suggestions (advisor.py). Suggestions are applied one by one.
+const KEY_NAMES={exposure:'Exposure',contrast:'Contrast',highlights:'Highlights',shadows:'Shadows',whites:'Whites',blacks:'Blacks',vibrance:'Vibrance',saturation:'Saturation',temperature:'Color Temp',tint:'Tint'};
+const store={get(k,d){try{const v=localStorage.getItem('octane-output-'+k);return v===null?d:JSON.parse(v)}catch{return d}},set(k,v){try{localStorage.setItem('octane-output-'+k,JSON.stringify(v))}catch{}}};
+const checkBtn=el('button',{type:'button',class:'primary',text:'Check this photo'});
+const findingsBox=el('div',{class:'oc-findings'});
+// AI source: off (default), local (Ollama, stays on this PC) or cloud (Codex / OpenAI, explicit opt-in).
+const source=el('select',{id:'adviceSource','aria-label':'AI suggestions from'},el('option',{value:'off',text:'Off'}),
+  el('option',{value:'local',text:'Local AI (Ollama) · stays on this PC'}),el('option',{value:'cloud',text:'Cloud AI (Codex · OpenAI)'}));
+source.value=store.get('source','off');
+const cloudNote=el('p',{class:'note oc-warning',text:'Not recommended for private photos. Ask sends a 1024 px preview of this photo and its slider values to OpenAI through your Codex login (codex exec, read-only). Everything else in Octane stays on this PC.'});
+const localNote=el('p',{class:'note'});
+let providerInfo=null;
+let providersLoading=null;
+function loadProviders(){  // needs the session token, so it runs from sync() once a photo is open; retried until it answers
+  if(!providersLoading)providersLoading=fetchProviders().finally(()=>{providersLoading=null});
+  return providersLoading;
+}
+async function fetchProviders(){
+  try{providerInfo=await(await jsonPost('/api/output/providers',{})).json()}catch(e){providerInfo=null;return}
+  const l=providerInfo?.local,c=providerInfo?.cloud;
+  source.options[1].text=l?.available?'Local AI (Ollama · '+l.models[0]+') · stays on this PC':'Local AI (Ollama) · not running';
+  source.options[1].disabled=!l?.available;source.options[2].disabled=!c?.available;
+  if(c&&!c.available)source.options[2].text='Cloud AI (Codex · OpenAI) · Codex CLI not found';
+  if(source.selectedOptions[0]?.disabled)source.value='off';
+  syncSource();
+}
+function syncSource(){
+  cloudNote.hidden=source.value!=='cloud';localNote.hidden=source.value!=='local';
+  localNote.textContent='Runs '+(providerInfo?.local?.models?.[0]||'a vision model')+' in your Ollama on this PC. The first answer can take a few minutes while the model loads; later ones are faster.';
+  ocControls();
+}
+const askBtn=el('button',{type:'button',text:'Ask for suggestions'});
+const adviceBox=el('div',{class:'oc-advice'});
+let ocBusy=false,ocFor=null;
+const fmtVal=(k,v)=>k==='exposure'?(v>0?'+':'')+(+v).toFixed(2):(v>0?'+':'')+Math.round(v);
+function showFindings(r){
+  ocFor=current?.id;
+  findingsBox.replaceChildren(...r.findings.map(f=>el('p',{class:'oc-f oc-'+f.level},el('b',{text:f.level==='ok'?'OK':f.level==='warn'?'Risk':'Note'}),document.createTextNode(' '+f.text))),
+    el('p',{class:'note',text:'Measured on a 1024 px render: deep-shadow detail '+(r.shadowDetail*100).toFixed(1)+'%, clipped white '+(r.blown*100).toFixed(1)+'%, strongly saturated skin '+(r.skinSaturated*100).toFixed(0)+'%, median L* '+r.medianL+'.'}));
+}
+async function runCheck(advice){
+  if(!current||ocBusy)return;
+  const a=current,cloudy=advice&&source.value==='cloud';ocBusy=true;ocControls();
+  status(!advice?'Checking how this edit holds up on other screens…':cloudy?'Asking Codex for suggestions (sends a 1024 px preview to OpenAI)…':'Asking the local AI for suggestions…');
+  try{
+    await flushSaves();
+    const body={id:a.id,edit:a.edit};
+    if(advice){body.provider=source.value;if(cloudy)body.allowCloud=true}
+    const r=await(await jsonPost('/api/output/'+(advice?'advice':'check'),body)).json();
+    if(current!==a)return;
+    showFindings(r);
+    if(advice)showAdvice(r.advice);
+    status(advice?'Suggestions ready · nothing changes until you apply one':'Output check done');
+  }catch(e){status(e.message);(advice?adviceBox:findingsBox).replaceChildren(el('p',{class:'note',text:e.message}))}
+  finally{ocBusy=false;ocControls()}
+}
+function apply(list){
+  if(!current)return;
+  for(const s of list)current.edit[s.key]=s.value;
+  values();controls();save(current);queueRender();
+  status('Applied '+list.map(s=>KEY_NAMES[s.key]+' '+fmtVal(s.key,s.value)).join(', ')+' · undo with Ctrl+Z');
+}
+function showAdvice(adv){
+  if(!adv){adviceBox.replaceChildren();return}
+  const rows=adv.suggestions.map(s=>{const b=el('button',{type:'button',text:'Apply'});b.onclick=()=>{apply([s]);b.disabled=true;b.textContent='Applied'};
+    return el('div',{class:'cc-item'},el('div',{},document.createTextNode(KEY_NAMES[s.key]+'  '+fmtVal(s.key,s.current)+' → '+fmtVal(s.key,s.value)),el('small',{text:s.why})),b,el('span'))});
+  const all=el('button',{type:'button',text:'Apply all'});all.onclick=()=>{apply(adv.suggestions);adviceBox.querySelectorAll('button').forEach(x=>x.disabled=true)};
+  adviceBox.replaceChildren(el('p',{class:'note',text:(adv.summary||'No summary.')+' · '+(adv.provider==='cloud'?'Codex (OpenAI)':'local '+adv.model)}),...rows,adv.suggestions.length>1?el('div',{class:'btn-row'},all):null,
+    adv.suggestions.length?null:el('p',{class:'note',text:'No changes suggested.'}));
+}
+function ocControls(blocked){const off=!!blocked||ocBusy||!current;checkBtn.disabled=off;askBtn.disabled=off||source.value==='off';source.disabled=ocBusy}
+source.addEventListener('change',()=>{store.set('source',source.value);adviceBox.replaceChildren();syncSource()});
+checkBtn.onclick=()=>runCheck(false);askBtn.onclick=()=>runCheck(true);
+UI.addTool({id:'outputcheck',tab:'file',name:'Output Check',keys:[],
+  build(tool){
+    tool.basic.append(el('p',{class:'note',text:'How this edit will hold up on other people’s screens. iPhones, iPads and Macs show an export exactly as edited when it carries a colour profile: export as Display P3 for them, sRGB for everything else. Octane can’t correct other screens, but it can flag what they lose first.'}),
+      el('div',{class:'btn-row'},checkBtn),findingsBox);
+    tool.precision.append(el('div',{class:'div'}),el('div',{class:'sub',text:'AI suggestions (optional)'}),
+      row('Suggestions from',source),localNote,cloudNote,el('div',{class:'btn-row'},askBtn),adviceBox);
+    syncSource();
+  },
+  sync(){if(current&&!providerInfo)loadProviders();if(current&&ocFor&&ocFor!==current.id){ocFor=null;findingsBox.replaceChildren();adviceBox.replaceChildren()}ocControls()},
+  controls(blocked){ocControls(blocked)}});
+
+// ---------------------------------------------------------------- My Presets (Photo tab, under Source Looks)
+// Lightroom-style user presets (presets.py): save the ticked groups of this photo's settings under a name, apply with
+// one click (only the saved settings change), update, rename, delete. Thumbnails are this photo rendered on the GPU.
+let presetList=[],presetGroups=[],selected=null,thumbToken=0,presetBusy=false,presetsLoaded=false,formMode='new',prSec=null,prTab=null;
+const tiles=el('div',{class:'pr-grid'});
+const saveOpen=el('button',{type:'button',class:'primary',text:'Save as preset…'});
+const prForm=el('div',{class:'pr-form',hidden:''});
+const prName=el('input',{type:'text',class:'cc-text',maxlength:'60','aria-label':'Preset name',placeholder:'Preset name'});
+const prChecks=el('div',{class:'pr-checks'});
+const prSave=el('button',{type:'button',class:'primary',text:'Save'}),prCancel=el('button',{type:'button',text:'Cancel'});
+prForm.append(row('Name',prName),el('div',{class:'sub',text:'Include'}),prChecks,el('div',{class:'btn-row'},prSave,prCancel));
+const manage=el('div',{class:'pr-manage',hidden:''});
+const mName=el('span',{class:'pr-selected'});
+const mUpdate=el('button',{type:'button',text:'Update from photo'}),mRename=el('button',{type:'button',text:'Rename'}),mDelete=el('button',{type:'button',text:'Delete'});
+manage.append(mName,el('div',{class:'btn-row'},mUpdate,mRename,mDelete));
+const prNote=el('p',{class:'note'});
+const prCamera=p=>p.values.cameraProfile&&!['auto','standard'].includes(p.values.cameraProfile)&&p.camera;
+function presetValues(p){  // what applying p sets on the current photo (a custom camera profile only on its own body)
+  const v=clone(p.values);
+  if(prCamera(p)&&current?.camera!==p.camera)delete v.cameraProfile;
+  return v;
+}
+async function loadPresets(){
+  try{const r=await(await api('/api/presets')).json();presetList=r.presets;presetGroups=r.groups;presetsLoaded=true}catch(e){prNote.textContent=e.message;return}
+  renderPresets();
+}
+function renderPresets(){
+  if(selected&&!presetList.some(p=>p.id===selected))selected=null;
+  tiles.replaceChildren(...presetList.map(p=>{
+    const tile=el('button',{type:'button',class:'pr-tile','data-preset-id':p.id,'aria-pressed':String(p.id===selected),title:p.name+'\n'+p.groups.map(g=>presetGroups.find(x=>x.id===g)?.label||g).join(', ')+(prCamera(p)?'\nCamera profile only applies to '+p.camera+' photos':'')},
+      el('span',{class:'pr-thumb'}),el('span',{class:'pr-name',text:p.name}));
+    tile.onclick=()=>applyPreset(p);
+    return tile}));
+  prNote.textContent=presetList.length?'Click a preset to apply it; only the settings it saved change. Ctrl+Z undoes it.':'No presets yet. Edit a photo, then Save as preset to reuse its settings on other photos.';
+  const s=presetList.find(p=>p.id===selected);manage.hidden=!s;if(s)mName.textContent=s.name;
+  presetControls();refreshThumbs();
+}
+async function refreshThumbs(){
+  const token=++thumbToken;
+  if(!presetList.length||!current||!G.live?.()||!G.base||G.base.id!==current.id||prSec?.classList.contains('collapsed')||prTab?.hidden)return;
+  try{
+    const urls=await G.looks(presetList.map(p=>({...current.edit,...presetValues(p)})),200);
+    if(token!==thumbToken)return;
+    tiles.querySelectorAll('.pr-tile').forEach((t,i)=>{if(urls[i])t.firstChild.replaceWith(el('img',{src:urls[i],alt:''}))});
+  }catch(e){}
+}
+function applyPreset(p){
+  if(!current)return;
+  const v=presetValues(p),skipped=prCamera(p)&&!('cameraProfile' in v);
+  current.edit={...current.edit,...v};selected=p.id;
+  values();controls();save(current);queueRender();renderPresets();
+  status('Applied preset "'+p.name+'"'+(skipped?' (its camera profile is for '+p.camera+' photos, so it was left as is)':'')+' · Ctrl+Z to undo');
+}
+// One form for three jobs: 'new' (save this photo's settings), 'update' (re-save the selected preset from this photo,
+// groups editable) and 'rename' (name only).
+function openForm(mode){
+  const p=mode==='new'?null:presetList.find(x=>x.id===selected);if(mode!=='new'&&!p)return;
+  formMode=mode;prForm.hidden=false;saveOpen.hidden=true;prName.value=p?.name||'';
+  const ticked=new Set(p?.groups||presetGroups.filter(g=>g.default).map(g=>g.id));
+  prChecks.replaceChildren(...presetGroups.map(g=>{const c=el('input',{type:'checkbox','data-group':g.id});c.checked=ticked.has(g.id);c.disabled=mode==='rename';
+    return el('label',{class:'pr-check',title:g.keys.length+' settings'},c,document.createTextNode(g.label))}));
+  prSave.textContent={new:'Save',update:'Update preset',rename:'Rename'}[mode];prName.focus();
+}
+function closeForm(){prForm.hidden=true;saveOpen.hidden=false}
+async function submitForm(){
+  if(!current||presetBusy)return;
+  presetBusy=true;presetControls();
+  try{
+    let p;
+    if(formMode==='rename')p=await(await jsonPost('/api/presets/rename',{id:selected,name:prName.value})).json();
+    else{
+      await flushSaves();
+      const body={name:prName.value,groups:[...prChecks.querySelectorAll('input:checked')].map(c=>c.dataset.group),edit:current.edit,photo:current.id};
+      if(formMode==='update')body.id=selected;
+      p=await(await jsonPost('/api/presets/save',body)).json();
+    }
+    selected=p.id;closeForm();status({new:'Saved',update:'Updated',rename:'Renamed'}[formMode]+' preset "'+p.name+'"');await loadPresets();
+  }catch(e){status(e.message)}
+  finally{presetBusy=false;presetControls()}
+}
+function presetControls(blocked){const off=!!blocked||presetBusy||!current;saveOpen.disabled=off;prSave.disabled=off;[mUpdate,mRename,mDelete].forEach(b=>b.disabled=off);tiles.querySelectorAll('.pr-tile').forEach(t=>t.disabled=off)}
+saveOpen.onclick=()=>openForm('new');prCancel.onclick=closeForm;prSave.onclick=submitForm;
+prName.addEventListener('keydown',e=>{if(e.key==='Enter')submitForm();else if(e.key==='Escape')closeForm()});
+mUpdate.onclick=()=>openForm('update');mRename.onclick=()=>openForm('rename');
+mDelete.onclick=async()=>{
+  const p=presetList.find(x=>x.id===selected);if(!p)return;
+  if(!await nativeConfirm('Delete the preset "'+p.name+'"? Photos it was applied to keep their settings.',{title:'Delete preset',danger:true}))return;
+  try{await api('/api/presets/'+p.id,{method:'DELETE'});selected=null;status('Deleted preset "'+p.name+'"');await loadPresets()}catch(e){status(e.message)}
+};
+let prLast=null;
+const presetTool=UI.addTool({id:'mypresets',tab:'photo',name:'My Presets',keys:[],
+  build(tool){tool.basic.append(tiles,prNote,manage,el('div',{class:'btn-row'},saveOpen),prForm)},
+  sync(){if(current&&!presetsLoaded)loadPresets();if(current&&prLast!==current.id){prLast=current.id;refreshThumbs()}presetControls()},
+  controls(blocked){presetControls(blocked)}});
+// Sit right under the built-in looks (Source Looks), and redraw thumbnails when the section comes into view.
+prSec=presetTool.basic.closest('.sec');prTab=presetTool.basic.closest('.tab-body');
+document.querySelector('.sec[data-sec=looks]')?.after(prSec);
+for(const node of [prSec,prTab].filter(Boolean))new MutationObserver(()=>refreshThumbs()).observe(node,{attributes:true,attributeFilter:['hidden','class']});
+document.addEventListener('octane-gpu',()=>{if(G.base&&current&&G.base.id===current.id)refreshThumbs()});
+})();
+</script>

@@ -1,0 +1,25 @@
+<!-- App UI layer (Windows): native message boxes and in-page drawers instead of browser pop-ups. -->
+<script id="appUiScript">
+(()=>{
+// Real Windows message boxes (served by the local host), never window.confirm/alert.
+window.nativeConfirm=async(text,opts={})=>{
+  try{const r=await jsonPost('/api/ui/message',{kind:'confirm',text:String(text),title:opts.title||'Octane',danger:!!opts.danger});return !!(await r.json()).ok}
+  catch(e){return false}
+};
+window.nativeAlert=async(text,opts={})=>{
+  try{await jsonPost('/api/ui/message',{kind:'alert',text:String(text),title:opts.title||'Octane',level:opts.level||'info'})}catch(e){}
+};
+// Drawers keep the dialog API the editor already uses (showModal / close / open / cancel / close events).
+const drawers=[...document.querySelectorAll('.drawer')];
+for(const d of drawers){
+  Object.defineProperty(d,'open',{get:()=>d.classList.contains('open')});
+  d.showModal=d.show=()=>{for(const o of drawers)if(o!==d&&o.open)o.close();d.classList.add('open');d.scrollTop=0;d.dispatchEvent(new Event('toggle'))};
+  d.close=()=>{if(!d.classList.contains('open'))return;d.classList.remove('open');d.dispatchEvent(new Event('close'))};
+}
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape')return;
+  const d=drawers.find(x=>x.open);if(!d)return;
+  const ev=new Event('cancel',{cancelable:true});d.dispatchEvent(ev);if(!ev.defaultPrevented)d.close();
+});
+})();
+</script>

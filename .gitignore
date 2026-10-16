@@ -1,0 +1,25 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# Build output (rebuild with build.ps1 / build-installer.ps1)
+build/
+dist/
+installer/Output/
+*.spec.bak
+
+# Local copies and logs
+backup/
+*.log
+*.tmp
+
+# Photos and libraries never go in the repository
+*.arw
+*.ARW
+*.dng
+*.DNG
+*.cr3
+*.nef
+*.raf
+*.heic

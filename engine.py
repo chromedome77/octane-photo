@@ -1,0 +1,1196 @@
+"""Octane Windows RAW engine.
+
+Two stages:
+  base (CPU, cached): LibRaw decode in white-balanced camera space -> hue-preserving highlight reconstruction
+      -> camera profile (camera_profiles.py) to linear Rec.2020 (32-bit float, unclipped, scene-referred) -> baseline exposure
+      -> [JPEG/AI-layer noise fallback] -> sharpen -> lens distortion -> rotate -> crop -> scale
+  develop (GPU): develop.wgsl on the RTX 5080 (gpu_engine.py) -> 8/16-bit encode
+
+The editor fetches the base once per geometry change and runs develop.wgsl itself in WebGPU, so every colour
+and tone slider is a GPU-only update. The recipe schema and request/response protocol are unchanged.
+"""
+import io
+import json
+import math
+import sys
+import threading
+from collections import OrderedDict
+from pathlib import Path
+
+import cv2
+import numpy as np
+import rawpy
+from PIL import Image, ImageOps
+
+import camera_profiles as profiles
+from gpu_engine import GPU, GpuError, needs_detail
+
+cv2.setNumThreads(0)  # let OpenCV pick; avoids oversubscription with the server's worker threads
+
+RAW_EXT = {'arw', 'arq', 'sr2', 'srf', 'dng', 'nef', 'nrw', 'cr2', 'cr3', 'crw', 'raf', 'orf', 'rw2', 'pef', 'rwl', 'raw'}
+JPEG_EXT = {'jpg', 'jpeg', 'jpe'}
+MAX_PIXELS = 160_000_000
+LUM2020 = np.array([0.2627002, 0.6779981, 0.0593017], np.float32)
+# LibRaw output is normalised to the largest white-balance multiplier, which leaves mid grey dark; +1.75 EV puts
+# the median of default renders within ~10% of Core Image's default RAW rendering (measured on A7C ARWs).
+BASELINE_EV = 1.75
+AI_BASE, AI_PROXY = 'ai_base.png', 'ai_proxy.png'  # neural-edited base layer stored beside the original
+PROXY_EDGE = 3072
+WORKING_SPACE = 'Linear Rec.2020, 32-bit float'
+
+SRGB_TO_XYZ = np.array([[0.412453, 0.357580, 0.180423], [0.212671, 0.715160, 0.072169], [0.019334, 0.119193, 0.950227]])
+M709_TO_2020 = np.array([[0.627403954, 0.329282997, 0.043313049],
+                         [0.069097268, 0.919540411, 0.011362321],
+                         [0.016391421, 0.088013317, 0.895595262]], np.float32)
+M2020_TO_709 = np.linalg.inv(M709_TO_2020).astype(np.float32)
+
+
+class EngineError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- colour helpers
+def srgb_encode(x):
+    x = np.clip(x, 0.0, 1.0)
+    return np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(x, 1 / 2.4) - 0.055).astype(np.float32)
+
+
+def srgb_decode(x):
+    return np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4)).astype(np.float32)
+
+
+def luma(img):
+    return img @ LUM2020
+
+
+def transform(img, m):
+    return cv2.transform(np.ascontiguousarray(img, np.float32), np.asarray(m, np.float32))
+
+
+# ---------------------------------------------------------------- recipe
+class Recipe:
+    """Base-stage settings. Colour and tone settings go to the GPU stage as the raw recipe dict."""
+    FIELDS = {'rotation': 0, 'distortion': 0, 'sharpness': 0, 'noise': 0, 'sharpRadius': 1.0, 'sharpDetail': 25,
+              'sharpMasking': 0, 'nrDetail': 50, 'nrContrast': 0, 'colorNR': 0, 'colorNRDetail': 50, 'colorNRSmooth': 50,
+              'caRed': 0, 'caBlue': 0, 'lensVignette': 0, 'lensVigMid': 50, 'tfVertical': 0, 'tfHorizontal': 0,
+              'tfAspect': 0, 'tfScale': 100, 'tfOffsetX': 0, 'tfOffsetY': 0}
+
+    def __init__(self, d=None):
+        d = d or {}
+        for k, default in self.FIELDS.items():
+            v = d.get(k, default)
+            setattr(self, k, float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else float(default))
+        hl = d.get('hlRecon', 100)
+        self.hlRecon = float(hl) if isinstance(hl, (int, float)) and not isinstance(hl, bool) else 100.0
+        self.noiseMode = d.get('noiseMode', 'manual')
+        self.lensCorrection = d.get('lensCorrection', True)
+        self.cameraProfile = d.get('cameraProfile', 'auto')
+        c = d.get('crop')
+        self.crop = tuple(float(c[k]) for k in ('x', 'y', 'w', 'h')) if isinstance(c, dict) else None
+
+
+# ---------------------------------------------------------------- RAW colour
+def channel_ceilings(raw):
+    """Per-channel clip level of LibRaw's white-balanced output (highlight mode Ignore normalises the
+    multipliers to their maximum, so channel c saturates at mult_c / max(mult))."""
+    wb = np.asarray(raw.camera_whitebalance, np.float64)[:3]
+    if not (wb > 0).all():
+        wb = np.asarray(raw.daylight_whitebalance, np.float64)[:3]
+    if not (wb > 0).all():
+        wb = np.ones(3)
+    return (wb / wb.max()).astype(np.float32)
+
+
+def _fill_holes(num, den):
+    """Pull-push: weighted means pulled down an image pyramid, then pushed back up where data is sparse."""
+    levels = [(num, den)]
+    while min(levels[-1][1].shape) > 2:
+        n, d = levels[-1]
+        size = (max(1, d.shape[1] // 2), max(1, d.shape[0] // 2))
+        levels.append((cv2.resize(n, size, interpolation=cv2.INTER_AREA), cv2.resize(d, size, interpolation=cv2.INTER_AREA)))
+    n, d = levels[-1]
+    est = np.where(d[..., None] > 1e-6, n / np.maximum(d, 1e-6)[..., None], 1.0 / 3.0).astype(np.float32)
+    for n, d in reversed(levels[:-1]):
+        up = cv2.resize(est, (d.shape[1], d.shape[0]), interpolation=cv2.INTER_LINEAR).reshape(d.shape + (3,))
+        own = np.where(d[..., None] > 1e-6, n / np.maximum(d, 1e-6)[..., None], up)
+        alpha = np.clip(d * 4.0, 0.0, 1.0)[..., None]
+        est = (own * alpha + up * (1.0 - alpha)).astype(np.float32)
+    return est
+
+
+def _sample(small, ys, xs, shape):
+    """Bilinear lookup of a low-res map at full-resolution pixel coordinates."""
+    sh, sw = small.shape[:2]
+    fy = np.clip((ys + 0.5) * sh / shape[0] - 0.5, 0, sh - 1)
+    fx = np.clip((xs + 0.5) * sw / shape[1] - 0.5, 0, sw - 1)
+    y0, x0 = fy.astype(np.int32), fx.astype(np.int32)
+    y1, x1 = np.minimum(y0 + 1, sh - 1), np.minimum(x0 + 1, sw - 1)
+    ty, tx = (fy - y0)[:, None], (fx - x0)[:, None]
+    top = small[y0, x0] * (1 - tx) + small[y0, x1] * tx
+    return top * (1 - ty) + (small[y1, x0] * (1 - tx) + small[y1, x1] * tx) * ty
+
+
+def reconstruct_highlights(img, ceiling, strength):
+    """Hue-preserving highlight reconstruction in white-balanced camera space. A channel that hit its ceiling
+    is rebuilt from the chroma of nearby unclipped bright pixels, so clipped Sony highlights keep their hue
+    instead of turning magenta or cyan. Strength 0 clips every channel at the lowest ceiling (neutral white)."""
+    if strength <= 0:
+        return np.minimum(img, ceiling.min())
+    lo, hi = ceiling * 0.90, ceiling * 0.985
+    near = (img >= lo).any(axis=2)
+    if not near.any():
+        return img
+    h, w = near.shape
+    s = min(1.0, 512 / max(h, w))
+    size = (max(1, round(w * s)), max(1, round(h * s)))
+    small = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+    clipped = cv2.resize(near.astype(np.float32), size, interpolation=cv2.INTER_AREA)
+    total = small.sum(axis=2)
+    ratio = small / np.maximum(total, 1e-6)[..., None]
+    bright = np.clip((small / ceiling).max(axis=2) / 0.6, 0.0, 1.0)
+    weight = ((1.0 - clipped) ** 4 * bright * (total > 1e-4)).astype(np.float32)
+    chroma = _fill_holes((ratio * weight[..., None]).astype(np.float32), weight)
+
+    ys, xs = np.nonzero(near)
+    v = img[ys, xs]
+    t = np.clip((v - lo) / (hi - lo), 0.0, 1.0)
+    m = t * t * (3.0 - 2.0 * t)
+    rho = np.maximum(_sample(chroma, ys, xs, (h, w)), 0.02)
+    k = (v / rho).max(axis=1, keepdims=True)
+    rebuilt = np.maximum(v, k * rho)
+    out = img.copy()
+    out[ys, xs] = v + m * (rebuilt - v) * min(1.0, strength / 100.0)
+    return out
+
+
+# ---------------------------------------------------------------- base-stage geometry
+def apply_noise_fallback(img, strength):
+    """Image-space luminance/colour smoothing for JPEGs and AI layers (RAWs are denoised in the decoder).
+    Runs on display-range linear sRGB before the working-space conversion."""
+    disp = srgb_encode(img)
+    sigma = 0.015 + strength / 100 * 0.10
+    return srgb_decode(cv2.bilateralFilter(disp, 0, sigma, 2.5))
+
+
+def apply_sharpen(img, amount, radius=1.0, detail=25.0, masking=0.0, scale=1.0):
+    """Luminance unsharp mask. Radius is in full-resolution pixels; Detail limits halos (low = gentle edges,
+    high = full texture); Masking restricts sharpening to edges."""
+    y = luma(img)
+    blur = cv2.GaussianBlur(y, (0, 0), max(0.5, radius * scale))
+    d = y - blur
+    lim = (0.02 + detail / 100 * 0.4) * np.maximum(blur, 1e-3)
+    d = lim * np.tanh(d / lim)
+    if masking > 0:
+        gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3)
+        edge = np.sqrt(gx * gx + gy * gy) / np.maximum(blur, 1e-3)
+        lo = masking / 100 * 0.6
+        d = d * np.clip((edge - lo) / (lo * 0.5 + 0.05), 0.0, 1.0)
+    return img + (d * (amount / 100 * 1.6))[..., None]
+
+
+def box(x, r):
+    return cv2.boxFilter(x, -1, (2 * r + 1, 2 * r + 1), borderType=cv2.BORDER_REFLECT)
+
+
+def guided(guide, src, r, eps):
+    """Guided filter (He et al.): edge-aware smoothing of src following the structure of guide."""
+    mg, ms = box(guide, r), box(src, r)
+    a = (box(guide * src, r) - mg * ms) / (box(guide * guide, r) - mg * mg + eps)
+    return box(a, r) * guide + box(ms - a * mg, r)
+
+
+def fast_guided(p, radius_frac, eps, work=768):
+    """Self-guided edge-aware smoothing with a radius relative to the image, solved at <= 768 px and applied
+    at full resolution, so preview and export see the same structure."""
+    h, w = p.shape[:2]
+    s = min(1.0, work / max(h, w))
+    small = cv2.resize(p, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA) if s < 1 else p
+    r = max(1, round(radius_frac * max(h, w) * s))
+    m = box(small, r)
+    a = (box(small * small, r) - m * m)
+    a = a / (a + eps)
+    b = m - a * m
+    a, b = box(a, r), box(b, r)
+    if s < 1:
+        a = cv2.resize(a, (w, h), interpolation=cv2.INTER_LINEAR)
+        b = cv2.resize(b, (w, h), interpolation=cv2.INTER_LINEAR)
+    return a * p + b
+
+
+OK_M1 = np.array([[0.616755738, 0.360198437, 0.023045825], [0.265133064, 0.635839364, 0.099027572],
+                  [0.100102653, 0.203906507, 0.695990839]], np.float32)
+OK_M2 = np.array([[0.210454255, 0.793617785, -0.004072047], [1.977998495, -2.428592205, 0.450593710],
+                  [0.025904037, 0.782771766, -0.808675766]], np.float32)
+
+
+def to_oklab(img):
+    return transform(np.cbrt(transform(img, OK_M1)), OK_M2)
+
+
+def from_oklab(lab):
+    lms = transform(lab, np.linalg.inv(OK_M2))
+    return transform(lms * lms * lms, np.linalg.inv(OK_M1))
+
+
+def apply_color_nr(img, amount, detail, smooth):
+    """Colour noise reduction: Oklab chroma smoothed by a guided filter that follows lightness edges."""
+    h, w = img.shape[:2]
+    lab = to_oklab(img)
+    # Chroma noise is low-frequency: filter it at <= 2000 px and bring it back up (lightness stays full size).
+    s = min(1.0, 2000 / max(h, w))
+    small = cv2.resize(lab, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA) if s < 1 else lab
+    L = np.ascontiguousarray(small[..., 0])
+    r = max(2, round(amount / 100 * 0.006 * max(h, w) * s))
+    eps = (1.0 - detail / 100) * 0.004 + 1e-5
+    ab = np.empty(small.shape[:2] + (2,), np.float32)
+    for i, c in enumerate((1, 2)):
+        ch = np.ascontiguousarray(small[..., c])
+        out = guided(L, ch, r, eps)
+        if smooth > 0:
+            out = out + (guided(L, out, r * 3, eps * 4) - out) * (smooth / 100 * 0.6)
+        ab[..., i] = out - ch  # the correction, so full-resolution chroma detail outside noise is kept
+    if s < 1:
+        ab = cv2.resize(ab, (w, h), interpolation=cv2.INTER_LINEAR)
+    lab[..., 1:] += ab
+    return from_oklab(lab)
+
+
+def apply_luma_detail(img, detail, contrast, scale):
+    """Luminance noise reduction Detail and Contrast: restore fine detail and local contrast after the
+    decoder's denoise (Detail 50 and Contrast 0 leave the image unchanged)."""
+    y = np.maximum(luma(img), 1e-6)
+    ly = np.log2(y)
+    gain = np.zeros_like(ly)
+    if detail != 50:
+        gain += (ly - cv2.GaussianBlur(ly, (0, 0), max(0.5, 0.8 * scale))) * ((detail - 50) / 50 * 0.6)
+    if contrast > 0:
+        gain += (ly - cv2.GaussianBlur(ly, (0, 0), max(1.0, 4.0 * scale))) * (contrast / 100 * 0.5)
+    return img * np.exp2(gain)[..., None]
+
+
+def apply_ca(img, red, blue):
+    """Lateral chromatic aberration: scale the red and blue planes about the centre (up to +-0.2 %)."""
+    if not red and not blue:
+        return img
+    h, w = img.shape[:2]
+    out = img.copy()
+    for c, amount in ((0, red), (2, blue)):
+        if amount:
+            s = 1 + amount / 100 * 0.002
+            m = np.float32([[s, 0, (1 - s) * w / 2], [0, s, (1 - s) * h / 2]])
+            out[..., c] = cv2.warpAffine(np.ascontiguousarray(img[..., c]), m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return out
+
+
+def apply_lens_vignette(img, amount, midpoint):
+    """Lens vignetting correction, relative to the full uncropped frame (positive brightens the corners)."""
+    if not amount:
+        return img
+    h, w = img.shape[:2]
+    ys = (np.arange(h, dtype=np.float32) + 0.5 - h / 2) / (h / 2)
+    xs = (np.arange(w, dtype=np.float32) + 0.5 - w / 2) / (w / 2)
+    r = np.sqrt(xs[None, :] ** 2 * (w * w) + ys[:, None] ** 2 * (h * h)) / math.hypot(w, h)
+    lo = 0.1 + midpoint / 100 * 0.6
+    t = np.clip((r - lo) / (1.05 - lo), 0.0, 1.0)
+    return img * np.exp2(amount / 100 * 1.5 * t * t * (3 - 2 * t))[..., None]
+
+
+def apply_transform(img, vertical, horizontal, aspect, scale, offset_x, offset_y):
+    """Perspective (keystone) correction as a camera rotation, then aspect, scale and offset."""
+    if not (vertical or horizontal or aspect or scale != 100 or offset_x or offset_y):
+        return img
+    h, w = img.shape[:2]
+    f = math.hypot(w, h)
+    K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1]], np.float64)
+    av, ah = math.radians(vertical / 100 * 20), math.radians(horizontal / 100 * 20)
+    rx = np.array([[1, 0, 0], [0, math.cos(av), -math.sin(av)], [0, math.sin(av), math.cos(av)]])
+    ry = np.array([[math.cos(ah), 0, math.sin(ah)], [0, 1, 0], [-math.sin(ah), 0, math.cos(ah)]])
+    H = K @ rx @ ry @ np.linalg.inv(K)
+    sx = scale / 100 * 2 ** (aspect / 100 * 0.5)
+    sy = scale / 100 * 2 ** (-aspect / 100 * 0.5)
+    S = np.array([[sx, 0, w / 2 * (1 - sx) + offset_x / 100 * w * 0.5],
+                  [0, sy, h / 2 * (1 - sy) + offset_y / 100 * h * 0.5], [0, 0, 1]])
+    M = S @ H
+    # Constrain to the frame: zoom just enough that no output pixel samples outside the photo.
+    edge = np.array([[0, 0, 1], [w / 2, 0, 1], [w, 0, 1], [w, h / 2, 1], [w, h, 1], [w / 2, h, 1], [0, h, 1], [0, h / 2, 1]], np.float64).T
+
+    def inside(z):
+        Z = np.array([[z, 0, w / 2 * (1 - z)], [0, z, h / 2 * (1 - z)], [0, 0, 1]])
+        q = np.linalg.inv(Z @ M) @ edge
+        q = q[:2] / q[2]
+        return (q[0] >= -0.5).all() and (q[0] <= w - 0.5).all() and (q[1] >= -0.5).all() and (q[1] <= h - 0.5).all()
+
+    lo, hi = 1.0, 4.0
+    if not inside(lo):
+        for _ in range(24):
+            mid = (lo + hi) / 2
+            lo, hi = (lo, mid) if inside(mid) else (mid, hi)
+        z = hi
+        M = np.array([[z, 0, w / 2 * (1 - z)], [0, z, h / 2 * (1 - z)], [0, 0, 1]]) @ M
+    return cv2.warpPerspective(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def haze_map(img):
+    """Dark-channel-prior haze transmission (He et al.) and airlight, solved at <= 384 px."""
+    h, w = img.shape[:2]
+    s = min(1.0, 384 / max(h, w))
+    small = np.maximum(cv2.resize(img, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA), 0.0)
+    white = max(float(np.percentile(small.max(axis=2), 99.5)), 1e-3)
+    n = small / white
+    k = 2 * max(1, round(0.015 * min(n.shape[:2]))) + 1
+    kernel = np.ones((k, k), np.uint8)
+    dark = cv2.erode(np.ascontiguousarray(n.min(axis=2)), kernel)
+    top = np.argsort(dark.ravel())[-max(1, dark.size // 1000):]
+    air = np.maximum(n.reshape(-1, 3)[top].mean(axis=0), 1e-3)
+    t = 1.0 - 0.95 * cv2.erode(np.ascontiguousarray((n / air).min(axis=2)), kernel)
+    t = guided(np.ascontiguousarray(luma(n)), t.astype(np.float32), 2 * k, 1e-3)
+    t = cv2.resize(np.clip(t, 0.05, 1.0).astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+    return t, [float(v) for v in air * white]
+
+
+def detail_parts(img):
+    """Resolution-independent structure of the base for the GPU: fine, medium and large detail in log2
+    luminance (Texture, Clarity, Midtone Detail, defringe) and the haze transmission map (Dehaze).
+    Returns the four H x W float32 layers and the scene airlight."""
+    h, w = img.shape[:2]
+    ly = np.log2(np.maximum(luma(img), 1e-6)).astype(np.float32)
+    fine = ly - cv2.GaussianBlur(ly, (0, 0), max(0.8, 0.0009 * max(h, w)))
+    mid = ly - fast_guided(ly, 0.012, 0.3)
+    large = ly - fast_guided(ly, 0.045, 0.5)
+    t, air = haze_map(img)
+    return [fine, mid, large, t.astype(np.float32)], air
+
+
+def detail_layers(img):
+    """detail_parts() as one H x W x 4 float32 array (the export path's aux input)."""
+    parts, air = detail_parts(img)
+    return np.dstack(parts).astype(np.float32), air
+
+
+_POOL = None
+
+
+def in_bands(fn, rows, bands=16):
+    """fn(a, b) over row bands [a, b) on a thread pool. NumPy releases the GIL while casting and copying, so
+    float16 conversions of a 24 MP base run ~7x faster than in one pass."""
+    global _POOL
+    if _POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        import os
+        _POOL = ThreadPoolExecutor(min(16, os.cpu_count() or 4), thread_name_prefix='octane-bands')
+    step = max(32, -(-rows // bands))
+    list(_POOL.map(lambda a: fn(a, min(rows, a + step)), range(0, rows, step)))
+    return _POOL
+
+
+def pack_base(img, layers):
+    """H x W x 8 float16 base for the GPU: linear Rec.2020 RGB, the four detail_parts() layers, 0."""
+    out = np.empty(img.shape[:2] + (8,), np.float16)
+
+    def band(a, b):
+        out[a:b, :, :3] = np.clip(img[a:b], -60000.0, 60000.0)
+        for i, layer in enumerate(layers):
+            out[a:b, :, 3 + i] = layer[a:b]
+        out[a:b, :, 7] = 0
+
+    in_bands(band, img.shape[0])
+    return out
+
+
+def resize_base(base, size):
+    """Area-downscale an H x W x 8 float16 base to `size` (w, h): float32 conversion in bands, the two 4-channel
+    halves resized in parallel (OpenCV has no float16 resize)."""
+    f = np.empty(base.shape, np.float32)
+    pool = in_bands(lambda a, b: f.__setitem__(slice(a, b), base[a:b]), base.shape[0])
+    halves = list(pool.map(lambda i: cv2.resize(np.ascontiguousarray(f[..., i:i + 4]), size, interpolation=cv2.INTER_AREA), (0, 4)))
+    del f
+    out = np.empty((size[1], size[0], 8), np.float16)
+
+    def band(a, b):
+        out[a:b, :, :4] = halves[0][a:b]
+        out[a:b, :, 4:] = halves[1][a:b]
+
+    in_bands(band, size[1])
+    return out
+
+
+def apply_distortion(img, distortion):
+    if not distortion:
+        return img
+    h, w = img.shape[:2]
+    s = distortion / 100 * 0.35
+    cx, cy, hx, hy = w / 2, h / 2, w / 2, h / 2
+    xs = (np.arange(w, dtype=np.float32) + 0.5 - cx) / hx
+    ys = (np.arange(h, dtype=np.float32) + 0.5 - cy) / hy
+    px, py = np.meshgrid(xs, ys)
+    r2 = (px * px + py * py) * 0.5
+    k = (1 + s * r2) / (1 + max(s, 0.0))
+    map_x = (cx + hx * px * k - 0.5).astype(np.float32)
+    map_y = (cy + hy * py * k - 0.5).astype(np.float32)
+    return cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def apply_rotation(img, degrees):
+    if abs(degrees) <= 0.0001:
+        return img
+    h, w = img.shape[:2]
+    a = -degrees * math.pi / 180
+    c, s = abs(math.cos(a)), abs(math.sin(a))
+    scale = max(c + h / w * s, c + w / h * s)
+    m = cv2.getRotationMatrix2D((w / 2, h / 2), -degrees, scale)
+    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def apply_crop(img, crop):
+    if not crop:
+        return img
+    x, y, cw, ch = crop
+    h, w = img.shape[:2]
+    x0, y0 = max(0, int(round(w * x))), max(0, int(round(h * y)))
+    x1, y1 = min(w, int(round(w * (x + cw)))), min(h, int(round(h * (y + ch))))
+    if x1 - x0 < 1 or y1 - y0 < 1:
+        raise EngineError('Invalid crop')
+    return np.ascontiguousarray(img[y0:y1, x0:x1])
+
+
+def resize_to(img, limit):
+    h, w = img.shape[:2]
+    scale = min(1.0, limit / max(w, h))
+    if scale >= 1.0:
+        return img
+    return cv2.resize(img, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
+
+
+_TIFF_TYPES = {1: ('B', 1), 2: ('s', 1), 3: ('H', 2), 4: ('I', 4), 5: ('R', 8), 7: ('B', 1), 8: ('h', 2), 9: ('i', 4), 10: ('r', 8), 11: ('f', 4), 12: ('d', 8)}
+
+
+def read_tiff_tags(path):
+    """Minimal TIFF/EXIF reader for IFD0 + Exif IFD of TIFF-structured RAWs (ARW, NEF, DNG, ORF, ...)."""
+    import struct
+    tags = {}
+    with open(path, 'rb') as f:
+        head = f.read(8)
+        if head[:2] not in (b'II', b'MM'):
+            return tags
+        e = '<' if head[:2] == b'II' else '>'
+        if struct.unpack(e + 'H', head[2:4])[0] != 42:
+            return tags
+
+        def read_ifd(offset, depth=0):
+            f.seek(offset)
+            raw_count = f.read(2)
+            if len(raw_count) < 2:
+                return
+            count = struct.unpack(e + 'H', raw_count)[0]
+            entries = f.read(12 * count)
+            for i in range(min(count, len(entries) // 12)):
+                tag, typ, n, val = struct.unpack(e + 'HHI4s', entries[i * 12:i * 12 + 12])
+                if typ not in _TIFF_TYPES or n > 4096:
+                    continue
+                code, size = _TIFF_TYPES[typ]
+                total = size * n
+                if total <= 4:
+                    data = val[:total]
+                else:
+                    pos = f.tell()
+                    f.seek(struct.unpack(e + 'I', val)[0])
+                    data = f.read(total)
+                    f.seek(pos)
+                if len(data) < total:
+                    continue
+                if code == 's':
+                    value = data.split(b'\x00')[0].decode('latin-1')
+                elif code in 'Rr':
+                    fmt = 'II' if code == 'R' else 'ii'
+                    vals = [struct.unpack(e + fmt, data[j * 8:j * 8 + 8]) for j in range(n)]
+                    vals = [a / b if b else 0.0 for a, b in vals]
+                    value = vals[0] if n == 1 else tuple(vals)
+                else:
+                    vals = struct.unpack(e + code * n, data)
+                    value = vals[0] if n == 1 else vals
+                tags.setdefault(tag, value)
+                if tag == 0x8769 and depth == 0 and isinstance(value, int):
+                    here = f.tell()
+                    read_ifd(value, 1)
+                    f.seek(here)
+
+        read_ifd(struct.unpack(e + 'I', head[4:8])[0])
+    return tags
+
+
+_DECODE_LUT = None
+
+
+def _srgb_lut():
+    global _DECODE_LUT
+    if _DECODE_LUT is None:
+        _DECODE_LUT = srgb_decode(np.arange(65536, dtype=np.float32) / 65535.0)
+    return _DECODE_LUT
+
+
+def read_base_srgb(path):
+    """Load a stored base layer as float32 sRGB-encoded RGB in [0, 1]."""
+    data = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_UNCHANGED)
+    if data is None:
+        raise EngineError('The AI base layer could not be read.')
+    if data.dtype != np.uint16:
+        data = data.astype(np.uint16) * 257
+    return np.ascontiguousarray(data[..., ::-1]).astype(np.float32) * (1.0 / 65535.0)
+
+
+def write_base(folder, srgb):
+    """Atomically store a base layer (float32 sRGB in [0,1] or uint16) plus a 3072 px proxy for fast previews."""
+    folder = Path(folder)
+    u16 = srgb if srgb.dtype == np.uint16 else (np.clip(srgb, 0, 1) * 65535 + 0.5).astype(np.uint16)
+    h, w = u16.shape[:2]
+    proxy = u16
+    if max(h, w) > PROXY_EDGE:
+        s = PROXY_EDGE / max(h, w)
+        proxy = cv2.resize(u16, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA)
+    for name, arr in ((AI_PROXY, proxy), (AI_BASE, u16)):
+        ok, buf = cv2.imencode('.png', np.ascontiguousarray(arr[..., ::-1]), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        if not ok:
+            raise EngineError('Could not store the AI result.')
+        tmp = folder / (name + '.tmp')
+        tmp.write_bytes(buf.tobytes())
+        tmp.replace(folder / name)
+    return w, h
+
+
+def clear_base(folder):
+    for name in (AI_BASE, AI_PROXY):
+        try:
+            (Path(folder) / name).unlink()
+        except FileNotFoundError:
+            pass
+
+
+# ---------------------------------------------------------------- engine
+class Engine:
+    def __init__(self, cache_mb=256):
+        self.cache = OrderedDict()
+        self.cache_bytes = 0
+        self.cache_limit = max(32, min(2048, cache_mb)) * 1024 * 1024
+        self.lock = threading.Lock()
+        self.full = None  # (key, full-resolution 8-channel base, metadata) for the zoomed editor, one photo at a time
+
+    # cache -------------------------------------------------------
+    def _cache_get(self, key):
+        with self.lock:
+            hit = self.cache.get(key)
+            if hit is not None:
+                self.cache.move_to_end(key)
+            return hit
+
+    def _cache_put(self, key, arr):
+        with self.lock:
+            self.cache[key] = arr
+            self.cache_bytes += arr.nbytes
+            while self.cache_bytes > self.cache_limit or len(self.cache) > 12:
+                _, old = self.cache.popitem(last=False)
+                self.cache_bytes -= old.nbytes
+
+    # metadata ----------------------------------------------------
+    @staticmethod
+    def _exif(path, raw=None):
+        """Camera/lens/exposure metadata: TIFF-based RAWs are walked directly, JPEGs use Pillow,
+        and other containers fall back to the embedded preview's EXIF (metadata only, never pixels)."""
+        tags = {}
+        try:
+            if Path(path).suffix.lower() in ('.jpg', '.jpeg', '.jpe'):
+                with Image.open(path) as im:
+                    ex = im.getexif()
+                    tags.update(dict(ex))
+                    tags.update(ex.get_ifd(0x8769))
+            else:
+                tags = read_tiff_tags(path)
+                if raw is not None and not tags.get(0x0110):
+                    thumb = raw.extract_thumb()
+                    if thumb.format == rawpy.ThumbFormat.JPEG:
+                        with Image.open(io.BytesIO(thumb.data)) as im:
+                            ex = im.getexif()
+                            tags.update(dict(ex))
+                            tags.update(ex.get_ifd(0x8769))
+        except Exception:
+            pass
+        text = lambda v: v.strip('\x00 ').strip() if isinstance(v, str) else ''
+        out = {'camera': text(tags.get(0x0110)) or None, 'lens': text(tags.get(0xA434)) or None}
+        for key, tag in (('focalLength', 0x920A), ('aperture', 0x829D), ('shutter', 0x829A), ('exposureBias', 0x9204)):
+            v = tags.get(tag)
+            if isinstance(v, (int, float)) or hasattr(v, '__float__'):
+                try:
+                    out[key] = round(float(v), 4)
+                except (TypeError, ValueError, ZeroDivisionError):
+                    pass
+        iso = tags.get(0x8827) or tags.get(0x8832)
+        if isinstance(iso, (tuple, list)):
+            iso = iso[0] if iso else None
+        if iso:
+            out['iso'] = int(iso)
+        return out
+
+    @staticmethod
+    def _tidy(meta):
+        for k in ('focalLength', 'aperture'):
+            if k in meta and float(meta[k]).is_integer():
+                meta[k] = int(meta[k])
+        return meta
+
+    def _raw_meta(self, path, raw):
+        sizes = raw.sizes
+        w, h = sizes.crop_width or sizes.width, sizes.crop_height or sizes.height
+        if sizes.flip in (5, 6):
+            w, h = h, w
+        exif = self._exif(path, raw)
+        meta = {'width': int(w), 'height': int(h), 'camera': exif.pop('camera', None) or 'Camera RAW',
+                'decoder': 'LibRaw ' + '.'.join(str(v) for v in rawpy.libraw_version),
+                'lensCorrectionSupported': False, 'lensCorrectionDefault': False, 'rawNoiseSupported': True,
+                'raw9Available': False, 'lens': exif.pop('lens', None) or 'Lens not recorded', 'format': 'RAW',
+                'workingSpace': WORKING_SPACE, 'colorProfile': 'LibRaw Adobe matrix (D65) to Rec.2020'}
+        meta.update(exif)
+        return self._tidy(meta)
+
+    # decoding ----------------------------------------------------
+    def _decode_raw(self, path, raw, r, limit, iso, highlights=True):
+        """White-balanced camera RGB (as-shot multipliers; _profile turns it into Rec.2020), highlights reconstructed
+        unless `highlights` is False (the ColorChecker builder needs the sensor's own clipping). Cached in camera
+        space, so changing the camera profile never re-decodes."""
+        sizes = raw.sizes
+        native_w, native_h = sizes.crop_width or sizes.width, sizes.crop_height or sizes.height
+        if native_w * native_h > MAX_PIXELS or native_w < 1:
+            raise EngineError('Unsupported RAW dimensions')
+        fraction = max(0.05, min(r.crop[2], r.crop[3]) if r.crop else 1.0)
+        decode_limit = min(10000, math.ceil(limit / fraction)) if limit > 0 else 0
+        strength = 0.0
+        if r.noiseMode == 'auto':
+            stops = max(0.0, math.log2(max(100.0, iso) / 100))
+            strength = min(1.0, max(0.10, 0.10 + stops * 0.16))
+        elif r.noise > 0:
+            strength = min(1.0, max(0.0, r.noise / 100))
+        try:
+            mtime = Path(path).stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        key = (str(path), mtime, decode_limit, round(strength, 3), round(r.hlRecon) if highlights else -1)
+        hit = self._cache_get(key)
+        if hit is not None:
+            return hit.astype(np.float32), True
+        half = decode_limit > 0 and decode_limit <= max(native_w, native_h) // 2
+        kwargs = dict(use_camera_wb=True, no_auto_bright=True, output_bps=16, gamma=(1, 1),
+                      output_color=rawpy.ColorSpace.raw, half_size=half,
+                      highlight_mode=rawpy.HighlightMode.Ignore, user_flip=None)
+        if not half:
+            kwargs['demosaic_algorithm'] = rawpy.DemosaicAlgorithm.DHT
+        if strength > 0:
+            kwargs['noise_thr'] = float(strength * 500)
+            kwargs['fbdd_noise_reduction'] = (rawpy.FBDDNoiseReductionMode.Full if strength > 0.55
+                                              else rawpy.FBDDNoiseReductionMode.Light)
+        try:
+            rgb16 = raw.postprocess(**kwargs)
+        except Exception as e:
+            raise EngineError('The RAW decoder could not decode this file. No JPEG fallback was used. (' + str(e) + ')')
+        # postprocess returns the full active area; trim the sensor's masked border.
+        div = 2 if half else 1
+        l, t = sizes.crop_left_margin // div, sizes.crop_top_margin // div
+        cw, ch = (sizes.crop_width or sizes.width) // div, (sizes.crop_height or sizes.height) // div
+        if sizes.flip in (5, 6):
+            l, t, cw, ch = t, l, ch, cw
+        if cw > 0 and ch > 0 and (cw, ch) != rgb16.shape[1::-1] and l + cw <= rgb16.shape[1] and t + ch <= rgb16.shape[0]:
+            rgb16 = rgb16[t:t + ch, l:l + cw]
+        img = rgb16.astype(np.float32) * (1.0 / 65535.0)
+        del rgb16
+        ceiling = channel_ceilings(raw)
+        seen = img.reshape(-1, 3).max(axis=0)
+        ceiling = np.where(seen > 0.9 * ceiling, np.minimum(ceiling, seen), ceiling).astype(np.float32)
+        if highlights:
+            img = reconstruct_highlights(img, ceiling, r.hlRecon)
+        if decode_limit:
+            img = resize_to(img, decode_limit)
+        # Full-resolution decodes are cached too (zooming in and exports re-use them; DHT takes seconds), as long
+        # as one takes at most a quarter of the cache.
+        if decode_limit or img.size * 2 <= self.cache_limit // 4:
+            self._cache_put(key, img.astype(np.float16))
+        return img, False
+
+    def _decode_jpeg(self, path, r, limit):
+        try:
+            im = Image.open(path)
+            if im.format != 'JPEG':
+                raise EngineError('This file is not a valid JPEG.')
+            w, h = im.size
+            if w < 1 or w * h > MAX_PIXELS:
+                raise EngineError('Unsupported JPEG dimensions')
+            exif = self._exif(path)
+            im = ImageOps.exif_transpose(im).convert('RGB')
+        except EngineError:
+            raise
+        except Exception:
+            raise EngineError('This file is not a valid JPEG.')
+        meta = {'width': im.size[0], 'height': im.size[1], 'camera': exif.pop('camera', None) or 'JPEG image',
+                'decoder': 'Pillow JPEG', 'format': 'JPEG', 'lensCorrectionSupported': False,
+                'lensCorrectionDefault': False, 'raw9Available': False, 'rawNoiseSupported': False,
+                'lens': exif.pop('lens', None) or 'Lens not recorded', 'workingSpace': WORKING_SPACE,
+                'colorProfile': 'sRGB (display-referred source)'}
+        meta.update(exif)
+        self._tidy(meta)
+        return im, meta
+
+    def _jpeg_to_linear(self, im, r, limit):
+        fraction = max(0.05, min(r.crop[2], r.crop[3]) if r.crop else 1.0)
+        size = min(max(im.size), math.ceil(limit / fraction)) if limit > 0 else max(im.size)
+        arr = np.asarray(im, dtype=np.uint8)
+        if size < max(im.size):
+            scale = size / max(im.size)
+            arr = cv2.resize(arr, (max(1, round(im.size[0] * scale)), max(1, round(im.size[1] * scale))), interpolation=cv2.INTER_AREA)
+        return srgb_decode(arr.astype(np.float32) / 255.0)
+
+    # AI base layer -------------------------------------------------
+    def _load_base(self, base, r, limit):
+        """Linear sRGB-primaries base layer in [0, 1] (the AI tools' storage format)."""
+        fraction = max(0.05, min(r.crop[2], r.crop[3]) if r.crop else 1.0)
+        decode_limit = min(10000, math.ceil(limit / fraction)) if limit > 0 else 0
+        proxy = base.with_name(AI_PROXY)
+        use_proxy = decode_limit > 0 and decode_limit <= PROXY_EDGE and proxy.is_file()
+        src = proxy if use_proxy else base
+        st = src.stat()
+        key = (str(src), st.st_mtime_ns, st.st_size, decode_limit)
+        if decode_limit:
+            hit = self._cache_get(key)
+            if hit is not None:
+                return hit.astype(np.float32), True
+        img = _srgb_lut()[(read_base_srgb(src) * 65535 + 0.5).astype(np.uint16)]
+        if decode_limit:
+            img = resize_to(img, decode_limit)
+            self._cache_put(key, img.astype(np.float16))
+        return np.ascontiguousarray(img, np.float32), False
+
+    @staticmethod
+    def _open_raw(path):
+        """Open a RAW with LibRaw, turning decoder failures into actionable messages (newer Sony bodies
+        need a LibRaw that knows them; corrupt/truncated files are reported separately)."""
+        version = '.'.join(str(v) for v in rawpy.libraw_version)
+        try:
+            return rawpy.imread(str(path))
+        except rawpy.LibRawFileUnsupportedError:
+            raise EngineError('LibRaw %s does not recognise this RAW. For a new camera model, update the decoder '
+                              '(pip install -U rawpy) and rebuild Octane.' % version)
+        except (rawpy.LibRawDataError, rawpy.LibRawIOError):
+            raise EngineError('This RAW file looks truncated or corrupt (e.g. an interrupted card copy).')
+        except Exception:
+            raise EngineError('This is not a camera RAW file, or its format is not supported by the installed decoder.')
+
+    def full_linear(self, path, camera_profile='auto'):
+        """Full-resolution, edit-free linear sRGB-primaries decode: the starting point for neural tools. RAWs go
+        through the photo's camera profile, which the AI layer then keeps."""
+        path = Path(path)
+        ext = path.suffix.lower().lstrip('.')
+        if ext in JPEG_EXT:
+            im, _ = self._decode_jpeg(path, Recipe(), 0)
+            return self._jpeg_to_linear(im, Recipe(), 0)
+        if ext not in RAW_EXT:
+            raise EngineError('Unsupported file type.')
+        raw = self._open_raw(path)
+        try:
+            img, _ = self._decode_raw(path, raw, Recipe(), 0, 400)
+            img = self._profile(img, raw, camera_profile, self._raw_meta(path, raw))
+        finally:
+            raw.close()
+        return np.maximum(transform(img, M2020_TO_709), 0.0)
+
+    @staticmethod
+    def _profile(img, raw, choice, meta):
+        """White-balanced camera RGB -> linear Rec.2020 through the photo's camera profile ('auto' = the body
+        default), interpolated by the shot's as-shot colour temperature. Notes the profile in `meta`."""
+        camera = meta.get('camera')
+        try:
+            cm = profiles.body_color_matrix(camera, raw.rgb_xyz_matrix)
+            profile = profiles.resolve(choice, camera) or profiles.standard_profile(camera, cm)
+        except profiles.ProfileError as e:
+            raise EngineError(str(e))
+        neutral = profiles.wb_neutral(raw.camera_whitebalance)
+        cct = profiles.neutral_cct(cm, neutral) if neutral is not None else 6504.0
+        img, weight = profiles.render(img, profile, cct)
+        meta.update(colorProfile=profiles.label(profile, cct, weight), cameraProfile=profile['id'], shotCCT=round(cct))
+        return img
+
+    def profile_info(self, path, choice):
+        """What the Camera profile tool shows for a RAW, from metadata only: body, as-shot colour temperature,
+        the built-in profile and the profile `choice` resolves to."""
+        raw = self._open_raw(path)
+        try:
+            meta = self._raw_meta(path, raw)
+            camera = meta.get('camera')
+            try:
+                cm = profiles.body_color_matrix(camera, raw.rgb_xyz_matrix)
+                standard = profiles.standard_profile(camera, cm)
+                profile = profiles.resolve(choice, camera) or standard
+            except profiles.ProfileError as e:
+                raise EngineError(str(e))
+            neutral = profiles.wb_neutral(raw.camera_whitebalance)
+        finally:
+            raw.close()
+        cct = profiles.neutral_cct(cm, neutral) if neutral is not None else 6504.0
+        _, _, weight = profiles.interpolate(profile, cct)
+        return {'camera': camera, 'shotCCT': round(cct), 'standard': profiles.summary(standard),
+                'resolved': profile['id'], 'label': profiles.label(profile, round(cct), weight)}
+
+    @staticmethod
+    def _geometry(img, r):
+        """Lens corrections and framing, shared by the base stage and the ColorChecker builder (so the builder
+        samples exactly the picture its grid was placed on)."""
+        img = apply_ca(img, r.caRed, r.caBlue)
+        img = apply_lens_vignette(img, r.lensVignette, r.lensVigMid)
+        img = apply_distortion(img, r.distortion)
+        img = apply_transform(img, r.tfVertical, r.tfHorizontal, r.tfAspect, r.tfScale, r.tfOffsetX, r.tfOffsetY)
+        img = apply_rotation(img, r.rotation)
+        return apply_crop(img, r.crop)
+
+    # Settings _geometry applies: baked into a new photo by bake_framing, then reset on that photo.
+    FRAMING_KEYS = ('crop', 'rotation', 'distortion', 'caRed', 'caBlue', 'lensVignette', 'lensVigMid',
+                    'tfVertical', 'tfHorizontal', 'tfAspect', 'tfScale', 'tfOffsetX', 'tfOffsetY')
+
+    def bake_framing(self, path, recipe, use_ai=True):
+        """A photo's lens corrections and framing (crop, straighten, perspective) applied at full resolution to its
+        base (its AI layer if it has one): sRGB-encoded float32 in [0, 1], the base layer of a new photo made from
+        the crop. Colour edits are not baked; they carry over as settings."""
+        path = Path(path)
+        r = Recipe(recipe)
+        base = path.parent / AI_BASE
+        if use_ai and base.is_file():
+            img = _srgb_lut()[(read_base_srgb(base) * 65535 + 0.5).astype(np.uint16)]
+        else:
+            img = self.full_linear(path, r.cameraProfile)
+        img = self._geometry(np.ascontiguousarray(img, np.float32), r)
+        return np.clip(srgb_encode(img), 0.0, 1.0)
+
+    def fit_chart(self, req):
+        """ColorChecker calibration from a RAW: camera-space decode (no highlight rebuild) with the photo's geometry,
+        then camera_profiles.fit_chart. req['corners'] are 4 (x, y) points normalised to the displayed photo."""
+        path = Path(req['input'])
+        if path.suffix.lower().lstrip('.') not in RAW_EXT:
+            raise EngineError('Profiles are built from a RAW of the chart; this photo is a JPEG.')
+        if (path.parent / AI_BASE).is_file():
+            raise EngineError('This photo has an AI layer. Revert AI edits before building a profile from it.')
+        r = Recipe(req.get('recipe'))
+        raw = self._open_raw(path)
+        try:
+            meta = self._raw_meta(path, raw)
+            img, _ = self._decode_raw(path, raw, r, 2400, meta.get('iso', 400), highlights=False)
+            ceiling = channel_ceilings(raw)
+            try:
+                cm = profiles.body_color_matrix(meta['camera'], raw.rgb_xyz_matrix)
+            except profiles.ProfileError as e:
+                raise EngineError(str(e))
+            neutral = profiles.wb_neutral(raw.camera_whitebalance)
+        finally:
+            raw.close()
+        seen = img.reshape(-1, 3).max(axis=0)
+        ceiling = np.where(seen > 0.9 * ceiling, np.minimum(ceiling, seen), ceiling)
+        img = self._geometry(img, r)
+        h, w = img.shape[:2]
+        corners = [(float(x) * w, float(y) * h) for x, y in req['corners']]
+        try:
+            fit = profiles.fit_chart(img, corners, ceiling, cm, neutral if neutral is not None else np.ones(3),
+                                     bool(req.get('hueSat', True)))
+        except profiles.ProfileError as e:
+            raise EngineError(str(e))
+        fit['corners'] = [[x / w, y / h] for x, y in fit['corners']]
+        fit['camera'] = meta['camera']
+        return fit
+
+    # pipeline ----------------------------------------------------
+    def analyze(self, img):
+        small = resize_to(img, 192)
+        y = luma(small).ravel()
+        y = np.sort(np.maximum(y[np.isfinite(y)], 0.0))
+        if y.size == 0:
+            return {'exposure': 0}
+        median = float(y[y.size // 2])
+        bright = float(y[min(y.size - 1, int(y.size * 0.985))])
+        mid_ev = math.log2(0.18 / max(0.004, median))
+        hi_ev = math.log2(0.96 / max(0.02, bright))
+        ev = max(-2.0, min(2.0, min(mid_ev, hi_ev + 0.20)))
+        return {'exposure': round(ev * 20) / 20, 'medianLuminance': median, 'highlightLuminance': bright,
+                'method': 'RAW luminance and highlight protection; EXIF exposure is context, not a brightness target.'}
+
+    def _base(self, path, r, limit, action):
+        """Base stage -> (scene-referred linear Rec.2020 float32, metadata, decode cache hit)."""
+        ext = path.suffix.lower().lstrip('.')
+        hit = False
+        ai_base = path.parent / AI_BASE
+        use_ai = ai_base.is_file()
+        decode_at = 384 if action == 'auto' else limit
+        if ext in JPEG_EXT:
+            im, result = self._decode_jpeg(path, r, limit)
+            if use_ai:
+                img, hit = self._load_base(ai_base, r, decode_at)
+            else:
+                img = self._jpeg_to_linear(im, r, decode_at)
+            raw_source = False
+        else:
+            if ext not in RAW_EXT:
+                raise EngineError('This is not a camera RAW file. Renamed raster files are not supported.')
+            raw = self._open_raw(path)
+            try:
+                result = self._raw_meta(path, raw)
+                if use_ai:
+                    img, hit = self._load_base(ai_base, r, decode_at)
+                else:
+                    img, hit = self._decode_raw(path, raw, r, decode_at, result.get('iso', 400))
+                    img = self._profile(img, raw, r.cameraProfile, result)
+            finally:
+                raw.close()
+            raw_source = not use_ai
+        if not raw_source:
+            # Display-range sources (JPEG, AI layer) are linear sRGB primaries here.
+            if action != 'auto' and (r.noise > 0 or r.noiseMode == 'auto'):
+                strength = r.noise
+                if r.noiseMode == 'auto':
+                    strength = min(65.0, max(15.0, 15 + math.log2(max(100.0, result.get('iso', 400)) / 400) * 12))
+                img = apply_noise_fallback(img, strength)
+            img = transform(img, M709_TO_2020)
+        if result.get('format') != 'JPEG':
+            img = img * np.float32(2.0 ** BASELINE_EV)
+        scale = img.shape[1] / max(1, result.get('width') or img.shape[1])  # decode size vs. full resolution
+        if action != 'auto':
+            if r.colorNR > 0:
+                img = apply_color_nr(img, r.colorNR, r.colorNRDetail, r.colorNRSmooth)
+            if (r.noise > 0 or r.noiseMode == 'auto') and (r.nrDetail != 50 or r.nrContrast > 0):
+                img = apply_luma_detail(img, r.nrDetail, r.nrContrast, scale)
+            # Sharpening runs on the GPU (develop.wgsl) so it is live in the editor.
+        img = self._geometry(img, r)
+        if limit > 0 and action != 'auto':
+            img = resize_to(img, limit)
+        return np.ascontiguousarray(img, np.float32), result, hit
+
+    @staticmethod
+    def _tag_space(path, space):
+        """Embed the output ICC profile (display_color.py, from the camera-profiles work). Display P3 pixels
+        without a P3 tag would be read as sRGB, so a P3 export fails rather than going out untagged."""
+        try:
+            from display_color import embed_profile
+        except ImportError:
+            if space == 'p3':
+                raise EngineError('Display P3 export needs display_color.py (ICC profile writer), which is missing.')
+            return
+        embed_profile(Path(path), space)
+
+    @staticmethod
+    def base_scale(img, result, r):
+        """Base pixels per full-resolution pixel, for sizing the GPU sharpening radius."""
+        return img.shape[1] / max(1.0, (result.get('width') or img.shape[1]) * (r.crop[2] if r.crop else 1.0))
+
+    def base(self, req):
+        """Base for the editor's GPU preview: float16 H x W x 8 (linear Rec.2020 RGB, then fine / medium /
+        large log-luminance detail and haze transmission), plus metadata including the scene airlight."""
+        import time
+        start = time.time()
+        path = Path(req['input'])
+        if not path.is_file():
+            raise EngineError('The original file is missing from the Octane library.')
+        if req.get('region'):
+            return self.base_region(path, Recipe(req.get('recipe')), req['region'], int(req.get('limit', 2048)), start)
+        img, result, hit = self._base(path, Recipe(req.get('recipe')), int(req.get('limit', 1600)), 'base')
+        parts, air = detail_parts(img)
+        out = pack_base(img, parts)
+        result.update(outputWidth=int(img.shape[1]), outputHeight=int(img.shape[0]), cacheHit=hit, airlight=air,
+                      baseScale=self.base_scale(img, result, Recipe(req.get('recipe'))),
+                      renderMS=int((time.time() - start) * 1000))
+        return out, result
+
+    # Sharpening runs on the GPU, so it never changes the base.
+    _GPU_ONLY = ('sharpness', 'sharpRadius', 'sharpDetail', 'sharpMasking')
+
+    @staticmethod
+    def _profiles_stamp():
+        """Changes when a camera profile or a body default is saved or deleted (they change the base pixels)."""
+        root = getattr(profiles.STORE, 'root', None)
+        if root is None:
+            return None
+        try:
+            return tuple(sorted((p.name, p.stat().st_mtime_ns) for p in Path(root).glob('*.json')))
+        except OSError:
+            return None
+
+    def _full_base(self, path, r):
+        """Full-resolution 8-channel base (the same layers as base()), kept for one photo and setting at a time
+        so zooming and panning only cut regions from it."""
+        try:
+            ai = (path.parent / AI_BASE).stat()
+            ai = (ai.st_mtime_ns, ai.st_size)
+        except OSError:
+            ai = None
+        settings = tuple(sorted((k, v) for k, v in vars(r).items() if k not in self._GPU_ONLY))
+        key = (str(path), path.stat().st_mtime_ns, ai, self._profiles_stamp(), settings)
+        with self.lock:
+            if self.full and self.full[0] == key:
+                return self.full[1], self.full[2], True
+            self.full = None  # free the previous one before building
+        img, result, hit = self._base(path, r, 0, 'base')
+        parts, air = detail_parts(img)
+        out = pack_base(img, parts)
+        result.update(airlight=air, baseScale=self.base_scale(img, result, r), decodeHit=hit)
+        del img, parts
+        if out.nbytes <= self.cache_limit // 2:
+            with self.lock:
+                self.full = (key, out, result)
+        return out, result, False
+
+    def base_region(self, path, r, region, limit, start):
+        """Part of the full-resolution base for the zoomed editor: `region` = [x0, y0, x1, y1] as fractions of
+        the framed photo, scaled down to at most `limit` px on the long edge, with a border of real neighbours
+        (`margin` px) so GPU sharpening matches across the edge. Returns the H x W x 8 float16 tile (margin
+        included) and where it sits in the photo."""
+        import time
+        full, meta, hit = self._full_base(path, r)
+        H, W = full.shape[:2]
+        x0, y0, x1, y1 = (float(v) for v in region)
+        X0, Y0 = max(0, math.floor(x0 * W)), max(0, math.floor(y0 * H))
+        X1, Y1 = min(W, math.ceil(x1 * W)), min(H, math.ceil(y1 * H))
+        if X1 - X0 < 8 or Y1 - Y0 < 8:
+            raise EngineError('Invalid preview region')
+        rw, rh = X1 - X0, Y1 - Y0
+        s = min(1.0, limit / max(rw, rh))
+
+        def cut(m):
+            a, b, c, d = max(0, Y0 - m), min(H, Y1 + m), max(0, X0 - m), min(W, X1 + m)
+            pad = ((a - (Y0 - m), Y1 + m - b), (c - (X0 - m), X1 + m - d), (0, 0))
+            part = full[a:b, c:d]
+            return np.pad(part, pad, mode='edge') if any(v for p in pad for v in p) else part
+
+        if s >= 1.0:
+            margin, tw, th = 8, rw, rh
+            tile = np.ascontiguousarray(cut(margin))
+        else:
+            mn = math.ceil(8 / s) + 1
+            tw, th = max(1, round(rw * s)), max(1, round(rh * s))
+            margin = round(mn * s)
+            tile = resize_base(cut(mn), (tw + 2 * margin, th + 2 * margin))
+        sx, sy = tw / rw, th / rh
+        info = {k: meta[k] for k in ('format', 'width', 'height', 'airlight') if k in meta}
+        info.update(tileWidth=tw, tileHeight=th, margin=margin, fullWidth=W * sx, fullHeight=H * sy,
+                    offset=(X0 * sx, Y0 * sy), rect=(X0 / W, Y0 / H, X1 / W, Y1 / H), sourceWidth=W, sourceHeight=H,
+                    baseScale=meta.get('baseScale', 1.0) * sx, cacheHit=hit, renderMS=int((time.time() - start) * 1000))
+        return tile, info
+
+    def process(self, req):
+        import time
+        start = time.time()
+        path = Path(req['input'])
+        if not path.is_file():
+            raise EngineError('The original file is missing from the Octane library.')
+        recipe = req.get('recipe') or {}
+        r = Recipe(recipe)
+        limit = int(req.get('limit', 1600))
+        action = req.get('action', 'render')
+        if action == 'inspect':
+            ext = path.suffix.lower().lstrip('.')
+            if ext in JPEG_EXT:
+                return self._decode_jpeg(path, r, limit)[1]
+            if ext not in RAW_EXT:
+                raise EngineError('This is not a camera RAW file. Renamed raster files are not supported.')
+            raw = self._open_raw(path)
+            try:
+                return self._raw_meta(path, raw)
+            finally:
+                raw.close()
+        img, result, hit = self._base(path, r, limit, action)
+        if action == 'auto':
+            result.update(self.analyze(img))
+            return result
+
+        out = req.get('output')
+        if not out:
+            raise EngineError('Missing output path')
+        out = Path(out)
+        sixteen = limit == 0 and action not in ('compactHEIF', 'jpeg')
+        space = req.get('space', 'srgb')
+        if space not in ('srgb', 'p3'):
+            raise EngineError('Unknown output colour space')
+        aux, air = detail_layers(img) if needs_detail(recipe) else (None, None)
+        try:
+            disp = GPU.develop(img, {**recipe, 'outputSpace': 1 if space == 'p3' else 0}, result.get('format'),
+                               dither=not sixteen, aux=aux, airlight=air, scale=self.base_scale(img, result, r))
+        except GpuError as e:
+            raise EngineError(str(e))
+        del img
+        if sixteen:
+            self._write(out, '.png', (disp * 65535.0 + 0.5).astype(np.uint16), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            disp8 = None
+        else:
+            disp8 = (disp * 255.0 + 0.5).astype(np.uint8)
+            if action == 'compactHEIF':
+                result['compressionQuality'] = self._write_heif(disp8, out)
+            elif action == 'jpeg':
+                self._write(out, '.jpg', disp8, [cv2.IMWRITE_JPEG_QUALITY, 94])
+            else:
+                self._write(out, '.png', disp8, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        if limit == 0 and action in ('render', 'compactHEIF'):
+            self._tag_space(out, space)
+        result['colorSpace'] = space
+        if action == 'preview' or limit == 1600:
+            if disp8 is None:
+                disp8 = (disp * 255.0 + 0.5).astype(np.uint8)
+            self._write(out.with_suffix('.thumb.jpg'), '.jpg', resize_to(disp8, 240), [cv2.IMWRITE_JPEG_QUALITY, 75])
+        result['outputWidth'] = int(disp.shape[1])
+        result['outputHeight'] = int(disp.shape[0])
+        result['cacheHit'] = hit
+        result['renderMS'] = int((time.time() - start) * 1000)
+        return result
+
+    @staticmethod
+    def _write(path, ext, arr, params):
+        ok, buf = cv2.imencode(ext, np.ascontiguousarray(arr[..., ::-1]), params)  # RGB -> BGR for OpenCV
+        if not ok:
+            raise EngineError('Could not encode the output image.')
+        Path(path).write_bytes(buf.tobytes())
+
+    @staticmethod
+    def _write_heif(candidate, out, target=3_000_000):
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+        best_q = None
+
+        def size_at(arr, q):
+            Image.fromarray(arr).save(out, format='HEIF', quality=int(round(q * 100)))
+            return out.stat().st_size
+
+        for _ in range(6):
+            too_large = None
+            for q in (0.90, 0.78, 0.66, 0.54, 0.42, 0.30):
+                if size_at(candidate, q) <= target:
+                    best_q = q
+                    if too_large is not None:
+                        lo, hi = q, too_large
+                        for _ in range(3):
+                            trial = (lo + hi) / 2
+                            if size_at(candidate, trial) <= target:
+                                best_q, lo = trial, trial
+                            else:
+                                hi = trial
+                        size_at(candidate, best_q)
+                    break
+                too_large = q
+            if best_q is not None:
+                return best_q
+            size = out.stat().st_size
+            scale = min(0.88, max(0.35, math.sqrt(target / max(size, 1)) * 0.92))
+            candidate = cv2.resize(candidate, (max(1, round(candidate.shape[1] * scale)), max(1, round(candidate.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+        raise EngineError('Could not meet the 3 MB target for this photo')
+
+
+def _worker():
+    """JSON-lines worker, kept for parity with `RawEngine --worker` (used by tests and the CLI)."""
+    import os
+    engine = Engine(int(os.environ.get('OCTANE_CACHE_MB', '256')))
+    for line in sys.stdin:
+        try:
+            print(json.dumps(engine.process(json.loads(line)), sort_keys=True), flush=True)
+        except Exception as e:
+            print(json.dumps({'error': str(e)}), flush=True)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 2 and sys.argv[1] == '--worker':
+        _worker()

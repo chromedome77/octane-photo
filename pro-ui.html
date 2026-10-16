@@ -1,0 +1,1182 @@
+<!-- Pro UI (Windows): a DaVinci Resolve Photo-page layout over the editor, with the Lightroom toolset.
+     Top bar (Media Pool / Effects / Photo Album, project title, Quick Export / Metadata / Inspector), Media Pool on
+     the left, viewer with header, tool bar and EXIF strip, Inspector on the right (RAW / Photo / Effects / File tabs
+     with Resolve-style sections: enable toggle, reset, labelled slider rows with value boxes), page bar at the bottom.
+     Existing controls are moved into the sections (their listeners stay attached); new tools are built here. -->
+<style id="proStyle">
+:root{--bg:#1c1c1c;--bar:#1f1f1f;--panel:#282828;--line:#151515;--sep:#3a3a3a;--text:#d4d4d4;--dim:#9c9c9c;--faint:#6f6f6f;
+  --accent:#e2453c;--tab:#e2453c;--sel:#e0773a;--knob:#8f8f8f;--track:#4a4a4a;--box:#1a1a1a;--box-line:#3c3c3c;--viewer:#1b1b1b;
+  --font-ui:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;--font-display:"Bahnschrift","Segoe UI",sans-serif;
+  --acrylic:rgba(36,36,38,.78);--acrylic-blur:blur(24px) saturate(140%)}
+body.pro{margin:0;height:100dvh;overflow:hidden;display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:12px/1.35 var(--font-ui);-webkit-font-smoothing:antialiased}
+body.pro button,body.pro input,body.pro select{font-family:var(--font-ui);font-size:12px}
+body.pro button{border-radius:4px;background:#333;color:var(--text);border:1px solid #3f3f3f;min-height:24px;padding:2px 10px;box-shadow:none}
+body.pro button:hover:not(:disabled){background:#3b3b3b}
+body.pro button:disabled{opacity:.4}
+body.pro button.primary{background:#3b3b3b;color:#fff}
+body.pro select{height:24px;padding:0 24px 0 8px;border-radius:4px;background:#1f1f1f url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23aaa' stroke-width='1.4'/%3E%3C/svg%3E") no-repeat right 8px center;border:1px solid var(--box-line);color:var(--text);appearance:none}
+body.pro :focus-visible{outline:1px solid var(--sel);outline-offset:1px}
+svg.ico{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;flex:none}
+
+/* Top bar */
+body.pro>header.topbar{flex:0 0 38px;height:38px;min-height:38px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 10px;background:var(--bar);border-bottom:1px solid var(--line);gap:12px;box-shadow:none}
+body.pro .brand,body.pro .mode-tabs,body.pro #scopesToggle{display:none!important}
+.tb-group{display:flex;align-items:center;gap:2px;min-width:0}
+.tb-group.right{justify-content:flex-end}
+.tb-btn{display:inline-flex!important;align-items:center;gap:6px;height:28px;min-height:28px!important;padding:0 9px!important;background:transparent!important;border:0!important;color:#bdbdbd!important;font-size:12px;white-space:nowrap}
+.tb-btn:hover:not(:disabled){color:#fff!important;background:#2a2a2a!important}
+.tb-btn[aria-pressed=true]{color:#fff!important}
+.tb-btn[aria-pressed=true] svg.ico{color:var(--sel)}
+.tb-sep{width:1px;height:18px;background:#333;margin:0 6px}
+.tb-title{font:600 13px var(--font-ui);color:#e6e6e6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:40vw}
+body.pro #aiBtn i{width:6px;height:6px}
+
+/* Main row */
+body.pro>main.layout{flex:1 1 auto;display:grid;grid-template-columns:var(--pool-w,262px) minmax(0,1fr) var(--insp-w,384px);grid-template-rows:minmax(0,1fr);gap:0;padding:0;min-height:0;height:auto}
+body.pro.no-pool>main.layout{--pool-w:0px}
+body.pro.no-insp>main.layout{--insp-w:0px}
+body.pro .library{display:none!important}
+.pool{grid-column:1;grid-row:1;display:flex;flex-direction:column;min-height:0;background:#232323;border-right:1px solid var(--line);overflow:hidden}
+body.pro.no-pool .pool{display:none}
+.pool-head{flex:0 0 32px;display:flex;align-items:center;gap:6px;padding:0 8px;border-bottom:1px solid var(--line);background:#262626;color:var(--dim)}
+.pool-head .pool-title{font-weight:600;color:#cfcfcf;margin-right:auto}
+.pool-head button{min-height:22px;padding:0 7px}
+.pool-body{flex:1 1 auto;min-height:0;overflow:auto;scrollbar-width:thin;scrollbar-color:#444 transparent}
+.pool-foot{flex:0 0 auto;border-top:1px solid var(--line);padding:6px 8px;color:var(--faint);font-size:11px;display:flex;flex-direction:column;gap:6px}
+.pool-foot .row-f{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+.pool-foot button{min-height:22px;padding:0 7px;font-size:11px}
+body.pro .pool-foot strong{color:#bbb;font-weight:500}
+.pool-bin{padding:6px 10px 2px;color:var(--dim);font-size:11px}
+body.pro #gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(var(--thumb,108px),1fr));gap:10px 8px;padding:8px 10px 12px;height:auto;min-height:0;background:transparent;overflow:visible}
+body.pro .thumb-card{position:relative;border:0;background:transparent;border-radius:0;box-shadow:none;overflow:visible;outline:0}
+body.pro .thumb-card button{display:block;width:100%;padding:0;border:0;background:transparent!important;min-height:0}
+body.pro .thumb-card img{display:block;width:100%;aspect-ratio:3/2;height:auto;object-fit:contain;background:#141414;border:2px solid transparent;border-radius:2px}
+body.pro .thumb-card.current img{border-color:var(--sel)}
+body.pro .thumb-card.gallery-selected:not(.current) img{border-color:#9a5b2f}
+body.pro .thumb-name{display:block;padding:4px 2px 0;font-size:10.5px;color:#a9a9a9;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.pro .thumb-card input{display:none}
+body.pro .gallery-empty{grid-column:1/-1;color:var(--faint);font-size:11px;padding:10px}
+.looks-lib{display:grid;grid-template-columns:1fr 1fr;gap:10px 8px;padding:8px 10px 12px}
+.looks-lib[hidden]{display:none}
+.look-tile{display:flex!important;flex-direction:column;gap:4px;padding:0!important;border:0!important;background:transparent!important;text-align:center;font-size:10.5px;color:#a9a9a9;min-height:0!important}
+.look-tile img,.look-tile .look-blank{display:block;width:100%;aspect-ratio:3/2;object-fit:cover;background:#141414;border:2px solid transparent;border-radius:2px}
+.look-tile[aria-pressed=true] img{border-color:var(--sel)}
+
+/* Viewer */
+body.pro .workspace{grid-column:2;grid-row:1;display:flex;flex-direction:column;min-height:0;height:100%;overflow:hidden;background:var(--viewer);border:0;border-radius:0}
+body.pro .toolbar{flex:0 0 32px;height:32px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 8px;background:#242424;border:0;border-bottom:1px solid var(--line)}
+body.pro .toolbar .zoom-controls{display:flex;align-items:center;gap:2px;justify-self:start}
+body.pro .toolbar .zoom-controls button{min-height:22px;height:22px;padding:0 7px;font-size:11px;background:transparent;border-color:transparent;color:#bbb}
+body.pro .toolbar .zoom-controls button:hover:not(:disabled){background:#333}
+body.pro #zoomValue{min-width:44px;text-align:center;font-size:12px;color:#ddd}
+body.pro .filename{font:500 12px var(--font-ui);color:#e2e2e2;letter-spacing:0;justify-self:center}
+body.pro .view-tools{display:flex;gap:4px;align-items:center;justify-self:end}
+body.pro .view-tools button{min-height:22px;height:22px;padding:0 8px;font-size:11px}
+body.pro #renderTiming{font:11px var(--font-ui);color:var(--faint);font-variant-numeric:tabular-nums;margin-right:6px}
+body.pro .stage{flex:1 1 auto;display:flex;flex-direction:column;min-height:0;padding:10px;background:transparent}
+body.pro .stage-head,body.pro .stage-foot{display:none}
+body.pro .photo-viewport{flex:1 1 0;height:auto;min-height:0}
+body.pro #empty{background:#1b1b1bf0;border-radius:0}
+body.pro #empty strong{color:#eee;font-family:var(--font-ui);font-weight:600;letter-spacing:.5px;font-size:22px}
+body.pro #empty p,body.pro #empty small{color:var(--dim)}
+body.pro .bottom-bar,body.pro .gallery-tools{display:none}
+.viewer-tools{flex:0 0 36px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 10px;border-top:1px solid #222;background:#1e1e1e}
+.viewer-tools .left,.viewer-tools .right{display:flex;align-items:center;gap:2px}
+.viewer-tools .right{justify-content:flex-end}
+.viewer-tools .mid{display:flex;align-items:center;gap:8px}
+.vt-icon{display:inline-grid!important;place-items:center;width:28px;height:26px;min-height:26px!important;padding:0!important;background:transparent!important;border:0!important;color:#aaa!important}
+.vt-icon:hover:not(:disabled){color:#fff!important;background:#2c2c2c!important}
+.vt-icon[aria-pressed=true]{color:var(--sel)!important}
+.auto-balance{display:inline-flex!important;align-items:center;gap:7px;height:24px;min-height:24px!important;padding:0 14px!important;border-radius:12px!important;background:#262626!important;border:1px solid #444!important;color:#ccc!important}
+.auto-balance i{width:7px;height:7px;border-radius:50%;background:var(--accent);display:inline-block}
+.viewer-tools select{min-width:170px}
+.infobar{flex:0 0 26px;display:flex;align-items:center;gap:18px;padding:0 12px;background:#202020;border-top:1px solid var(--line);color:#b5b5b5;font-size:11px;white-space:nowrap;overflow:hidden}
+.infobar .meta{display:flex;gap:16px}
+.infobar .meta b{font-weight:400;color:#dcdcdc}
+body.pro .infobar #status{margin-left:auto;color:var(--faint);overflow:hidden;text-overflow:ellipsis}
+body.pro .infobar #dimensions{color:var(--faint)}
+
+/* Inspector */
+body.pro .inspector{grid-column:3;grid-row:1;display:flex;flex-direction:column;background:var(--panel);padding:0;overflow:hidden;min-height:0;height:100%;border-left:1px solid var(--line);position:static;max-height:none}
+body.pro.no-insp .inspector{display:none}
+body.pro .inspector>:not(.insp){display:none!important}
+.insp{display:flex;flex-direction:column;min-height:0;height:100%}
+.insp-title{flex:0 0 28px;display:flex;align-items:center;padding:0 12px;background:#262626;border-bottom:1px solid var(--line);color:#cfcfcf;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.insp-tabs{flex:0 0 46px;display:grid;grid-template-columns:repeat(4,1fr);background:#262626;border-bottom:1px solid var(--line)}
+.insp-tabs button{display:flex!important;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:0!important;padding:4px 0 2px!important;border:0!important;border-bottom:2px solid transparent!important;border-radius:0!important;background:transparent!important;color:#9a9a9a!important;font-size:11px}
+.insp-tabs button svg.ico{width:18px;height:18px}
+.insp-tabs button[aria-selected=true]{color:#f0f0f0!important;border-bottom-color:var(--tab)!important}
+.insp-scroll{flex:1 1 auto;overflow-y:auto;overflow-x:hidden;min-height:0;scrollbar-width:thin;scrollbar-color:#4a4a4a transparent}
+/* Export drawer: photo picker for the filmstrip exports */
+body.pro .film-picker{margin:2px 0 12px}
+body.pro .film-picker-head{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px}
+body.pro .film-picker-head strong{font-weight:500;color:#e4e4e4}
+body.pro #filmPickCount{margin-right:auto;color:var(--faint)}
+body.pro .film-picker-head button{height:24px;min-height:24px;padding:0 10px;font-size:11px}
+body.pro .film-pick-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(66px,1fr));gap:6px;max-height:168px;overflow:auto;padding:2px;scrollbar-width:thin}
+body.pro .film-pick{position:relative;display:block;aspect-ratio:3/2;min-height:0;height:auto;padding:0;border:1px solid #3a3a3a;border-radius:3px;background:#111;overflow:hidden;cursor:pointer}
+body.pro .film-pick img{display:block;width:100%;height:100%;object-fit:cover;opacity:.32;filter:grayscale(.7);transition:opacity .12s}
+body.pro .film-pick[aria-pressed=true]{border-color:var(--accent)}
+body.pro .film-pick[aria-pressed=true] img{opacity:1;filter:none}
+body.pro .film-pick::after{content:'';position:absolute;top:4px;right:4px;width:11px;height:11px;border-radius:50%;border:1.5px solid #ddd;background:#0009}
+body.pro .film-pick[aria-pressed=true]::after{border-color:var(--accent);background:var(--accent)}
+/* Section search (Ctrl+F): filters the Inspector across all tabs */
+.insp-search{flex:0 0 34px;display:flex;align-items:center;gap:7px;padding:0 8px 0 11px;background:#262626;border-bottom:1px solid var(--line)}
+.insp-search>svg.ico{flex:none;width:14px;height:14px;color:#8a8a8a}
+body.pro .insp-search input{flex:1 1 auto;min-width:0;height:24px;min-height:24px;margin:0;padding:0 8px;border:1px solid #3a3a3a;border-radius:3px;background:#1c1c1c;color:#e4e4e4;font:inherit;font-size:12px;box-shadow:none}
+body.pro .insp-search input:focus{outline:none;border-color:var(--sel)}
+body.pro .insp-search input::placeholder{color:#777}
+.insp-search input::-webkit-search-cancel-button{-webkit-appearance:none;display:none}
+.insp-search-count{flex:none;min-width:14px;color:var(--faint);font-size:11px;text-align:right}
+body.pro .insp-search-clear{flex:none;display:inline-grid;place-items:center;width:20px;height:20px;min-height:20px;padding:0;border:0;border-radius:3px;background:transparent;color:#9a9a9a;font-size:12px;line-height:1}
+body.pro .insp-search-clear:hover{background:#333;color:#fff}
+.insp-search-clear[hidden]{display:none!important}
+.insp-search-empty{margin:12px;color:var(--faint);font-size:12px}
+.sec-tab{display:none;flex:none;padding:1px 5px;border:1px solid #444;border-radius:3px;color:#9a9a9a;font-size:10px;line-height:13px;text-transform:uppercase;letter-spacing:.04em}
+.insp.searching .sec-tab{display:inline-block}
+.insp.searching .sec.search-miss{display:none}
+.insp.searching .hit:not(button){color:var(--accent)!important}
+.insp.searching button.hit{box-shadow:inset 0 0 0 1px var(--accent)}
+.tab-body[hidden]{display:none}
+.sec{border-bottom:1px solid var(--line);background:var(--panel)}
+.sec[hidden]{display:none}
+.sec-head{display:flex;align-items:center;gap:9px;height:32px;padding:0 10px 0 12px;background:var(--panel);border-top:1px solid #333;user-select:none}
+.sec-title{font-size:12.5px;color:#e4e4e4;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sec-head{cursor:pointer}
+.sec-head:hover{background:#2d2d2d}
+.sec-head:focus-visible{outline:1px solid var(--sel);outline-offset:-1px}
+.chev{flex:none;width:8px;height:8px;margin-right:-2px;border-right:1.5px solid #9a9a9a;border-bottom:1.5px solid #9a9a9a;transform:rotate(45deg) translate(-2px,-2px);transition:transform .12s}
+.sec.collapsed>.sec-head .chev{transform:rotate(-45deg) translate(-1px,-1px)}
+.sec.collapsed .sec-body,.sec.collapsed>canvas,.sec.collapsed>.scope-opts,.sec.collapsed>.readout{display:none}
+.sec-body{padding:6px 10px 10px}
+.toggle{position:relative;flex:none;width:26px;height:14px;padding:0!important;min-height:0!important;border-radius:7px!important;background:#1a1a1a!important;border:1px solid #444!important}
+.toggle::after{content:'';position:absolute;top:2px;left:2px;width:8px;height:8px;border-radius:50%;background:#666;transition:left .12s}
+.toggle[aria-checked=true]::after{left:14px;background:var(--accent)}
+.reset-btn{display:inline-grid!important;place-items:center;width:20px;height:20px;min-height:20px!important;padding:0!important;border:0!important;background:transparent!important;color:#8a8a8a!important;flex:none}
+.reset-btn:hover:not(:disabled){color:#fff!important}
+.reset-btn svg.ico{width:15px;height:15px}
+.sec-extra{display:flex;gap:6px;align-items:center}
+.sec-extra button{min-height:20px;height:20px;padding:0 8px;font-size:11px}
+.sec.off .sec-body{opacity:.45;pointer-events:none}
+.row{display:grid;grid-template-columns:38% minmax(0,1fr) 62px 20px;align-items:center;column-gap:8px;min-height:28px}
+.row-label{text-align:right;color:#b9b9b9;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:16px;margin:0;background:transparent;cursor:pointer}
+.row input[type=range]::-webkit-slider-runnable-track{height:2px;background:var(--track);border-radius:1px}
+.row input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:11px;height:11px;min-width:11px;min-height:11px;margin-top:-4.5px;border-radius:50%;background:var(--knob);border:0;box-shadow:0 0 0 1px #00000060}
+.row input[type=range]:hover::-webkit-slider-thumb{background:#b3b3b3}
+.row input[type=range]:disabled{opacity:.5}
+.row input[type=range].hue-track::-webkit-slider-runnable-track{height:4px;background:linear-gradient(to right,#ff2a2a,#ffd02a 16.6%,#3ddc4a 33.3%,#2ad7ff 50%,#3a4dff 66.6%,#d23aff 83.3%,#ff2a2a)}
+.row input[type=range].hue-track::-webkit-slider-thumb{margin-top:-3.5px}
+.row .vbox{width:62px;height:22px;box-sizing:border-box;padding:0 4px;border-radius:3px;background:var(--box);border:1px solid var(--box-line);color:#dedede;font:12px var(--font-ui);text-align:center;font-variant-numeric:tabular-nums;cursor:ew-resize}
+.row .vbox:focus{cursor:text;border-color:#666;outline:0}
+.row .vbox:disabled{opacity:.5}
+.row.wide{grid-template-columns:38% minmax(0,1fr) 20px}
+.row.wide select{width:100%}
+.row.check{grid-template-columns:38% minmax(0,1fr) 20px}
+.row.check label{display:flex;align-items:center;gap:7px;color:#cfcfcf}
+.row.wide.ratio-row{grid-template-columns:38% minmax(0,1fr) 24px}
+body.pro .ratio-flip{display:inline-grid;place-items:center;width:24px;height:24px;min-height:24px;padding:0;border:1px solid #3a3a3a;border-radius:3px;background:#1f1f1f;color:#cfcfcf;font-size:13px;line-height:1}
+body.pro .ratio-flip:hover{color:#fff;border-color:#5a5a5a}
+body.pro #cropActions select.crop-ratio-select{flex:0 1 200px;min-width:130px;width:auto;height:30px!important;min-height:30px!important;max-height:30px;line-height:28px!important;margin:0}
+body.pro #cropActions .ratio-flip{width:30px;min-width:30px;padding:0}
+body.pro #cropActions .crop-keep{display:inline-flex;align-items:center;gap:6px;padding:0 4px;color:#cfcfcf;font-size:12px;white-space:nowrap;cursor:pointer}
+body.pro #cropActions .crop-keep input{appearance:auto;-webkit-appearance:checkbox;width:13px;height:13px;margin:0;accent-color:#bbb;border:0;background:none;box-shadow:none;transform:none}
+body.pro #cropActions .crop-keep input::after{display:none}
+body.pro .row.check input[type=checkbox],body.pro .scope-opts input[type=checkbox]{appearance:auto;-webkit-appearance:checkbox;width:13px;height:13px;margin:0;accent-color:#bbb;border:0;background:none;box-shadow:none;transform:none}
+body.pro .row.check input[type=checkbox]::after,body.pro .scope-opts input[type=checkbox]::after{display:none}
+.div{height:1px;background:var(--sep);margin:8px -10px}
+.sub{color:var(--dim);font-size:11px;margin:10px 0 4px;padding-left:2px}
+.center-row{display:flex;justify-content:center;padding:6px 0 8px}
+.note{color:var(--faint);font-size:11px;line-height:1.45;margin:6px 2px}
+.btn-row{display:flex;gap:6px;justify-content:center;flex-wrap:wrap;padding:4px 0 6px}
+.btn-row button{min-height:22px;height:22px;padding:0 10px;font-size:11px;display:inline-flex;align-items:center;gap:4px}
+.btn-row button[aria-pressed=true]{border-color:var(--sel);color:#fff}
+body.pro .insp .lens-check{display:none}
+body.pro .insp #lensInfo,body.pro .insp #lensNote,body.pro .insp #noiseNote,body.pro .insp #autoNote{font-size:11px;color:var(--faint);line-height:1.45;margin:4px 2px 6px}
+body.pro .insp dl#exifInfo{display:grid;grid-template-columns:auto 1fr;gap:5px 14px;margin:2px;font-size:11.5px}
+body.pro .insp dl#exifInfo dt{color:var(--faint);text-align:right}
+body.pro .insp dl#exifInfo dd{margin:0;color:#d4d4d4;overflow-wrap:anywhere}
+body.pro .insp #fileInfo div{margin:3px 0}
+body.pro .insp #fileInfo b{color:#bbb;font-weight:500}
+body.pro .insp .performance-panel{margin:0;border:0;background:transparent;color:#cfcfcf}
+body.pro .insp #aiTools .ai-tool>summary::before{color:var(--sel)}
+body.pro .insp .frame-controls{margin:0;padding:0;border:0}
+body.pro .insp .frame-controls>summary{display:none}
+body.pro .insp .frame-options button{background:#2f2f2f;border:1px solid #444;color:#ddd}
+body.pro .insp .frame-options button[aria-pressed=true]{border-color:var(--sel)}
+
+/* Scopes (Resolve style: stacked RGB lanes, 0-1023 scale) */
+.scope-select{height:22px!important;font-size:12px!important;background-color:transparent!important;border-color:transparent!important;color:#ddd!important;padding-right:20px!important}
+#scopeCanvas{display:block;width:calc(100% - 20px);margin:2px 10px 6px;aspect-ratio:2/1;height:auto;background:#111;border:1px solid #333}
+.scope-opts{display:flex;align-items:center;gap:12px;padding:0 10px 6px;color:var(--dim);font-size:11px}
+.scope-opts label{display:flex;align-items:center;gap:5px}
+.scope-opts select{height:20px;font-size:11px}
+.readout{padding:0 10px 8px;font:11px/1.5 var(--font-ui);color:var(--faint);font-variant-numeric:tabular-nums;min-height:32px}
+.readout b{color:#cfcfcf;font-weight:500}
+.readout .warn{color:#f08ad8}
+
+/* Curves, colour bands, wheels */
+.curve-head{display:flex;align-items:center;justify-content:space-between;margin:2px 0 6px}
+.chan{display:inline-flex;gap:2px}
+.chan button{width:28px;min-height:20px!important;height:20px;padding:0!important;font-size:11px;background:#232323;border-color:#3a3a3a}
+.chan button.active{background:#3a3a3a;color:#fff}
+.chan button[data-k=curveR].active{color:#ff6d6d}.chan button[data-k=curveG].active{color:#6dff82}.chan button[data-k=curveB].active{color:#6d9cff}
+.curve-svg{display:block;width:100%;aspect-ratio:1;background:#161616;border:1px solid #333;touch-action:none;cursor:crosshair}
+.curve-svg .grid{fill:none;stroke:#2c2c2c}
+.curve-svg .hist{fill:#ffffff14;stroke:none}
+.curve-svg .ident{stroke:#3a3a3a;stroke-dasharray:3 3;fill:none}
+.curve-svg .line{fill:none;stroke:#e6e6e6;stroke-width:1.6}
+.curve-svg[data-k=curveR] .line{stroke:#ff6d6d}.curve-svg[data-k=curveG] .line{stroke:#6dff82}.curve-svg[data-k=curveB] .line{stroke:#6d9cff}
+.curve-svg .pt{fill:#1b1b1b;stroke:#f0f0f0;stroke-width:1.5;cursor:grab}
+.curve-svg .pt.sel{fill:var(--sel)}
+.band-chips{display:flex;justify-content:space-between;margin:4px 6px 8px}
+.band-chips button{width:24px;height:24px;min-height:24px!important;padding:0!important;border-radius:50%!important;border:2px solid transparent!important;background:var(--chip)!important;position:relative}
+.band-chips button[aria-pressed=true]{border-color:#fff!important}
+.band-chips button.edited::after{content:'';position:absolute;right:-3px;top:-3px;width:6px;height:6px;border-radius:50%;background:var(--sel)}
+.wheels{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:6px 0}
+.wheels.single{grid-template-columns:1fr;justify-items:center}
+.wheel-box{display:flex;flex-direction:column;align-items:center;gap:4px;font-size:11px;color:var(--dim)}
+.wheel{position:relative;width:92px;height:92px;border-radius:50%;cursor:crosshair;touch-action:none;
+  background:radial-gradient(circle,#777 0,#77777700 70%),conic-gradient(from 0deg,hsl(90 70% 45%),hsl(60 70% 45%) 30deg,hsl(30 70% 45%) 60deg,hsl(0 70% 45%) 90deg,hsl(330 70% 45%) 120deg,hsl(300 70% 45%) 150deg,hsl(270 70% 45%) 180deg,hsl(240 70% 45%) 210deg,hsl(210 70% 45%) 240deg,hsl(180 70% 45%) 270deg,hsl(150 70% 45%) 300deg,hsl(120 70% 45%) 330deg,hsl(90 70% 45%) 360deg);box-shadow:inset 0 0 0 1px #000a}
+.wheel-puck{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;border:2px solid #fff;box-shadow:0 1px 3px #000c;pointer-events:none}
+.wheel-box output{display:block;font-variant-numeric:tabular-nums;color:#cfcfcf}
+.picker[aria-pressed=true]{border-color:var(--sel)!important;color:#fff}
+
+/* Bottom page bar */
+body.pro>footer{flex:0 0 44px;height:44px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:0 14px;background:#191919;border-top:1px solid #111;color:#aaa;font-size:11px}
+.page-brand{display:flex;align-items:center;gap:8px;color:#d6d6d6}
+.page-brand svg.ico{width:20px;height:20px;stroke:none}
+.page-brand b{font:600 13px var(--font-display);font-variation-settings:'wght' 600,'wdth' 92;letter-spacing:.2px}
+.page-brand small{color:#777;font-size:11px}
+.pages{display:flex;gap:6px}
+.pages button{display:inline-flex!important;flex-direction:column;align-items:center;gap:2px;width:64px;min-height:0!important;height:38px;padding:4px 0 0!important;border:0!important;border-bottom:2px solid transparent!important;border-radius:0!important;background:transparent!important;color:#8d8d8d!important;font-size:10px}
+.pages button svg.ico{width:19px;height:19px}
+.pages button[aria-current=true]{color:#f0f0f0!important;border-bottom-color:var(--tab)!important}
+.pages button:hover{color:#ddd!important}
+.page-right{display:flex;justify-content:flex-end;gap:2px}
+
+/* Sizing guards: the editor's older stylesheet inflates controls; Resolve uses compact 22-24 px controls, 3 px corners */
+html:has(body.pro){height:100%;overflow:hidden}
+body.pro{height:100%}
+body.pro>main.layout{flex:1 1 0!important;min-height:0!important;height:auto!important}
+body.pro>header.topbar,body.pro>footer{flex:none!important}
+body.pro select{height:24px!important;min-height:24px!important;max-height:24px;padding-top:0!important;padding-bottom:0!important;line-height:22px!important;border-radius:3px!important;font-size:12px!important}
+body.pro .drawer select{height:28px!important;min-height:28px!important;max-height:28px;line-height:26px!important}
+body.pro button{border-radius:3px}
+body.pro .auto-balance{white-space:nowrap;border-radius:3px!important;padding:0 12px!important}
+body.pro .row .vbox{border-radius:2px}
+body.pro .pages button{width:auto;min-width:64px;padding:4px 10px 0!important;white-space:nowrap}
+body.pro .tb-btn,body.pro .btn-row button,body.pro .sec-extra button,body.pro .pool-foot button{white-space:nowrap}
+body.pro .palette-box{border-radius:6px}
+body.pro .thumb-card img,body.pro .look-tile img,body.pro .look-tile .look-blank{border-radius:0}
+body.pro .insp #aiTools button{min-height:22px!important;height:22px;padding:0 9px!important;font-size:11px;white-space:nowrap;border-radius:3px}
+/* AI rows: selects take the free width (never narrower than their text + arrow), buttons keep their size */
+body.pro .insp #aiTools .ai-row{flex-wrap:nowrap;gap:6px;margin:4px 0 2px}
+body.pro .insp #aiTools .ai-row select{flex:1 1 auto;min-width:72px;max-width:none;width:auto;text-overflow:ellipsis}
+body.pro .insp #aiTools .ai-row button{flex:none}
+body.pro .insp #aiTools .control .control-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body.pro .insp #aiTools .control{display:grid!important;grid-template-columns:38% minmax(0,1fr) 46px;grid-template-rows:auto;align-items:center;column-gap:8px;min-height:28px;margin:0!important;padding:2px 0}
+body.pro .insp #aiTools .control .control-head{display:contents}
+body.pro .insp #aiTools .control .control-name{grid-column:1;grid-row:1;text-align:right;white-space:normal;overflow:visible;line-height:1.25;font-size:12px;color:#b9b9b9}
+body.pro .insp #aiTools .control output{grid-column:3;grid-row:1;display:block;padding:2px 4px;border-radius:2px;background:var(--box);border:1px solid var(--box-line);font-size:11.5px;text-align:center}
+body.pro .insp #aiTools .control input[type=range]{grid-column:2;grid-row:1;-webkit-appearance:none;appearance:none;height:16px;background:transparent}
+body.pro .insp #aiTools .control input[type=range]::-webkit-slider-runnable-track{height:2px;background:var(--track)}
+body.pro .insp #aiTools .control input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:11px;height:11px;min-width:11px;min-height:11px;margin-top:-4.5px;border-radius:50%;background:var(--knob);border:0;box-shadow:none}
+
+/* Alignment: no inherited margins on bar and inspector controls; one 26 px line in the viewer bar */
+body.pro .viewer-tools select,body.pro .viewer-tools button,body.pro .insp select,body.pro .scope-opts select,body.pro .toolbar button,body.pro header select{margin:0!important;vertical-align:middle}
+body.pro .viewer-tools .mid{height:26px;gap:8px}
+body.pro .viewer-tools .auto-balance,body.pro .viewer-tools select{height:26px!important;min-height:26px!important;max-height:26px;box-sizing:border-box}
+body.pro .viewer-tools select{line-height:24px!important}
+body.pro .viewer-tools .reset-btn{width:26px;height:26px;min-height:26px!important}
+/* Page bar: 56 px with padded buttons; the active underline sits below the label with room to spare */
+body.pro>footer{flex:0 0 56px!important;height:56px}
+body.pro .pages{gap:4px;align-items:center}
+body.pro .pages button{box-sizing:border-box;height:52px;min-width:72px;padding:7px 14px 8px!important;gap:4px;justify-content:flex-start;line-height:13px;font-size:11px}
+body.pro .pages button svg.ico{width:18px;height:18px}
+
+/* Crop: small round handles */
+body.pro .crop-handle{width:10px!important;height:10px!important;min-width:0!important;min-height:0!important;padding:0!important;border-radius:50%!important;background:#fff!important;border:1px solid #333!important;box-shadow:0 0 0 1px #0006!important;margin:-5px 0 0 -5px!important;transform:none!important}
+body.pro .crop-handle.nw{left:0!important;top:0!important}body.pro .crop-handle.n{left:50%!important;top:0!important}body.pro .crop-handle.ne{left:100%!important;top:0!important}
+body.pro .crop-handle.e{left:100%!important;top:50%!important}body.pro .crop-handle.se{left:100%!important;top:100%!important}body.pro .crop-handle.s{left:50%!important;top:100%!important}
+body.pro .crop-handle.sw{left:0!important;top:100%!important}body.pro .crop-handle.w{left:0!important;top:50%!important}
+
+/* Palette and drawers */
+#palette{position:fixed;inset:0;z-index:200;display:flex;justify-content:center;align-items:flex-start;padding-top:12vh;background:#0006}
+#palette[hidden]{display:none}
+.palette-box{width:min(560px,92vw);border-radius:8px;background:var(--acrylic);backdrop-filter:var(--acrylic-blur);border:1px solid #ffffff1a;box-shadow:0 24px 70px #000b;overflow:hidden}
+.palette-box input{width:100%;height:44px;border:0;outline:0;padding:0 16px;background:transparent;color:#fff;font:14px var(--font-ui);border-bottom:1px solid #ffffff14}
+.palette-list{max-height:50vh;overflow:auto;padding:4px}
+.palette-item{display:flex!important;align-items:center;gap:10px;width:100%;min-height:32px!important;padding:4px 12px!important;border:0!important;border-radius:5px!important;background:transparent!important;text-align:left;font-size:12.5px}
+.palette-item[aria-selected=true]{background:#ffffff18!important}
+.palette-item small{margin-left:auto;color:var(--dim);font-size:11px}
+body.pro .drawer{background:#262626!important;border-left:1px solid #111!important;border-radius:0!important}
+/* Export: about the Inspector's width for one photo; wide only while a filmstrip or collage preview is shown */
+body.pro #exportDialog{width:min(400px,96vw)!important;padding:16px!important}
+body.pro #exportDialog:has(#filmViewport:not([hidden])),body.pro #exportDialog:has(#collageTools:not([hidden])){width:min(860px,96vw)!important}
+body.pro #exportDialog .dialog-head h2{font-size:16px;margin:2px 0 0}
+body.pro #exportDialog .export-settings label{display:grid;gap:5px;font-size:12px;color:#c9c9c9;margin:0 0 12px}
+body.pro #exportDialog .export-settings select{width:100%}
+body.pro #exportDialog .dialog-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px}
+body.pro #exportDialog #doExport{min-height:28px;padding:0 16px;background:#3b3b3b;color:#fff}
+body.pro #exportDialog .space-note{font-size:11px;color:var(--faint);line-height:1.45;margin:-6px 0 12px}
+body.pro .context-menu{background:var(--acrylic)!important;backdrop-filter:var(--acrylic-blur);border-color:#ffffff1c!important}
+
+/* Photo Album (catalog): the media pool fills the window */
+body.pro[data-mode=catalog]>main.layout{grid-template-columns:minmax(0,1fr)}
+body.pro[data-mode=catalog] .workspace,body.pro[data-mode=catalog] .inspector{display:none}
+body.pro[data-mode=catalog] .pool{display:flex;border-right:0}
+body.pro[data-mode=catalog] #gallery{--thumb:200px;gap:18px 14px;padding:16px}
+body.pro[data-mode=catalog] .thumb-name{font-size:11.5px}
+body.pro[data-mode=catalog] .thumb-card input{display:block;position:absolute;left:6px;top:6px;transform:scale(.75);transform-origin:left top}
+
+/* Full-screen viewer: Tab floats the Inspector over the photo */
+body.pro.fs>header.topbar,body.pro.fs>footer,body.pro.fs .pool,body.pro.fs .viewer-tools,body.pro.fs .infobar,body.pro.fs .toolbar{display:none}
+body.pro.fs>main.layout{grid-template-columns:minmax(0,1fr)}
+body.pro.fs .inspector{display:none}
+body.pro.fs.fs-panel .inspector{display:flex;position:fixed;top:12px;right:12px;bottom:12px;width:384px;z-index:50;border-radius:8px;border:1px solid #ffffff1c;background:var(--acrylic);backdrop-filter:var(--acrylic-blur);box-shadow:0 20px 60px #000a}
+body.pro.fs.fs-panel .sec,body.pro.fs.fs-panel .sec-head,body.pro.fs.fs-panel .insp-title,body.pro.fs.fs-panel .insp-tabs{background:transparent}
+
+/* Colour-critical: no translucency, neutral mid-grey around the photo */
+body.pro.critical{--acrylic:#2a2a2a;--acrylic-blur:none;--viewer:#777777}
+body.pro.critical *{backdrop-filter:none!important}
+body.pro.critical .infobar,body.pro.critical .viewer-tools{background:#2a2a2a}
+</style>
+
+<template id="proIcons">
+<svg data-icon="pool" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="7" height="6" rx="1"/><rect x="13.5" y="4.5" width="7" height="6" rx="1"/><rect x="3.5" y="13.5" width="7" height="6" rx="1"/><rect x="13.5" y="13.5" width="7" height="6" rx="1"/></svg>
+<svg data-icon="effects" viewBox="0 0 24 24"><path d="M11 3.5l1.9 5.3 5.3 1.9-5.3 1.9L11 17.9l-1.9-5.3-5.3-1.9 5.3-1.9z"/><path d="M18 14.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></svg>
+<svg data-icon="album" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="1.5"/><path d="M3.5 15l4.5-4 4 3.5 3-2.5 5.5 4.5"/><circle cx="15.5" cy="9" r="1.4"/></svg>
+<svg data-icon="export" viewBox="0 0 24 24"><path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M5 14v5.5h14V14"/></svg>
+<svg data-icon="meta" viewBox="0 0 24 24"><rect x="4.5" y="3.5" width="15" height="17" rx="1.5"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+<svg data-icon="inspector" viewBox="0 0 24 24"><path d="M5 6h9M5 12h6M5 18h11"/><circle cx="17" cy="6" r="2"/><circle cx="14" cy="12" r="2"/><circle cx="19" cy="18" r="2"/></svg>
+<svg data-icon="undo" viewBox="0 0 24 24"><path d="M9 7L4 12l5 5M4.5 12H15a5 5 0 0 1 0 10h-3"/></svg>
+<svg data-icon="redo" viewBox="0 0 24 24"><path d="M15 7l5 5-5 5M19.5 12H9a5 5 0 0 0 0 10h3"/></svg>
+<svg data-icon="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/></svg>
+<svg data-icon="critical" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17z" fill="currentColor"/></svg>
+<svg data-icon="raw" viewBox="0 0 24 24"><rect x="3.5" y="6" width="17" height="13" rx="2"/><circle cx="12" cy="12.5" r="3.5"/><path d="M8 6l1.5-2h5L16 6"/></svg>
+<svg data-icon="photo" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="1.5"/><path d="M3.5 15l4.5-4 4 3.5 3-2.5 5.5 4.5"/></svg>
+<svg data-icon="fx" viewBox="0 0 24 24"><path d="M8 20l2.5-10M7 12h6M13.5 6.5c0-2 2-2.5 3.5-2"/><path d="M14.5 13l5 6M19.5 13l-5 6"/></svg>
+<svg data-icon="file" viewBox="0 0 24 24"><path d="M6.5 3.5h7l4 4v13h-11z"/><path d="M13.5 3.5v4h4"/></svg>
+<svg data-icon="reset" viewBox="0 0 24 24"><path d="M5 12a7 7 0 1 0 2.1-5M5 4.5V9h4.5"/></svg>
+<svg data-icon="crop" viewBox="0 0 24 24"><path d="M7 3v14h14M3 7h14v14"/></svg>
+<svg data-icon="compare" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="1.5"/><path d="M12 3v18"/></svg>
+<svg data-icon="full" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
+<svg data-icon="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+<svg data-icon="usb" viewBox="0 0 24 24"><path d="M12 3v13M8.5 9.5L12 3l3.5 6.5M8 11v3l4 3 4-3v-3"/><circle cx="12" cy="19.5" r="1.5"/></svg>
+<svg data-icon="gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3M5.3 5.3l2.1 2.1M16.6 16.6l2.1 2.1M5.3 18.7l2.1-2.1M16.6 7.4l2.1-2.1"/></svg>
+<svg data-icon="home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7M6.5 9.5V20h11V9.5"/></svg>
+<svg data-icon="pipette" viewBox="0 0 24 24"><path d="M14.5 4.8l4.7 4.7M17 7.3l-9.4 9.4-3.1.9.9-3.1L14.8 5"/></svg>
+<svg data-icon="brand" viewBox="0 0 32 32"><defs><linearGradient id="brandGradientB" x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#6aa8ff"/><stop offset=".55" stop-color="#7b6cff"/><stop offset="1" stop-color="#2ed3c3"/></linearGradient></defs><path fill="url(#brandGradientB)" stroke="url(#brandGradientB)" stroke-width="2.2" stroke-linejoin="round" fill-rule="evenodd" d="M21.36 3.07L28.93 10.64V21.36L21.36 28.93H10.64L3.07 21.36V10.64L10.64 3.07ZM23 16L20.95 11.05L16 9L11.05 11.05L9 16L11.05 20.95L16 23L20.95 20.95Z"/><path fill="#fff" stroke="none" d="M16 12.6L19.4 16L16 19.4L12.6 16Z"/></svg>
+</template>
+
+<script id="proScript">
+(()=>{
+'use strict';
+const G=window.OctaneGPU,body=document.body,inspector=document.querySelector('.inspector'),workspace=document.querySelector('.workspace');
+const store={get(k,d){try{const v=localStorage.getItem('octane-r-'+k);return v===null?d:JSON.parse(v)}catch{return d}},set(k,v){try{localStorage.setItem('octane-r-'+k,JSON.stringify(v))}catch{}}};
+const el=(tag,attrs={},...kids)=>{const n=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(v===undefined||v===null||v===false)continue;if(k==='class')n.className=v;else if(k==='text')n.textContent=v;else if(k.startsWith('on'))n.addEventListener(k.slice(2),v);else n.setAttribute(k,v===true?'':v)}n.append(...kids.filter(x=>x!==null&&x!==undefined&&x!==false));return n};
+const icon=name=>{const s=name.startsWith('<svg')?new DOMParser().parseFromString(name,'image/svg+xml').documentElement:$('proIcons').content.querySelector(`[data-icon="${name}"]`).cloneNode(true);s.classList.add('ico');s.removeAttribute('data-icon');s.setAttribute('aria-hidden','true');return s};
+const decimals=input=>{const s=String(input.step||1);return s.includes('.')?s.split('.')[1].length:0};
+body.classList.add('pro');
+
+// ---------------------------------------------------------------- shell: top bar, media pool, viewer bars, page bar
+const header=document.querySelector('header.topbar');
+const tbBtn=(id,ic,label,title)=>el('button',{type:'button',class:'tb-btn',id,title:title||label,'aria-pressed':'false'},icon(ic),label?document.createTextNode(label):null);
+const poolBtn=tbBtn('poolToggle','pool','Media Pool'),fxBtn=tbBtn('fxToggle','effects','Effects','Looks library (L)'),albumBtn=tbBtn('albumToggle','album','Photo Album','Photo Album (G)');
+const title=el('div',{class:'tb-title',text:'Octane'});
+const metaBtn=tbBtn('metaToggle','meta','Metadata'),inspBtn=tbBtn('inspToggle','inspector','Inspector');
+const exportBtn=$('export');exportBtn.className='tb-btn';exportBtn.replaceChildren(icon('export'),document.createTextNode('Quick Export'));
+for(const [id,ic] of [['undoEdit','undo'],['redoEdit','redo'],['paletteOpen','search'],['criticalToggle','critical']]){const b=$(id);b.className='tb-btn';b.replaceChildren(icon(ic))}
+const importBtn=$('import');importBtn.className='tb-btn';importBtn.replaceChildren(icon('plus'),document.createTextNode('Import'));
+const usbBtn=$('cameraImport');usbBtn.className='tb-btn';usbBtn.replaceChildren(icon('usb'),document.createTextNode('USB'));
+const aiBtn=$('aiBtn');if(aiBtn)aiBtn.classList.add('tb-btn');
+header.replaceChildren(
+  el('div',{class:'tb-group'},poolBtn,fxBtn,albumBtn),
+  title,
+  el('div',{class:'tb-group right'},$('undoEdit'),$('redoEdit'),el('span',{class:'tb-sep'}),$('paletteOpen'),$('criticalToggle'),el('span',{class:'tb-sep'}),importBtn,usbBtn,aiBtn,el('span',{class:'tb-sep'}),exportBtn,metaBtn,inspBtn),
+  $('file'));
+
+const pool=el('aside',{class:'pool','aria-label':'Media Pool'});
+const poolTitle=el('span',{class:'pool-title',text:'Media Pool'});
+const poolBin=el('div',{class:'pool-bin',text:'Master'});
+const looksLib=el('div',{class:'looks-lib',hidden:true});
+const poolBody=el('div',{class:'pool-body'},poolBin,$('gallery'),looksLib);
+const poolFoot=el('div',{class:'pool-foot'},el('div',{class:'row-f'},$('rawCount'),$('selectionCount')),el('div',{class:'row-f'},$('selectAll'),$('selectNone'),$('togglePairedJpeg'),$('moveLeft'),$('moveRight'),$('remove')));
+pool.append(el('div',{class:'pool-head'},poolTitle,el('button',{type:'button',title:'Import photos',onclick:()=>$('import').click()},icon('plus'))),poolBody,poolFoot);
+document.querySelector('main.layout').prepend(pool);
+
+// Viewer header: zoom left, file name centre, view tools right; tool bar and EXIF strip below the viewer.
+const toolbar=document.querySelector('.toolbar');
+toolbar.prepend(document.querySelector('.zoom-controls'));
+document.querySelector('.view-tools').prepend($('renderTiming'));
+$('compare').textContent='Compare';$('cropToggle').textContent='Crop';
+const lookSelect=el('select',{id:'lookSelect','aria-label':'Look'});
+const viewerTools=el('div',{class:'viewer-tools'},
+  el('div',{class:'left'},
+    el('button',{type:'button',class:'vt-icon',title:'Crop and straighten',onclick:()=>$('cropToggle').click()},icon('crop')),
+    el('button',{type:'button',class:'vt-icon',id:'vtCompare',title:'Compare with original (\\)',onclick:()=>$('compare').click()},icon('compare')),
+    el('button',{type:'button',class:'vt-icon',title:'Full-screen viewer (F)',onclick:()=>setFullscreen(!body.classList.contains('fs'))},icon('full'))),
+  el('div',{class:'mid'},el('button',{type:'button',class:'auto-balance',id:'autoBalance',title:'Auto white balance and exposure'},el('i'),document.createTextNode('Auto Balance')),lookSelect,
+    el('button',{type:'button',class:'reset-btn',title:'Reset all adjustments',onclick:()=>$('reset').click()},icon('reset'))),
+  el('div',{class:'right'}));
+const metaLine=el('div',{class:'meta'});
+workspace.append(viewerTools,el('div',{class:'infobar'},metaLine,$('dimensions'),$('status')));
+
+const footer=document.querySelector('body>footer');
+const pageBtn=(mode,ic,label)=>el('button',{type:'button','data-page':mode,'aria-current':'false',title:label},icon(ic),document.createTextNode(label));
+const pages=el('div',{class:'pages'},pageBtn('import','plus','Media'),pageBtn('catalog','album','Photo Album'),pageBtn('edit','photo','Photo'),pageBtn('deliver','export','Deliver'));
+footer.replaceChildren(el('div',{class:'page-brand'},icon('brand'),el('b',{text:'Octane'}),el('small',{text:'Photo'})),pages,
+  el('div',{class:'page-right'},el('button',{type:'button',class:'vt-icon',title:'AI tools setup',onclick:()=>$('aiBtn')?.click()},icon('gear')),el('button',{type:'button',class:'vt-icon',title:'Photo Album',onclick:()=>setMode('catalog')},icon('home'))));
+pages.addEventListener('click',e=>{const b=e.target.closest('[data-page]');if(!b)return;const m=b.dataset.page;if(m==='import')$('import').click();else if(m==='deliver')$('export').click();else setMode(m)});
+
+// ---------------------------------------------------------------- inspector skeleton
+const insp=el('div',{class:'insp'});
+const inspTitle=el('div',{class:'insp-title',text:'Inspector'});
+const TABS=[['raw','RAW','raw'],['photo','Photo','photo'],['effects','Effects','fx'],['file','File','file']];
+const tabsBar=el('div',{class:'insp-tabs',role:'tablist'});
+const scroll=el('div',{class:'insp-scroll'});
+const tabBodies={};
+for(const [id,label,ic] of TABS){tabsBar.append(el('button',{type:'button',role:'tab','data-tab':id,'aria-selected':'false'},icon(ic),document.createTextNode(label)));tabBodies[id]=el('div',{class:'tab-body','data-tab':id,hidden:true})}
+const scopes=el('div',{class:'scopes sec'});
+scroll.append(scopes,...Object.values(tabBodies));
+insp.append(inspTitle,tabsBar,scroll);
+inspector.prepend(insp);
+let activeTab=store.get('tab','photo');
+function showTab(id){if(insp.classList.contains('searching'))endSearch(false);activeTab=id;store.set('tab',id);tabsBar.querySelectorAll('button').forEach(b=>b.setAttribute('aria-selected',String(b.dataset.tab===id)));for(const [k,b] of Object.entries(tabBodies))b.hidden=k!==id;scopes.hidden=id==='file'}
+tabsBar.addEventListener('click',e=>{const b=e.target.closest('[data-tab]');if(b)showTab(b.dataset.tab)});
+
+// ---------------------------------------------------------------- rows and sections
+const rowsByKey=new Map();
+const fmt=input=>(+input.value).toFixed(decimals(input));
+function syncRow(r){if(document.activeElement!==r.box)r.box.value=fmt(r.input);if(r.mirror)r.mirror.value=r.input.value}
+function syncAll(key){for(const r of rowsByKey.get(key)||[])syncRow(r)}
+// A Resolve row: right-aligned label, slider, value box, reset. The slider is the editor's own input (or a mirror
+// of it when the same setting appears twice), so edits go through the editor's normal path.
+function sliderRow(key,label,opts={}){
+  const real=$(key);if(!real)return el('div');
+  let input=real,mirror=null;
+  if(rowsByKey.has(key)){
+    mirror=el('input',{type:'range',min:real.min,max:real.max,step:real.step});mirror.value=real.value;input=mirror;
+    mirror.addEventListener('pointerdown',()=>interacting=true);
+    mirror.addEventListener('input',()=>{real.value=mirror.value;real.dispatchEvent(new Event('input'))});
+    mirror.addEventListener('change',()=>real.dispatchEvent(new Event('change')));
+  }
+  if(opts.hue)input.classList.add('hue-track');
+  const box=el('input',{class:'vbox',type:'text',inputmode:'decimal','aria-label':label+' value'});
+  const reset=el('button',{type:'button',class:'reset-btn',title:'Reset '+label},icon('reset'));
+  const row=el('div',{class:'row'},el('span',{class:'row-label',text:label,title:label}),input,box,reset);
+  const r={key,input:real,box,mirror,row};
+  const apply=v=>{real.value=Math.min(+real.max,Math.max(+real.min,v));real.dispatchEvent(new Event('input'));real.dispatchEvent(new Event('change'));syncAll(key)};
+  box.addEventListener('change',()=>{const v=parseFloat(box.value);if(isFinite(v))apply(v);else syncRow(r)});
+  box.addEventListener('keydown',e=>{if(e.key==='Enter')box.blur();else if(e.key==='Escape'){box.blur();syncRow(r)}});
+  box.addEventListener('blur',()=>syncRow(r));
+  // Drag horizontally on the value box to scrub (Shift for fine steps); a click without moving edits the number.
+  let scrub=null;
+  box.addEventListener('pointerdown',e=>{if(document.activeElement===box||real.disabled)return;scrub={x:e.clientX,v:+real.value,moved:false};box.setPointerCapture(e.pointerId);e.preventDefault()});
+  box.addEventListener('pointermove',e=>{if(!scrub)return;const dx=e.clientX-scrub.x;if(!scrub.moved&&Math.abs(dx)<3)return;if(!scrub.moved){scrub.moved=true;interacting=true}
+    real.value=scrub.v+dx*(+real.max-+real.min)/(e.shiftKey?2400:500);real.dispatchEvent(new Event('input'));syncAll(key)});
+  box.addEventListener('pointerup',()=>{if(!scrub)return;const moved=scrub.moved;scrub=null;if(moved){settleInteraction();real.dispatchEvent(new Event('change'))}else{box.focus();box.select()}});
+  reset.onclick=()=>{const d=defaults()[key];if(typeof d==='number')apply(d)};
+  if(mirror)rowsByKey.get(key).push(r);else rowsByKey.set(key,[r]);
+  syncRow(r);
+  return row;
+}
+const selectRow=(label,select)=>el('div',{class:'row wide'},el('span',{class:'row-label',text:label}),select,el('span'));
+const checkRow=(label,input,text)=>el('div',{class:'row check'},el('span',{class:'row-label',text:label}),el('label',{},input,document.createTextNode(text||'')),el('span'));
+const divider=()=>el('div',{class:'div'});
+const sub=text=>el('div',{class:'sub',text});
+const note=text=>el('p',{class:'note',text});
+
+// Collapsible header: a click anywhere on the bar (outside its buttons and selects) collapses or expands.
+function collapsible(head,sec,onToggle){
+  head.setAttribute('role','button');head.tabIndex=0;head.setAttribute('aria-expanded',String(!sec.classList.contains('collapsed')));
+  const flip=()=>{delete sec.dataset.searchOpened;const open=sec.classList.toggle('collapsed')===false;head.setAttribute('aria-expanded',String(open));onToggle(open)};
+  head.addEventListener('click',e=>{if(e.target.closest('button,select,input'))return;flip()});
+  head.addEventListener('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.target===head){e.preventDefault();flip()}});
+}
+const SECTIONS=[];
+// Section: {id, tab, title, keys, toggle, build(body, s), extraBuild?(headExtra)}. The toggle switches the section off
+// by stashing its values in the recipe (restored when switched on); reset restores the defaults.
+function section(def){
+  const s={toggle:true,keys:[],...def};
+  const toggle=s.toggle?el('button',{type:'button',class:'toggle',role:'switch','aria-checked':'true',title:'Enable / disable '+s.title}):null;
+  const titleEl=el('span',{class:'sec-title',text:s.title});
+  const reset=el('button',{type:'button',class:'reset-btn',title:'Reset '+s.title},icon('reset'));
+  const extra=el('div',{class:'sec-extra'});
+  const bodyEl=el('div',{class:'sec-body'});
+  const head=el('div',{class:'sec-head',title:'Click to collapse or expand'},el('span',{class:'chev','aria-hidden':'true'}),toggle,titleEl,extra,reset);
+  s.el=el('div',{class:'sec','data-sec':s.id},head,bodyEl);s.body=bodyEl;s.toggleEl=toggle;
+  if(store.get('collapsed-'+s.id,!!s.collapsed))s.el.classList.add('collapsed');
+  collapsible(head,s.el,on=>store.set('collapsed-'+s.id,!on));
+  reset.disabled=!s.keys.length;
+  reset.onclick=()=>{if(!current)return;const d=defaults();for(const k of s.keys)current.edit[k]=clone(d[k]);if(current.edit.stash?.[s.id]){const st={...current.edit.stash};delete st[s.id];current.edit.stash=st}values();controls();afterEdit(true)};
+  if(toggle){toggle.disabled=!s.keys.length;toggle.onclick=()=>setSectionOn(s,toggle.getAttribute('aria-checked')!=='true')}
+  s.build(bodyEl,s);
+  s.extraBuild?.(extra);
+  (tabBodies[s.tab]||tabBodies.effects).append(s.el);
+  SECTIONS.push(s);
+  return s;
+}
+function setSectionOn(s,on){
+  if(!current||!s.keys.length)return;
+  const e=current.edit,stash={...(e.stash||{})},d=defaults();
+  if(on){if(stash[s.id]){for(const [k,v] of Object.entries(stash[s.id]))if(s.keys.includes(k))e[k]=v;delete stash[s.id]}}
+  else{stash[s.id]=Object.fromEntries(s.keys.map(k=>[k,clone(e[k])]));for(const k of s.keys)e[k]=clone(d[k])}
+  e.stash=stash;values();controls();afterEdit(true);
+}
+function syncSections(){const st=current?.edit?.stash||{};for(const s of SECTIONS){const off=!!st[s.id];s.el.classList.toggle('off',off);s.toggleEl?.setAttribute('aria-checked',String(!off))}}
+
+// ---------------------------------------------------------------- RAW tab
+const BANDS=[['Red',0],['Orange',30],['Yellow',60],['Green',120],['Aqua',180],['Blue',240],['Purple',270],['Magenta',300]];
+section({id:'decode',tab:'raw',title:'RAW Decode',keys:[],toggle:false,build(b){
+  const wb=el('select',{id:'wbMode'},el('option',{value:'shot',text:'As Shot'}),el('option',{value:'auto',text:'Auto'}),el('option',{value:'custom',text:'Custom'}));
+  wb.onchange=()=>{if(!current)return;if(wb.value==='shot'){current.edit.temperature=0;current.edit.tint=0;values();afterEdit(true)}else if(wb.value==='auto')autoWhiteBalance()};
+  const space=el('select',{disabled:true,title:'Linear Rec.2020, 32-bit float'},el('option',{text:'Rec.2020 Linear'}));
+  const hl=el('input',{type:'checkbox',id:'hlCheck'});
+  hl.onchange=()=>{if(!current)return;current.edit.hlRecon=hl.checked?100:0;values();afterEdit(true)};
+  const view=$('viewTransform');const viewLabel=view.closest('label');
+  b.append(selectRow('White Balance',wb),selectRow('Color Space',space),selectRow('Tone Mapping',view),checkRow('',hl,'Highlight Recovery'),
+    sliderRow('hlRecon','Recovery Amount'),sliderRow('whitePoint','White Point'),
+    note('Scene-referred linear Rec.2020 from the camera matrix. AgX maps scene light to the display with a soft highlight shoulder; clipped channels are rebuilt from nearby colour.'));
+  viewLabel?.remove();
+  view.addEventListener('change',()=>{if(!current)return;current.edit.view=view.value;afterEdit(true)});
+}});
+section({id:'basic',tab:'raw',title:'Basic',keys:['temperature','tint','exposure','contrast','highlights','shadows','whites','blacks','texture','clarity','dehaze','vibrance','saturation'],build(b){
+  b.append(sliderRow('temperature','Color Temp'),sliderRow('tint','Tint'),divider(),
+    sliderRow('exposure','Exposure'),sliderRow('contrast','Contrast'),sliderRow('highlights','Highlights'),sliderRow('shadows','Shadows'),sliderRow('whites','Whites'),sliderRow('blacks','Blacks'),divider(),
+    sliderRow('texture','Texture'),sliderRow('clarity','Clarity'),sliderRow('dehaze','Dehaze'),divider(),
+    sliderRow('vibrance','Vibrance'),sliderRow('saturation','Saturation'),$('autoNote'));
+},extraBuild(x){const a=$('autoExposure');a.textContent='Auto';a.title='Auto exposure';x.append(a)}});
+section({id:'detail',tab:'raw',title:'Detail',keys:['sharpness','sharpRadius','sharpDetail','sharpMasking','noise','noiseMode','nrDetail','nrContrast','colorNR','colorNRDetail','colorNRSmooth'],build(b){
+  const auto=$('noiseAuto');auto.textContent='Auto noise reduction';
+  b.append(sub('Sharpening'),sliderRow('sharpness','Amount'),sliderRow('sharpRadius','Radius'),sliderRow('sharpDetail','Detail'),sliderRow('sharpMasking','Masking'),divider(),
+    sub('Noise Reduction'),el('div',{class:'btn-row'},auto),sliderRow('noise','Luminance'),sliderRow('nrDetail','Detail'),sliderRow('nrContrast','Contrast'),
+    sliderRow('colorNR','Color'),sliderRow('colorNRDetail','Detail'),sliderRow('colorNRSmooth','Smoothness'),$('noiseNote'));
+}});
+section({id:'lens',tab:'raw',title:'Lens Corrections',keys:['distortion','lensVignette','lensVigMid','caRed','caBlue','fringePurple','fringeGreen'],build(b){
+  b.append($('lensInfo'),sliderRow('distortion','Distortion'),sliderRow('lensVignette','Vignetting'),sliderRow('lensVigMid','Midpoint'),divider(),
+    sub('Chromatic Aberration'),sliderRow('caRed','Red / Cyan'),sliderRow('caBlue','Blue / Yellow'),divider(),
+    sub('Defringe'),sliderRow('fringePurple','Purple Amount'),sliderRow('fringeGreen','Green Amount'),$('lensNote'));
+}});
+
+// ---------------------------------------------------------------- Photo tab
+// Crop ratios: Instagram (feed posts are 1080 px wide; the profile grid has shown 3:4 since early 2025), photo and
+// print, panorama and cinema. `r` is width / height as named. Print and panorama ratios follow the photo's
+// orientation, Instagram ones keep theirs; the swap button (X while cropping) turns any of them round.
+const CROP_RATIOS=[
+  ['',[{id:'free',label:'Free'},{id:'shot',label:'Original (As Shot)',shot:true}]],
+  ['Instagram',[{id:'ig-1x1',label:'Square 1:1',r:1,px:[1080,1080]},{id:'ig-4x5',label:'Portrait 4:5',r:4/5,px:[1080,1350]},
+    {id:'ig-3x4',label:'Portrait 3:4 (grid)',r:3/4,px:[1080,1440]},{id:'ig-191',label:'Landscape 1.91:1',r:1.91,px:[1080,566]},
+    {id:'ig-9x16',label:'Story / Reel 9:16',r:9/16,px:[1080,1920]}]],
+  ['Photo / print',[{id:'3x2',label:'3:2 (4×6)',r:3/2},{id:'4x3',label:'4:3',r:4/3},{id:'5x4',label:'5:4 (8×10)',r:5/4},{id:'7x5',label:'7:5 (5×7)',r:7/5},
+    {id:'14x11',label:'14:11 (11×14)',r:14/11},{id:'16x10',label:'16:10',r:16/10},{id:'16x9',label:'16:9',r:16/9},
+    {id:'letter',label:'Letter 11:8.5',r:11/8.5},{id:'a-series',label:'A4 / A3 (√2)',r:Math.SQRT2}]],
+  ['Panorama / cinema',[{id:'2x1',label:'2:1',r:2},{id:'scope',label:'2.39:1 (scope)',r:2.39},{id:'xpan',label:'65:24 (XPan)',r:65/24},{id:'3x1',label:'3:1',r:3}]]];
+const RATIO_BY_ID=Object.fromEntries(CROP_RATIOS.flatMap(([,list])=>list.map(d=>[d.id,d])));
+let cropRatio={id:RATIO_BY_ID[store.get('cropRatio','free')]?store.get('cropRatio','free'):'free',flip:false};
+// Pixel aspect (width / height) the crop is held to; 0 = free.
+function cropAspect(){
+  const d=RATIO_BY_ID[cropRatio.id];if(!d||d.id==='free'||!current)return 0;
+  const W=current.width||1,H=current.height||1;
+  let r=d.shot?W/H:d.r;
+  if(!d.shot&&!d.px&&H>W)r=1/r;
+  return cropRatio.flip?1/r:r;
+}
+// Instagram target size (always 1080 px wide), or null.
+function cropTarget(){const d=RATIO_BY_ID[cropRatio.id];if(!d?.px)return null;return cropRatio.flip?[d.px[0],Math.round(d.px[0]/cropAspect())]:d.px}
+// The box of aspect r (pixels) with about the same area and centre as crop c, inside the photo.
+function fitAspect(c,r){
+  const W=current.width||1,H=current.height||1;c=c||{x:0,y:0,w:1,h:1};
+  const cx=(c.x+c.w/2)*W,cy=(c.y+c.h/2)*H;let w=Math.sqrt(c.w*W*c.h*H*r),h=w/r;
+  const s=Math.min(1,W/w,H/h);w*=s;h*=s;
+  const x=Math.min(Math.max(cx-w/2,0),W-w),y=Math.min(Math.max(cy-h/2,0),H-h);
+  return {x:x/W,y:y/H,w:w/W,h:h/H};
+}
+// Hold a dragged crop box (normalised, from the viewer) to the ratio: corners and drawing keep the opposite corner
+// or start point fixed; edges keep the box centred across the drag.
+function constrainCrop(c,mode,o,start){
+  const r=cropAspect();if(!r||!current||mode==='move'||mode==='rotate')return c;
+  const q=r*(current.height||1)/(current.width||1);let {x,y,w,h}=c;
+  if(mode==='n'||mode==='s'){const cx=o.x+o.w/2;h=Math.min(h,mode==='s'?1-o.y:o.y+o.h,2*Math.min(cx,1-cx)/q);w=h*q;x=cx-w/2;y=mode==='s'?o.y:o.y+o.h-h}
+  else if(mode==='e'||mode==='w'){const cy=o.y+o.h/2;w=Math.min(w,mode==='e'?1-o.x:o.x+o.w,2*Math.min(cy,1-cy)*q);h=w/q;y=cy-h/2;x=mode==='e'?o.x:o.x+o.w-w}
+  else{
+    let ax,ay,left,up;
+    if(mode==='draw'){ax=start.x;ay=start.y;left=c.x<start.x-1e-9;up=c.y<start.y-1e-9}
+    else{left=mode.includes('w');up=mode.includes('n');ax=left?o.x+o.w:o.x;ay=up?o.y+o.h:o.y}
+    if(w/h>q)w=h*q;else h=w/q;
+    const maxW=left?ax:1-ax,maxH=up?ay:1-ay;if(w>maxW){w=maxW;h=w/q}if(h>maxH){h=maxH;w=h*q}
+    x=left?ax-w:ax;y=up?ay-h:ay;
+  }
+  return {x,y,w:Math.max(w,.005),h:Math.max(h,.005)};
+}
+function cropNote(w,h){const t=cropTarget();return t?` · Instagram ${t[0]} × ${t[1]}${w<t[0]?' (crop is smaller)':''}`:''}
+window.OctaneCrop={constrain:constrainCrop,note:cropNote};
+function ratioSelect(){
+  const s=el('select',{class:'crop-ratio-select','aria-label':'Crop ratio',title:'Crop ratio'});
+  for(const [group,list] of CROP_RATIOS){const opts=list.map(d=>el('option',{value:d.id,text:d.label}));if(group)s.append(el('optgroup',{label:group},...opts));else s.append(...opts)}
+  s.value=cropRatio.id;s.onchange=()=>setCropRatio(s.value,false);return s;
+}
+const flipButton=()=>el('button',{type:'button',class:'ratio-flip',title:'Swap portrait / landscape (X while cropping)','aria-label':'Swap portrait and landscape',onclick:flipCropRatio,text:'⇄'});
+// Pick a ratio: fit the crop to it (the viewer's draft while cropping, the photo's crop otherwise).
+function setCropRatio(id,flip){
+  cropRatio={id:RATIO_BY_ID[id]?id:'free',flip:!!flip};store.set('cropRatio',cropRatio.id);
+  document.querySelectorAll('.crop-ratio-select').forEach(s=>s.value=cropRatio.id);
+  const r=cropAspect();
+  if(r&&current){
+    if(cropping&&cropDraft){cropDraft=fitAspect(cropDraft,r);cropUI()}
+    else{const c=fitAspect(current.edit.crop,r);current.edit.crop=c.w>.999&&c.h>.999?null:c;save(current);queueRender();values()}
+  }
+  syncCropTarget();
+}
+function flipCropRatio(){
+  if(!current)return;
+  if(cropRatio.id!=='free')return setCropRatio(cropRatio.id,!cropRatio.flip);
+  // Free: turn the current box round.
+  const c=(cropping?cropDraft:current.edit.crop)||{x:0,y:0,w:1,h:1},r=(c.h*(current.height||1))/(c.w*(current.width||1)),n=fitAspect(c,r);
+  if(cropping&&cropDraft){cropDraft=n;cropUI()}else{current.edit.crop=n.w>.999&&n.h>.999?null:n;save(current);queueRender();values()}
+}
+function syncCropTarget(){
+  const n=$('cropTarget');if(!n)return;const t=cropTarget();n.hidden=!t;if(!t||!current)return;
+  const c=current.edit.crop||{x:0,y:0,w:1,h:1},w=Math.round(c.w*(current.width||1)),h=Math.round(c.h*(current.height||1));
+  n.textContent=`Instagram post: ${t[0]} × ${t[1]} px. Export ${t[0]} px wide in sRGB. This crop is ${w} × ${h} px`+(w<t[0]?', smaller than Instagram’s size, so it will be scaled up.':'.');
+}
+section({id:'cropping',tab:'photo',title:'Source Cropping',keys:['crop','rotation'],build(b){
+  const ratio=ratioSelect();ratio.id='cropRatio';
+  const ratioRow=el('div',{class:'row wide ratio-row'},el('span',{class:'row-label',text:'Ratio'}),ratio,flipButton());
+  const lock=el('input',{type:'checkbox',id:'cropLock',checked:true});
+  const sides=['Left','Right','Top','Bottom'].map(side=>{const input=el('input',{type:'range',min:'0',max:'1000',step:'1',value:'0'}),box=el('input',{class:'vbox',type:'text'}),reset=el('button',{type:'button',class:'reset-btn',title:'Reset crop '+side},icon('reset'));
+    return {side,k:side[0].toLowerCase(),input,box,reset,row:el('div',{class:'row'},el('span',{class:'row-label',text:'Crop '+side}),input,box,reset)}});
+  const angle=el('input',{type:'range',min:'-45',max:'45',step:'0.1',value:'0'}),angleBox=el('input',{class:'vbox',type:'text'});
+  const commitAngle=()=>{if(!current)return;current.edit.rotation=Math.round(+angle.value*10)/10;save(current);queueRender();sync()};
+  const angleRow=el('div',{class:'row'},el('span',{class:'row-label',text:'Angle'}),angle,angleBox,el('button',{type:'button',class:'reset-btn',title:'Level',onclick:()=>{angle.value=0;commitAngle()}},icon('reset')));
+  b.append(ratioRow,el('p',{class:'note',id:'cropTarget',hidden:true}),checkRow('',lock,'Lock Aspect Ratio'),...sides.map(s=>s.row),angleRow,el('div',{class:'btn-row'},el('button',{type:'button',onclick:()=>$('cropToggle').click(),text:'Crop on the viewer'})));
+  const dims=()=>({W:current?.width||1,H:current?.height||1});
+  const read=()=>{const c=current?.edit?.crop||{x:0,y:0,w:1,h:1},{W,H}=dims();return {l:Math.round(c.x*W),r:Math.round((1-c.x-c.w)*W),t:Math.round(c.y*H),b:Math.round((1-c.y-c.h)*H)}};
+  const write=v=>{const {W,H}=dims();let {l,r,t,b}=v;l=Math.max(0,l);r=Math.max(0,r);t=Math.max(0,t);b=Math.max(0,b);if(W-l-r<16)r=Math.max(0,W-l-16);if(H-t-b<16)b=Math.max(0,H-t-16);
+    const c={x:l/W,y:t/H,w:(W-l-r)/W,h:(H-t-b)/H};current.edit.crop=c.w>.999&&c.h>.999?null:c;save(current);queueRender();sync()};
+  const sync=()=>{if(!current)return;const {W,H}=dims(),v=read();for(const s of sides){s.input.max=String((s.k==='l'||s.k==='r'?W:H)-16);s.input.value=v[s.k];if(document.activeElement!==s.box)s.box.value=v[s.k]}angle.value=current.edit.rotation||0;angleBox.value=(+(current.edit.rotation||0)).toFixed(1)};
+  const change=(s,value)=>{if(!current)return;const old=read(),v={...old};v[s.k]=Math.round(value);
+    if(lock.checked){const {W,H}=dims(),ar=(W-old.l-old.r)/(H-old.t-old.b);
+      if(s.k==='l'||s.k==='r'){const dh=(H-v.t-v.b)-(W-v.l-v.r)/ar;v.t+=dh/2;v.b+=dh/2}else{const dw=(W-v.l-v.r)-(H-v.t-v.b)*ar;v.l+=dw/2;v.r+=dw/2}
+      for(const q of ['l','r','t','b'])v[q]=Math.round(v[q])}
+    write(v)};
+  for(const s of sides){s.input.addEventListener('input',()=>{s.box.value=s.input.value});s.input.addEventListener('change',()=>change(s,+s.input.value));
+    s.box.addEventListener('change',()=>{const v=parseFloat(s.box.value);if(isFinite(v))change(s,v);else sync()});s.reset.onclick=()=>change(s,0)}
+  angle.addEventListener('input',()=>{angleBox.value=(+angle.value).toFixed(1)});angle.addEventListener('change',commitAngle);
+  angleBox.addEventListener('change',()=>{const v=parseFloat(angleBox.value);if(isFinite(v)){angle.value=Math.max(-45,Math.min(45,v));commitAngle()}});
+  b._sync=()=>{sync();syncCropTarget()};b._controls=blocked=>{for(const s of sides){s.input.disabled=blocked;s.box.disabled=blocked}angle.disabled=blocked;angleBox.disabled=blocked;ratio.disabled=blocked};
+}});
+section({id:'looks',tab:'photo',title:'Source Looks',keys:[],toggle:false,build(b){
+  b.append(selectRow('Type',el('select',{id:'sourceLook'})),note('Film-inspired starting points. Browse them with previews under Effects (top left). Every look stays editable.'));
+}});
+section({id:'adjust',tab:'photo',title:'Adjustments',keys:['lift','gamma','gain','rContrast','rPivot','midDetail','colorBoost'],build(b){
+  b.append(el('div',{class:'center-row'},el('button',{type:'button',class:'auto-balance',title:'Auto white balance and exposure',onclick:()=>$('autoBalance').click()},el('i'),document.createTextNode('Auto Balance'))),
+    sliderRow('temperature','Temp'),sliderRow('tint','Tint'),divider(),
+    sliderRow('lift','Lift'),sliderRow('gamma','Gamma'),sliderRow('gain','Gain'),divider(),
+    sliderRow('rContrast','Contrast'),sliderRow('rPivot','Pivot'),sliderRow('midDetail','Midtone Details'),divider(),
+    sliderRow('colorBoost','Color Boost'),sliderRow('saturation','Saturation'));
+}});
+let curveChannel='curve';
+section({id:'curve',tab:'photo',title:'Tone Curve',keys:['curve','curveR','curveG','curveB','curveL','pcHighlights','pcLights','pcDarks','pcShadows','pcSplit1','pcSplit2','pcSplit3'],build(b,s){
+  const chan=el('div',{class:'chan'},...[['curve','RGB'],['curveR','R'],['curveG','G'],['curveB','B'],['curveL','L']].map(([k,t])=>el('button',{type:'button','data-k':k,class:k==='curve'?'active':'',text:t,title:k==='curveL'?'Luma: brightness only, colour kept':t+' curve'})));
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 240 240');svg.classList.add('curve-svg');svg.dataset.k='curve';
+  svg.innerHTML='<path class="grid" d="M16 16H224V224H16Z M68 16V224 M120 16V224 M172 16V224 M16 68H224 M16 120H224 M16 172H224"/><path class="hist"/><path class="ident" d="M16 224L224 16"/><path class="line"/><g class="pts"></g>';
+  b.append(el('div',{class:'curve-head'},chan,el('button',{type:'button',class:'reset-btn',title:'Reset this curve',onclick:()=>setPoints([0,0,1,1],true)},icon('reset'))),svg,
+    note('Click to add a point (up to 8), drag to shape, double-click a point to remove it. Curves work on the display image after the tone mapper.'),divider(),
+    sub('Parametric'),sliderRow('pcHighlights','Highlights'),sliderRow('pcLights','Lights'),sliderRow('pcDarks','Darks'),sliderRow('pcShadows','Shadows'),
+    sliderRow('pcSplit1','Shadow Split'),sliderRow('pcSplit2','Midtone Split'),sliderRow('pcSplit3','Highlight Split'));
+  const X=v=>16+v*208,Y=v=>224-v*208;
+  let sel=-1,drag=null,disabled=false;
+  const pairs=a=>{const out=[];for(let i=0;i+1<a.length;i+=2)out.push([a[i],a[i+1]]);return out};
+  const pts=()=>pairs(G.curvePoints(current?.edit?.[curveChannel]));
+  // Same monotone cubic (Fritsch-Carlson tangents) as curve_n() in develop.wgsl, for drawing.
+  function evalCurve(p,x){const n=p.length;if(x<=p[0][0])return p[0][1];if(x>=p[n-1][0])return p[n-1][1];let k=0;for(let i=0;i<n-1;i++)if(x>=p[i][0])k=i;
+    const tan=i=>{if(i===0)return (p[1][1]-p[0][1])/Math.max(p[1][0]-p[0][0],1e-5);if(i===n-1)return (p[n-1][1]-p[n-2][1])/Math.max(p[n-1][0]-p[n-2][0],1e-5);
+      const h0=Math.max(p[i][0]-p[i-1][0],1e-5),h1=Math.max(p[i+1][0]-p[i][0],1e-5),d0=(p[i][1]-p[i-1][1])/h0,d1=(p[i+1][1]-p[i][1])/h1;if(d0*d1<=0)return 0;const w1=2*h1+h0,w2=h1+2*h0;return (w1+w2)/(w1/d0+w2/d1)};
+    const h=Math.max(p[k+1][0]-p[k][0],1e-5),t=(x-p[k][0])/h,t2=t*t,t3=t2*t;return (2*t3-3*t2+1)*p[k][1]+(t3-2*t2+t)*h*tan(k)+(-2*t3+3*t2)*p[k+1][1]+(t3-t2)*h*tan(k+1)}
+  function draw(){
+    const p=pts();let d='';for(let i=0;i<=120;i++){const x=i/120;d+=(i?'L':'M')+X(x).toFixed(1)+' '+Y(Math.min(1,Math.max(0,evalCurve(p,x)))).toFixed(1)}
+    svg.querySelector('.line').setAttribute('d',d);svg.dataset.k=curveChannel;
+    svg.querySelector('.pts').innerHTML=p.map(([x,y],i)=>`<circle class="pt${i===sel?' sel':''}" data-i="${i}" cx="${X(x)}" cy="${Y(y)}" r="4.5"/>`).join('');
+  }
+  function setPoints(flat,settle){if(!current)return;current.edit[curveChannel]=flat.map(v=>Math.round(v*1000)/1000);draw();afterEdit(settle)}
+  const pos=e=>{const r=svg.getBoundingClientRect();return [Math.min(1,Math.max(0,((e.clientX-r.left)/r.width*240-16)/208)),1-((e.clientY-r.top)/r.height*240-16)/208]};
+  svg.addEventListener('pointerdown',e=>{
+    if(!current||disabled)return;
+    const [x,y]=pos(e),p=pts();let i=+(e.target.dataset?.i??-1);
+    if(i<0){if(p.length>=8||p.some(q=>Math.abs(q[0]-x)<0.02))return;i=p.findIndex(q=>q[0]>x);if(i<0)i=p.length;p.splice(i,0,[x,Math.min(1,Math.max(0,y))])}
+    sel=i;drag={i,p};interacting=true;svg.setPointerCapture(e.pointerId);setPoints(p.flat(),false);e.preventDefault()});
+  svg.addEventListener('pointermove',e=>{if(!drag)return;const [x,y]=pos(e),p=drag.p,i=drag.i;
+    const lo=i>0?p[i-1][0]+0.01:0,hi=i<p.length-1?p[i+1][0]-0.01:1;p[i]=[Math.min(hi,Math.max(lo,x)),Math.min(1,Math.max(0,y))];setPoints(p.flat(),false)});
+  const end=()=>{if(!drag)return;drag=null;afterEdit(true)};
+  svg.addEventListener('pointerup',end);svg.addEventListener('pointercancel',end);
+  svg.addEventListener('dblclick',e=>{const i=+(e.target.dataset?.i??-1),p=pts();if(i<0||p.length<=2)return;p.splice(i,1);sel=-1;setPoints(p.flat(),true)});
+  chan.addEventListener('click',e=>{const t=e.target.closest('[data-k]');if(!t)return;curveChannel=t.dataset.k;chan.querySelectorAll('button').forEach(x=>x.classList.toggle('active',x===t));sel=-1;draw()});
+  // Luminance histogram behind the curve: reuse the editor's histogram path (same coordinate system).
+  new MutationObserver(()=>svg.querySelector('.hist').setAttribute('d',$('curveHistogram').getAttribute('d')||'')).observe($('curveHistogram'),{attributes:true,attributeFilter:['d']});
+  s.sync=draw;s.controls=blocked=>{disabled=blocked;svg.style.opacity=blocked?.5:1};
+}});
+section({id:'mixer',tab:'photo',title:'Color Mixer',keys:['colorBands'],build(b,s){
+  let band=store.get('band',0);
+  const chips=el('div',{class:'band-chips',role:'group','aria-label':'Colour bands'});
+  const rows=['Hue','Saturation','Luminance'].map((name,c)=>{const input=el('input',{type:'range',min:'-100',max:'100',step:'1',value:'0'}),box=el('input',{class:'vbox',type:'text',value:'0'}),reset=el('button',{type:'button',class:'reset-btn',title:'Reset '+name},icon('reset'));
+    const set=v=>{if(!current)return;const bb=(current.edit.colorBands||[]).length===24?[...current.edit.colorBands]:new Array(24).fill(0);bb[band*3+c]=Math.max(-100,Math.min(100,Math.round(v)));current.edit.colorBands=bb.some(Boolean)?bb:[];input.value=bb[band*3+c];box.value=input.value;syncChips();afterEdit()};
+    input.addEventListener('pointerdown',()=>interacting=true);input.addEventListener('change',settleInteraction);input.addEventListener('input',()=>set(+input.value));
+    box.addEventListener('change',()=>{const v=parseFloat(box.value);if(isFinite(v)){set(v);settleInteraction()}});reset.onclick=()=>{set(0);settleInteraction()};
+    return {input,box,row:el('div',{class:'row'},el('span',{class:'row-label',text:name}),input,box,reset)}});
+  const chipButtons=BANDS.map(([name,hue],i)=>{const btn=el('button',{type:'button',title:name,'aria-label':name,'aria-pressed':String(i===band),style:`--chip:hsl(${hue} 80% 50%)`});btn.onclick=()=>{band=i;store.set('band',i);s.sync(current?.edit||defaults())};chips.append(btn);return btn});
+  function syncChips(){const bb=current?.edit?.colorBands||[];chipButtons.forEach((c,i)=>{c.setAttribute('aria-pressed',String(i===band));c.classList.toggle('edited',bb.length===24&&!!(bb[i*3]||bb[i*3+1]||bb[i*3+2]))})}
+  b.append(chips,...rows.map(r=>r.row),note('Oklab hue bands with smooth falloff between neighbours; neutral greys are left alone.'));
+  s.sync=e=>{const bb=(e.colorBands||[]).length===24?e.colorBands:null;rows.forEach((r,c)=>{const v=bb?bb[band*3+c]:0;r.input.value=v;r.box.value=v});syncChips()};
+  s.controls=blocked=>rows.forEach(r=>{r.input.disabled=blocked;r.box.disabled=blocked});
+}});
+section({id:'pointColor',tab:'photo',title:'Point Color',keys:['rangeHueShift','rangeSat','rangeLight','rangeHue','rangeWidth','rangeFalloff'],build(b){
+  b.append(pickerRow('rangeHue','Pick colour','rangeMask'),sliderRow('rangeHue','Range Centre',{hue:true}),sliderRow('rangeWidth','Range Width'),sliderRow('rangeFalloff','Falloff'),divider(),
+    sliderRow('rangeHueShift','Hue Shift'),sliderRow('rangeSat','Saturation Shift'),sliderRow('rangeLight','Luminance Shift'));
+}});
+section({id:'grading',tab:'photo',title:'Color Grading',keys:['shadowHue','shadowColor','midHue','midColor','highlightHue','highlightColor','shadowLum','midLum','highlightLum','globalHue','globalColor','gradeBalance','gradeBlend'],build(b,s){
+  s.wheels=[];
+  b.append(el('div',{class:'wheels'},makeWheel(s,'shadow','Shadows'),makeWheel(s,'mid','Midtones'),makeWheel(s,'highlight','Highlights')),
+    sliderRow('shadowLum','Shadows Lum'),sliderRow('midLum','Midtones Lum'),sliderRow('highlightLum','Highlights Lum'),divider(),
+    el('div',{class:'wheels single'},makeWheel(s,'global','Global')),sliderRow('gradeBlend','Blending'),sliderRow('gradeBalance','Balance'),
+    el('div',{hidden:true},...['shadowHue','shadowColor','midHue','midColor','highlightHue','highlightColor','globalHue','globalColor'].map(k=>sliderRow(k,k))));
+  s.sync=e=>s.wheels.forEach(w=>w.sync(e));
+}});
+section({id:'skin',tab:'photo',title:'Skin Tone',keys:['skinHueU','skinSatU','skinLightU','skinHue','skinWidth'],build(b){
+  b.append(sliderRow('skinHueU','Hue Uniformity'),sliderRow('skinSatU','Saturation Unif.'),sliderRow('skinLightU','Luminance Unif.'),divider(),
+    pickerRow('skinHue','Pick skin','skinMask'),sliderRow('skinHue','Skin Hue',{hue:true}),sliderRow('skinWidth','Range Width'),
+    note('Evens out skin: hue toward the range centre, saturation and luminance toward the local average, only inside the skin range.'));
+}});
+section({id:'bw',tab:'photo',title:'Black & White',keys:['bwMix'],collapsed:true,build(b,s){
+  const on=el('input',{type:'checkbox',id:'bwOn'});
+  b.append(checkRow('',on,'Convert to black & white'));
+  s.rows=BANDS.map(([name],i)=>{const input=el('input',{type:'range',min:'-100',max:'100',step:'1',value:'0'}),box=el('input',{class:'vbox',type:'text',value:'0'});
+    const set=v=>{if(!current)return;const mix=(current.edit.bwMix||[]).length===8?[...current.edit.bwMix]:new Array(8).fill(0);mix[i]=Math.round(v);current.edit.bwMix=mix;input.value=mix[i];box.value=mix[i];on.checked=true;afterEdit()};
+    input.addEventListener('pointerdown',()=>interacting=true);input.addEventListener('change',settleInteraction);input.addEventListener('input',()=>set(+input.value));box.addEventListener('change',()=>{const v=parseFloat(box.value);if(isFinite(v)){set(v);settleInteraction()}});
+    b.append(el('div',{class:'row'},el('span',{class:'row-label',text:name}),input,box,el('span')));return {input,box}});
+  on.onchange=()=>{if(!current)return;current.edit.bwMix=on.checked?new Array(8).fill(0):[];afterEdit(true)};
+  s.sync=e=>{const m=(e.bwMix||[]).length===8;on.checked=m;s.rows.forEach((r,i)=>{r.input.value=m?e.bwMix[i]:0;r.box.value=r.input.value})};
+  s.controls=blocked=>{on.disabled=blocked;s.rows.forEach(r=>{r.input.disabled=blocked;r.box.disabled=blocked})};
+}});
+
+// ---------------------------------------------------------------- Effects tab
+section({id:'transform',tab:'effects',title:'Transform',keys:['tfVertical','tfHorizontal','tfAspect','tfScale','tfOffsetX','tfOffsetY'],build(b){
+  b.append(sliderRow('tfVertical','Vertical'),sliderRow('tfHorizontal','Horizontal'),sliderRow('tfAspect','Aspect'),sliderRow('tfScale','Scale'),sliderRow('tfOffsetX','X Offset'),sliderRow('tfOffsetY','Y Offset'),
+    note('Perspective correction keeps the photo filling the frame (constrained crop).'));
+}});
+section({id:'effects',tab:'effects',title:'Effects',keys:['vigAmount','vigMidpoint','vigRoundness','vigFeather','vigHighlights','grainAmount','grainSize','grainRough'],build(b){
+  b.append(sub('Post-Crop Vignetting'),sliderRow('vigAmount','Amount'),sliderRow('vigMidpoint','Midpoint'),sliderRow('vigRoundness','Roundness'),sliderRow('vigFeather','Feather'),sliderRow('vigHighlights','Highlights'),divider(),
+    sub('Grain'),sliderRow('grainAmount','Amount'),sliderRow('grainSize','Size'),sliderRow('grainRough','Roughness'));
+}});
+section({id:'calibration',tab:'effects',title:'Calibration',keys:['calShadowTint','calRedHue','calRedSat','calGreenHue','calGreenSat','calBlueHue','calBlueSat','hue'],build(b){
+  b.append(sliderRow('calShadowTint','Shadows Tint'),divider(),sub('Red Primary'),sliderRow('calRedHue','Hue'),sliderRow('calRedSat','Saturation'),sub('Green Primary'),sliderRow('calGreenHue','Hue'),sliderRow('calGreenSat','Saturation'),
+    sub('Blue Primary'),sliderRow('calBlueHue','Hue'),sliderRow('calBlueSat','Saturation'),divider(),sliderRow('hue','Global Hue'));
+}});
+section({id:'frame',tab:'effects',title:'Frame',keys:['frame'],collapsed:true,toggle:false,build(b){const f=document.querySelector('.frame-controls');f.open=true;b.append(f)}});
+section({id:'ai',tab:'effects',title:'AI Tools',keys:[],toggle:false,build(b){const ai=$('aiTools');if(ai)b.append(ai)}});
+
+// ---------------------------------------------------------------- File tab
+section({id:'metadata',tab:'file',title:'Metadata',keys:[],toggle:false,build(b){b.append($('exifInfo'))}});
+section({id:'fileinfo',tab:'file',title:'File',keys:[],toggle:false,build(b,s){s.dl=el('div',{id:'fileInfo',class:'note'});b.append(s.dl)}});
+section({id:'history',tab:'file',title:'History',keys:[],toggle:false,build(b,s){s.text=el('p',{class:'note'});b.append(s.text,el('div',{class:'btn-row'},el('button',{type:'button',onclick:()=>step(-1),text:'Undo'}),el('button',{type:'button',onclick:()=>step(1),text:'Redo'})))}});
+section({id:'performance',tab:'file',title:'Performance',keys:[],toggle:false,build(b){const p=$('performancePanel');p.open=true;b.append(p)}});
+const film=document.querySelector('.fuji-looks');if(film){film.hidden=true;insp.append(film)}
+
+// ---------------------------------------------------------------- colour wheels and pickers
+function makeWheel(s,zone,name){
+  const hueKey=zone+'Hue',amtKey=zone+'Color';
+  const wheel=el('div',{class:'wheel',role:'slider','aria-label':name+' colour',tabindex:'0'}),puck=el('div',{class:'wheel-puck'}),out=el('output',{text:'—'});
+  wheel.append(puck);
+  const sync=e=>{const hue=e[hueKey]||0,amt=e[amtKey]||0,th=hue*Math.PI/180,r=amt/100*46;puck.style.left=(46+r*Math.cos(th))+'px';puck.style.top=(46-r*Math.sin(th))+'px';puck.style.background=`hsl(${hue} ${Math.round(amt)}% 50%)`;out.textContent=amt?Math.round(hue)+'° · '+Math.round(amt):'—'};
+  const set=(hue,amt)=>{const h=$(hueKey),a=$(amtKey);h.value=Math.round(hue);a.value=Math.round(amt);h.dispatchEvent(new Event('input'));a.dispatchEvent(new Event('input'));sync(current.edit)};
+  const fromEvent=e=>{const r=wheel.getBoundingClientRect(),dx=e.clientX-r.left-r.width/2,dy=e.clientY-r.top-r.height/2;set((Math.atan2(-dy,dx)*180/Math.PI+360)%360,Math.min(1,Math.hypot(dx,dy)/(r.width/2))*100)};
+  let drag=false;
+  wheel.addEventListener('pointerdown',e=>{if(!current||$(hueKey).disabled)return;drag=true;interacting=true;wheel.setPointerCapture(e.pointerId);fromEvent(e)});
+  wheel.addEventListener('pointermove',e=>{if(drag)fromEvent(e)});
+  const end=()=>{if(!drag)return;drag=false;settleInteraction();$(amtKey).dispatchEvent(new Event('change'))};
+  wheel.addEventListener('pointerup',end);wheel.addEventListener('pointercancel',end);
+  wheel.addEventListener('dblclick',()=>{if(current)set(+$(hueKey).value,0)});
+  wheel.addEventListener('keydown',e=>{if(!current)return;const h=+$(hueKey).value,a=+$(amtKey).value,k={ArrowLeft:[h+5,a],ArrowRight:[h-5,a],ArrowUp:[h,Math.min(100,a+2)],ArrowDown:[h,Math.max(0,a-2)]}[e.key];if(k){e.preventDefault();set((k[0]+360)%360,k[1])}});
+  s.wheels.push({sync});
+  return el('div',{class:'wheel-box'},wheel,el('span',{text:name}),out);
+}
+let pickTarget=null;
+const HSV_OKHUE=[...Array(360)].map((_,h)=>{const s=h/60,x=1-Math.abs(s%2-1),rgb=[[1,x,0],[x,1,0],[0,1,x],[0,x,1],[x,0,1],[1,0,x]][Math.floor(s)%6].map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4);const lab=G.oklab(G.mul(G.M709_2020,rgb));return (Math.atan2(lab[2],lab[1])*180/Math.PI+360)%360});
+const hsvForOklabHue=hue=>{let best=0,err=1e9;for(let h=0;h<360;h++){const d=Math.abs(((HSV_OKHUE[h]-hue+540)%360)-180);if(d<err){err=d;best=h}}return best};
+function pickerRow(key,label,mask){
+  const pick=el('button',{type:'button',class:'picker','aria-pressed':'false'},icon('pipette'),document.createTextNode(label));
+  pick.onclick=()=>{pickTarget=pickTarget===key?null:key;document.querySelectorAll('.picker').forEach(p=>p.setAttribute('aria-pressed',String(p===pick&&!!pickTarget)));$('photoViewport').style.cursor=pickTarget?'crosshair':''};
+  const show=el('button',{type:'button',class:'mask-btn','aria-pressed':'false',text:'Show mask'});
+  show.onclick=()=>{const on=show.getAttribute('aria-pressed')!=='true';document.querySelectorAll('.mask-btn').forEach(m=>m.setAttribute('aria-pressed','false'));show.setAttribute('aria-pressed',String(on));G.overlay=(G.overlay&~(G.FLAG.rangeMask|G.FLAG.skinMask))|(on?G.FLAG[mask]:0);queueRender()};
+  return el('div',{class:'btn-row'},pick,show);
+}
+$('photoViewport').addEventListener('pointerdown',async e=>{
+  if(!pickTarget||!G.base||!current)return;
+  e.preventDefault();e.stopPropagation();
+  const r=canvas.getBoundingClientRect(),v=await G.probe((e.clientX-r.left)/r.width*G.base.w,(e.clientY-r.top)/r.height*G.base.h);
+  const key=pickTarget;pickTarget=null;document.querySelectorAll('.picker').forEach(p=>p.setAttribute('aria-pressed','false'));$('photoViewport').style.cursor='';
+  if(!v)return;
+  if(Math.hypot(v.lab[1],v.lab[2])<.01){status('That pixel is nearly neutral; pick a coloured area.');return}
+  const input=$(key);input.value=hsvForOklabHue(v.hue);input.dispatchEvent(new Event('input'));input.dispatchEvent(new Event('change'));syncAll(key);
+  status('Range centred on the picked colour');
+},true);
+
+// ---------------------------------------------------------------- Auto Balance: grey pixels in the GPU base, then auto exposure
+const CAT16=[[0.426404179,0.497404436,0.051726929],[0.156989594,0.781684667,0.077808698],[0.011535465,0.059645553,1.013805379]];
+function autoWhiteBalance(){
+  const b=G.base;if(!b||!current||b.id!==current.id){status('Auto white balance needs the GPU preview.');return}
+  const px=b.pixels,n=b.w*b.h,stride=Math.max(1,Math.floor(n/60000)),grey=[0,0,0],all=[0,0,0];let greyN=0,allN=0;
+  for(let i=0;i<n;i+=stride){const o=i*8,r=px[o],g=px[o+1],bl=px[o+2],y=0.2627*r+0.678*g+0.0593*bl;if(!(y>0.01&&y<2.5))continue;
+    all[0]+=r;all[1]+=g;all[2]+=bl;allN++;const lab=G.oklab([r,g,bl]);if(Math.hypot(lab[1],lab[2])<0.035){grey[0]+=r;grey[1]+=g;grey[2]+=bl;greyN++}}
+  if(!allN)return;
+  const neutral=greyN>allN*0.01,lms=G.mul(CAT16,neutral?grey:all),k=neutral?1:0.5;
+  const t=Math.log2(lms[2]/lms[0])/0.9*k,tn=-Math.log2(lms[0]*2**(0.45*t)/lms[1])/0.28*k;
+  current.edit.temperature=Math.round(Math.max(-60,Math.min(60,t*100)));current.edit.tint=Math.round(Math.max(-100,Math.min(100,tn*100)));
+  values();afterEdit(true);status('Auto white balance '+(neutral?'from neutral areas':'from the whole frame (few neutral areas)'));
+}
+$('autoBalance').onclick=()=>{autoWhiteBalance();$('autoExposure').click()};
+
+// ---------------------------------------------------------------- hooks into the editor
+function afterEdit(settle){
+  if(!current)return;
+  setLook('CUSTOM');document.querySelectorAll('[data-preset]').forEach(b=>b.classList.remove('active'));
+  save(current);if(settle)settleInteraction();queueRender();
+}
+let lastPhoto=null;
+const UI=window.OctaneUI={};
+// Extension point for other fragments (e.g. profile-ui.html): {id, tab?, cat?, name, keys, build(t), sync?(edit), controls?(blocked)}.
+// build(t) fills t.basic and t.precision; the tool becomes an Inspector section (camera profiles go to the RAW tab).
+UI.addTool=def=>{
+  const tab=def.tab||(def.id==='profile'?'raw':{essentials:'raw',creative:'effects',portrait:'photo',pro:'photo'}[def.cat]||'effects');
+  const t={keys:[],...def};
+  const s=section({id:def.id,tab,title:def.name,keys:t.keys,toggle:false,build(b){t.basic=el('div');t.precision=el('div');b.append(t.basic,t.precision)}});
+  s.sync=e=>t.sync?.(e);s.controls=bl=>t.controls?.(bl);
+  t.build(t);
+  if(tab==='raw')SECTIONS.find(x=>x.id==='decode').el.after(s.el);
+  if(current)t.sync?.(current.edit);
+  return t;
+};
+// Add a photo the server just created (e.g. from a crop) right after its source, and open it.
+UI.addPhoto=(meta,afterId)=>{
+  const a={...meta,edit:{...defaults(),...meta.edit},selected:true},i=assets.findIndex(x=>x.id===afterId);
+  assets.splice(i>=0?i+1:assets.length,0,a);gallerySelection=new Set([a.id]);selectionAnchor=a.id;gallery();choose(a);return a;
+};
+// "New photo from crop": the crop, straighten and lens/perspective corrections are baked into a new library photo
+// at full resolution; colour edits carry over; the original keeps its crop box.
+const FRAMING=['crop','rotation','distortion','caRed','caBlue','lensVignette','lensVigMid','tfVertical','tfHorizontal','tfAspect','tfScale','tfOffsetX','tfOffsetY'];
+const hasFraming=e=>!!e&&FRAMING.some(k=>JSON.stringify(e[k]??defaults()[k])!==JSON.stringify(defaults()[k]));
+let cropCopyBusy=false;
+async function newPhotoFromCrop(){
+  if(!current||cropCopyBusy)return;
+  if(cropping)exitCrop(true);
+  const a=current;if(!hasFraming(a.edit)){status('Crop or straighten the photo first.');return}
+  cropCopyBusy=true;document.querySelectorAll('.crop-copy').forEach(b=>b.disabled=true);status('Making a new photo from the crop…');
+  try{await flushSaves();const meta=await(await jsonPost('/api/assets/'+a.id+'/crop-copy',{})).json();UI.addPhoto(meta,a.id);status('New photo from the crop · '+meta.width+' × '+meta.height+' · the original keeps its crop box')}
+  catch(e){status(e.message);nativeAlert(e.message,{level:'error',title:'New photo from crop'})}
+  finally{cropCopyBusy=false;syncCropCopy()}
+}
+function syncCropCopy(){document.querySelectorAll('.crop-copy').forEach(b=>b.disabled=cropCopyBusy||!current||(!cropping&&!hasFraming(current.edit)));const n=$('aiCropNote');if(n)n.hidden=!hasFraming(current?.edit)}
+const cropCopyBtn=()=>el('button',{type:'button',class:'crop-copy',title:'Bake the crop, straighten and lens corrections into the pixels of a new photo (for AI tools on just that area); the original keeps its crop box',onclick:newPhotoFromCrop,text:'Bake crop into new photo'});
+$('cropClear').before(ratioSelect(),flipButton());
+// Apply crop with "Keep original" on (the default): the crop is saved as a new photo, a version that shares the RAW
+// and keeps its crop non-destructive (re-crop or Ctrl+Z any time), and the photo you started from stays exactly as
+// it was. On a version, or with the switch off, Apply changes the photo itself (Ctrl+Z undoes it).
+const keepOriginal=el('input',{type:'checkbox',id:'cropKeepOriginal'});keepOriginal.checked=store.get('cropKeepOriginal',true);
+keepOriginal.onchange=()=>store.set('cropKeepOriginal',keepOriginal.checked);
+$('cropApply').before(el('label',{class:'crop-keep',title:'Save the crop as a new photo and leave this photo as it was'},keepOriginal,document.createTextNode('Keep original')));
+const isVersion=a=>!!(a?.versionOf||a?.cropOf);
+$('cropApply').onclick=async()=>{
+  const a=current;if(!a||!cropping||!cropDraft)return;
+  if(!keepOriginal.checked||isVersion(a))return exitCrop(true);
+  const crop=cropDraft.w>.999&&cropDraft.h>.999?null:clone(cropDraft),rotation=cropRotation;
+  exitCrop(false);  // the original keeps the framing it had
+  if(JSON.stringify(crop)===JSON.stringify(a.edit.crop||null)&&rotation===(a.edit.rotation||0))return;
+  status('Saving the crop as a new photo…');
+  try{await flushSaves();const meta=await(await jsonPost('/api/assets/'+a.id+'/version',{edit:{...clone(a.edit),crop,rotation}})).json();
+    UI.addPhoto(meta,a.id);status('Crop saved as “'+meta.name+'” · the original is unchanged')}
+  catch(e){status(e.message);nativeAlert(e.message,{level:'error',title:'Apply crop'})}
+};
+SECTIONS.find(s=>s.id==='cropping').body.querySelector('.btn-row').append(cropCopyBtn());
+SECTIONS.find(s=>s.id==='ai').body.prepend(el('p',{class:'note',id:'aiCropNote',hidden:true,text:'This photo is cropped: AI tools make a new photo from the crop, so they work on just that area. The original keeps its crop box.'}));
+UI.values=e=>{
+  syncCropCopy();
+  for(const key of rowsByKey.keys())syncAll(key);
+  $('viewTransform').value=e.view||'auto';
+  $('hlCheck').checked=(e.hlRecon??100)>0;
+  $('wbMode').value=(e.temperature||e.tint)?'custom':'shot';
+  for(const s of SECTIONS){s.sync?.(e);s.body._sync?.()}
+  syncSections();syncLooks();
+  if(current&&lastPhoto!==current.id){lastPhoto=current.id;history(current);updateTitles();if(fxOn)refreshLooks()}
+  updateUndo();updateMeta();
+};
+UI.controls=blocked=>{
+  syncCropCopy();
+  for(const id of ['viewTransform','hlCheck','wbMode','autoBalance','lookSelect','sourceLook'])$(id).disabled=blocked;
+  for(const s of SECTIONS){s.controls?.(blocked);s.body._controls?.(blocked)}
+  for(const list of rowsByKey.values())for(const r of list){r.box.disabled=r.input.disabled;if(r.mirror)r.mirror.disabled=r.input.disabled}
+  document.querySelectorAll('.picker,.mask-btn').forEach(p=>p.disabled=blocked||G.state!=='ready');
+  document.querySelectorAll('.wheel').forEach(w=>w.style.opacity=blocked?.5:1);
+};
+// Any slider input (including the editor's own handlers) keeps value boxes, wheels and mirrors in step.
+let wheelRaf=0;
+document.addEventListener('input',e=>{const k=e.target.id;if(k&&rowsByKey.has(k))syncAll(k);if(!wheelRaf)wheelRaf=requestAnimationFrame(()=>{wheelRaf=0;if(current)SECTIONS.find(s=>s.id==='grading').sync(current.edit)})},true);
+
+// ---------------------------------------------------------------- titles, EXIF strip, file info, looks
+function updateTitles(){const a=current;title.textContent=a?'Octane  —  '+a.name:'Octane';inspTitle.textContent=a?'Media Pool - '+a.name:'Inspector';document.title=a?a.name+' — Octane':'Octane'}
+function updateMeta(){
+  const a=current;metaLine.replaceChildren();
+  if(a){const parts=[a.iso&&['ISO',a.iso],a.shutter&&['',(a.shutter<1?'1/'+Math.round(1/a.shutter):a.shutter)+' s'],a.aperture&&['F',a.aperture],a.focalLength&&['',a.focalLength+' mm'],a.camera&&['',a.camera],a.lens&&a.lens!=='Lens not recorded'&&['',a.lens]].filter(Boolean);
+    for(const [k,v] of parts)metaLine.append(el('span',{},k?document.createTextNode(k+' '):null,el('b',{text:String(v)})))}
+  const f=SECTIONS.find(x=>x.id==='fileinfo');
+  if(f&&a){f.dl.replaceChildren();for(const [k,v] of [['Name',a.name],['Format',a.format||'RAW'],['Size',a.width+' × '+a.height],['Decoder',a.decoder],['Working space',a.workingSpace||'Linear Rec.2020'],['Profile',a.colorProfile],['GPU preview',G.base&&G.base.id===a.id?G.base.w+' × '+G.base.h:null]])f.dl.append(el('div',{},el('b',{text:k+': '}),document.createTextNode(v||'—')))}
+  const h=SECTIONS.find(x=>x.id==='history'),hist=a&&histories.get(a.id);if(h)h.text.textContent=hist?hist.undo.length+' step'+(hist.undo.length===1?'':'s')+' to undo · '+hist.redo.length+' to redo':'No edits yet.';
+}
+document.addEventListener('octane-gpu',updateMeta);
+const presetButtons=[...document.querySelectorAll('[data-preset]')];
+lookSelect.append(el('option',{value:'',text:'Default (Original)'}),...presetButtons.map(b=>el('option',{value:b.dataset.preset,text:b.textContent.trim()})));
+const sourceLook=$('sourceLook');sourceLook.append(...[...lookSelect.options].map(o=>o.cloneNode(true)));
+const applyLook=v=>{if(!current)return;if(!v){const old=current.edit;current.edit={...defaults(),exposure:old.exposure,temperature:old.temperature,...Object.fromEntries(LOOK_KEEP.map(k=>[k,clone(old[k])])),frame:clone(frameSettings())};values();controls();afterEdit(true);return}document.querySelector(`[data-preset="${v}"]`)?.click()};
+lookSelect.onchange=()=>applyLook(lookSelect.value);sourceLook.onchange=()=>applyLook(sourceLook.value);
+function syncLooks(){const a=presetButtons.find(b=>b.classList.contains('active'));const v=a?a.dataset.preset:'';lookSelect.value=v;sourceLook.value=v;looksLib.querySelectorAll('.look-tile').forEach(t=>t.setAttribute('aria-pressed',String(t.dataset.look===v)))}
+presetButtons.forEach(b=>b.addEventListener('click',()=>setTimeout(syncLooks)));
+let looksToken=0;
+async function refreshLooks(){
+  const token=++looksToken;
+  looksLib.replaceChildren(...presetButtons.map(b=>{const t=el('button',{type:'button',class:'look-tile','data-look':b.dataset.preset,'aria-pressed':String(b.classList.contains('active'))},el('span',{class:'look-blank'}),el('span',{text:b.textContent.trim()}));t.onclick=()=>b.click();return t}));
+  if(!current||!G.live())return;
+  if(!G.base||G.base.id!==current.id){await G.renderCurrent();if(token!==looksToken)return}
+  const old=current.edit,edits=presetButtons.map(b=>({...defaults(),temperature:old.temperature,...clone(presets[b.dataset.preset]),exposure:old.exposure,...Object.fromEntries(LOOK_KEEP.map(k=>[k,clone(old[k])]))}));
+  const urls=await G.looks(edits,220);if(token!==looksToken)return;
+  looksLib.querySelectorAll('.look-tile').forEach((t,i)=>{if(urls[i])t.firstChild.replaceWith(el('img',{src:urls[i],alt:''}))});
+}
+
+// ---------------------------------------------------------------- undo / redo (per photo, bursts coalesced)
+const histories=new Map();
+function history(a){let h=histories.get(a.id);if(!h){h={undo:[],redo:[],last:JSON.stringify(a.edit),open:false,timer:0};histories.set(a.id,h)}return h}
+function closeBurst(a,h){if(h.open){clearTimeout(h.timer);h.open=false;h.last=JSON.stringify(a.edit)}}
+const editorSave=save;
+save=function(a){
+  const h=history(a),now=JSON.stringify(a.edit);
+  if(now!==h.last){
+    if(!h.open){h.undo.push(h.last);if(h.undo.length>300)h.undo.shift();h.redo=[];h.open=true}
+    clearTimeout(h.timer);h.timer=setTimeout(()=>{h.open=false;h.last=JSON.stringify(a.edit);updateUndo();updateMeta()},500);
+  }
+  updateUndo();syncCropCopy();return editorSave(a);
+};
+function step(dir){
+  const a=current;if(!a||cropping||exportBusy)return;
+  const h=history(a);closeBurst(a,h);
+  const from=dir<0?h.undo:h.redo,to=dir<0?h.redo:h.undo;if(!from.length)return;
+  to.push(h.last);h.last=from.pop();a.edit={...defaults(),...JSON.parse(h.last)};
+  values();controls();editorSave(a);queueRender();updateUndo();updateMeta();
+  status(dir<0?'Undo':'Redo');
+}
+function updateUndo(){const h=current&&histories.get(current.id);$('undoEdit').disabled=!h||!(h.undo.length||h.open);$('redoEdit').disabled=!h||!h.redo.length}
+$('undoEdit').onclick=()=>step(-1);$('redoEdit').onclick=()=>step(1);
+
+// ---------------------------------------------------------------- scopes (Resolve style) and readouts
+const scopeSel=el('select',{class:'scope-select',id:'scopeMode','aria-label':'Scope'},...[['histogram','Histogram'],['waveform','Waveform'],['parade','Parade'],['vector','Vectorscope']].map(([v,t])=>el('option',{value:v,text:t})));
+const scopeTitle=el('span',{class:'sec-title',text:'Scopes'});
+const scopeHead=el('div',{class:'sec-head',title:'Click to collapse or expand'},el('span',{class:'chev','aria-hidden':'true'}),scopeTitle,scopeSel);
+scopes.append(scopeHead,
+  el('canvas',{id:'scopeCanvas',width:'720',height:'360'}),
+  el('div',{class:'scope-opts'},el('select',{id:'scopeSpace','aria-label':'Scope space'},el('option',{value:'display',text:'Display'}),el('option',{value:'scene',text:'Scene (log)'})),
+    el('label',{},el('input',{type:'checkbox',id:'gamutWarn'}),document.createTextNode('Gamut')),el('label',{},el('input',{type:'checkbox',id:'clipWarn'}),document.createTextNode('Clipping'))),
+  el('div',{class:'readout',id:'readout',text:'Hover the photo for scene and display values.'}));
+let scopeMode=store.get('scope','histogram');scopeSel.value=scopeMode;
+scopeSel.onchange=()=>{scopeMode=scopeSel.value;store.set('scope',scopeMode);queueRender()};
+$('scopeSpace').value=G.scopes.space=store.get('scopeSpace','display');
+$('scopeSpace').onchange=()=>{G.scopes.space=$('scopeSpace').value;store.set('scopeSpace',G.scopes.space);queueRender()};
+const overlayToggle=(id,flag)=>$(id).addEventListener('change',()=>{G.overlay=$(id).checked?G.overlay|flag:G.overlay&~flag;queueRender()});
+overlayToggle('gamutWarn',G.FLAG.gamut);overlayToggle('clipWarn',G.FLAG.clip);
+function setScopes(on){scopes.classList.toggle('collapsed',!on);scopeHead.setAttribute('aria-expanded',String(on));G.scopes.on=on;store.set('scopes',on);if(on)queueRender()}
+collapsible(scopeHead,scopes,open=>{G.scopes.on=open;store.set('scopes',open);if(open)queueRender()});
+G.scopes.draw=(bins,samples)=>{
+  const c=$('scopeCanvas'),x=c.getContext('2d'),W=c.width,H=c.height,scene=G.scopes.space==='scene',top=30;
+  x.fillStyle='#111';x.fillRect(0,0,W,H);
+  const density=(count,ref)=>count?Math.min(1,Math.log1p(count)/Math.log1p(ref)):0;
+  if(scopeMode!=='vector'){
+    x.font='22px "Segoe UI",sans-serif';x.textAlign='center';
+    for(let i=0;i<=8;i++){const gx=8+i/8*(W-16);x.fillStyle='#d9a400';x.fillText(String(Math.round(i*1023/8)),Math.min(W-24,Math.max(24,gx)),22);x.strokeStyle='#e0b03050';x.beginPath();x.moveTo(gx,top);x.lineTo(gx,H);x.stroke()}
+  }
+  if(scopeMode==='histogram'){
+    const lane=(H-top-6)/3,max=Math.max(1,...[0,1,2].flatMap(ch=>[...bins.subarray(ch*256+2,ch*256+254)]));
+    [[0,'#c83a3a','#ff5c5c'],[1,'#2f9a3a','#5cff6a'],[2,'#2f56b8','#5c8bff']].forEach(([ch,fill,line],k)=>{
+      const y0=top+k*lane+lane-2,yy=i=>y0-Math.min(1,bins[ch*256+i]/max)*(lane-6),xx=i=>8+i/255*(W-16);
+      x.fillStyle=fill+'99';x.beginPath();x.moveTo(8,y0);for(let i=0;i<256;i++)x.lineTo(xx(i),yy(i));x.lineTo(W-8,y0);x.fill();
+      x.strokeStyle=line;x.lineWidth=1.4;x.beginPath();for(let i=0;i<256;i++)i?x.lineTo(xx(i),yy(i)):x.moveTo(xx(i),yy(i));x.stroke();x.lineWidth=1;
+    });
+  }else if(scopeMode==='vector'){
+    const vec=bins.subarray(263168,263168+65536),ref=Math.max(4,Math.max(...vec)*.25),img=x.createImageData(256,256);
+    for(let i=0;i<65536;i++){const v=density(vec[i],ref);if(!v)continue;const px=i&255,py=i>>8,a=(px-128)/127.5*.32,b=(128-py)/127.5*.32,hue=Math.atan2(b,a);
+      img.data[i*4]=180+75*Math.cos(hue);img.data[i*4+1]=180+75*Math.cos(hue-2.1);img.data[i*4+2]=180+75*Math.cos(hue+2.1);img.data[i*4+3]=Math.round(255*(.25+.75*v))}
+    const off=new OffscreenCanvas(256,256);off.getContext('2d').putImageData(img,0,0);
+    const s=H*.94,ox=(W-s)/2,oy=(H-s)/2;x.strokeStyle='#ffffff22';
+    x.beginPath();x.arc(W/2,H/2,s/2,0,7);x.moveTo(W/2-s/2,H/2);x.lineTo(W/2+s/2,H/2);x.moveTo(W/2,H/2-s/2);x.lineTo(W/2,H/2+s/2);x.stroke();
+    x.drawImage(off,ox,oy,s,s);
+    const skin=52.9*Math.PI/180;x.strokeStyle='#ffcf9a90';x.setLineDash([6,5]);x.beginPath();x.moveTo(W/2,H/2);x.lineTo(W/2+Math.cos(skin)*s/2,H/2-Math.sin(skin)*s/2);x.stroke();x.setLineDash([]);
+  }else{
+    const parade=scopeMode==='parade',chans=parade?[0,1,2]:[3],tint=[[255,90,90],[90,255,110],[100,140,255],[225,232,240]];
+    const img=x.createImageData(256*chans.length,256),ref=Math.max(6,samples/65536*24);
+    chans.forEach((ch,k)=>{for(let col=0;col<256;col++)for(let lv=0;lv<256;lv++){const v=density(bins[1024+(ch*256+col)*256+lv],ref);if(!v)continue;const o=((255-lv)*256*chans.length+k*256+col)*4,cc=tint[ch];img.data[o]=cc[0];img.data[o+1]=cc[1];img.data[o+2]=cc[2];img.data[o+3]=Math.round(255*(.12+.88*v))}});
+    const off=new OffscreenCanvas(img.width,256);off.getContext('2d').putImageData(img,0,0);
+    x.drawImage(off,8,top,W-16,H-top-4);
+    if(scene){x.strokeStyle='#ffd27a55';const y=top+(H-top-4)*(1-8/12);x.beginPath();x.moveTo(0,y);x.lineTo(W,y);x.stroke()}
+  }
+  if(scene){x.fillStyle='#ffffff66';x.font='20px "Segoe UI",sans-serif';x.textAlign='right';x.fillText('scene · −8…+4 EV',W-10,H-10)}
+};
+let probeRaf=0,probeEvt=null;
+$('photoSurface').addEventListener('pointermove',e=>{
+  if(!G.scopes.on||!G.base||cropping||!current)return;probeEvt=e;
+  if(probeRaf)return;probeRaf=requestAnimationFrame(async()=>{probeRaf=0;const ev=probeEvt,r=canvas.getBoundingClientRect(),px=(ev.clientX-r.left)/r.width*G.base.w,py=(ev.clientY-r.top)/r.height*G.base.h;
+    if(px<0||py<0||px>=G.base.w||py>=G.base.h)return;
+    const v=await G.probe(px,py);if(!v)return;
+    const f=n=>n.toFixed(3),ev2=Math.log2(Math.max(v.Y,1e-6)/.18),C=Math.hypot(v.lab[1],v.lab[2]);
+    $('readout').innerHTML=`<b>Scene</b> ${f(v.scene[0])} ${f(v.scene[1])} ${f(v.scene[2])} · ${(ev2>=0?'+':'')+ev2.toFixed(2)} EV &nbsp; <b>Display</b> ${v.display.map(n=>Math.round(n*1023)).join(' ')}<br><b>OkLCh</b> ${v.lab[0].toFixed(2)} ${C.toFixed(3)} ${Math.round(v.hue)}°${v.gamut?' · <span class="warn">outside sRGB</span>':''}`;
+  })});
+
+// ---------------------------------------------------------------- panels, modes, full screen, colour-critical
+let fxOn=false;
+function setPanels(){
+  const poolOn=store.get('pool',true);
+  body.classList.toggle('no-pool',!poolOn);body.classList.toggle('no-insp',!store.get('insp',true));
+  poolBtn.setAttribute('aria-pressed',String(poolOn&&!fxOn));fxBtn.setAttribute('aria-pressed',String(poolOn&&fxOn));inspBtn.setAttribute('aria-pressed',String(store.get('insp',true)));
+  poolTitle.textContent=fxOn?'Effects Library':'Media Pool';poolBin.textContent=fxOn?'Film looks':'Master';$('gallery').hidden=fxOn;looksLib.hidden=!fxOn;poolFoot.hidden=fxOn;
+  requestAnimationFrame(()=>{fitPreview();if(current&&body.dataset.mode!=='catalog')queueRender()});
+}
+poolBtn.onclick=()=>{if(fxOn&&store.get('pool',true)){fxOn=false}else{fxOn=false;store.set('pool',!store.get('pool',true))}setPanels()};
+fxBtn.onclick=()=>{fxOn=!(fxOn&&store.get('pool',true));store.set('pool',true);setPanels();if(fxOn)refreshLooks()};
+inspBtn.onclick=()=>{store.set('insp',!store.get('insp',true));setPanels()};
+metaBtn.onclick=()=>{store.set('insp',true);setPanels();showTab('file')};
+function setMode(mode){
+  if(mode==='looks'){fxOn=true;store.set('pool',true);setPanels();refreshLooks();mode='edit'}
+  body.dataset.mode=mode;store.set('mode',mode);
+  albumBtn.setAttribute('aria-pressed',String(mode==='catalog'));pages.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-current',String(b.dataset.page===mode)));
+  if(mode==='catalog'&&fxOn){fxOn=false;setPanels()}
+  requestAnimationFrame(()=>{fitPreview();if(mode!=='catalog'&&current)queueRender()});
+}
+albumBtn.onclick=()=>setMode(body.dataset.mode==='catalog'?'edit':'catalog');
+// Photo Album: a plain click opens the photo in the Photo page; Ctrl/Shift-click selects without leaving.
+$('gallery').addEventListener('click',e=>{if(body.dataset.mode!=='catalog'||!e.target.closest('.thumb-card button')||e.ctrlKey||e.metaKey||e.shiftKey)return;setTimeout(()=>setMode('edit'))});
+function setCritical(on){body.classList.toggle('critical',on);$('criticalToggle').setAttribute('aria-pressed',String(on));store.set('critical',on)}
+$('criticalToggle').onclick=()=>setCritical(!body.classList.contains('critical'));
+function setFullscreen(on){body.classList.toggle('fs',on);if(!on)body.classList.remove('fs-panel');requestAnimationFrame(fitPreview)}
+$('compare').addEventListener('click',()=>setTimeout(()=>$('vtCompare').setAttribute('aria-pressed',String(comparing))));
+
+// ---------------------------------------------------------------- command palette (Ctrl+K)
+const palette=el('div',{id:'palette',hidden:true,role:'dialog','aria-label':'Search tools and actions'});
+const paletteInput=el('input',{type:'search',placeholder:'Search tools and actions…','aria-label':'Search tools and actions'}),paletteList=el('div',{class:'palette-list',role:'listbox'});
+palette.append(el('div',{class:'palette-box'},paletteInput,paletteList));document.body.append(palette);
+const ACTIONS=[['Import photos','',()=>$('import').click()],['Quick Export','',()=>$('export').click()],['Crop and straighten','',()=>$('cropToggle').click()],
+ ['Compare with original','\\',()=>$('compare').click()],['Auto Balance','',()=>$('autoBalance').click()],['Auto exposure','',()=>$('autoExposure').click()],['Undo','Ctrl+Z',()=>step(-1)],['Redo','Ctrl+Shift+Z',()=>step(1)],
+ ['Scopes','S',()=>setScopes(scopes.classList.contains('collapsed'))],['Colour-critical mode','C',()=>setCritical(!body.classList.contains('critical'))],['Full-screen viewer','F',()=>setFullscreen(!body.classList.contains('fs'))],
+ ['Photo Album','G',()=>setMode('catalog')],['Photo page','E',()=>setMode('edit')],['Looks library','L',()=>setMode('looks')],['Media Pool','',()=>poolBtn.click()],['Inspector','',()=>inspBtn.click()],
+ ['Reset all adjustments','',()=>$('reset').click()],['AI tools setup','',()=>$('aiBtn')?.click()],['Select all photos','Ctrl+A',()=>$('selectAll').click()]];
+let paletteIndex=0;
+function paletteItems(){
+  const q=paletteInput.value.trim().toLowerCase();
+  const secs=SECTIONS.map(s=>({label:s.title,hint:TABS.find(t=>t[0]===s.tab)?.[1]||'',run:()=>{setMode('edit');store.set('insp',true);setPanels();showTab(s.tab);s.el.classList.remove('collapsed');s.el.scrollIntoView({block:'start'})}}));
+  return [...secs,...ACTIONS.map(([label,hint,run])=>({label,hint,run}))].filter(i=>!q||i.label.toLowerCase().includes(q)||i.hint.toLowerCase().includes(q));
+}
+function renderPalette(){const items=paletteItems();paletteIndex=Math.max(0,Math.min(paletteIndex,items.length-1));
+  paletteList.replaceChildren(...items.map((i,n)=>{const b=el('button',{type:'button',class:'palette-item',role:'option','aria-selected':String(n===paletteIndex)},el('span',{text:i.label}),el('small',{text:i.hint}));b.onclick=()=>{closePalette();i.run()};return b}))}
+function openPalette(){palette.hidden=false;paletteInput.value='';paletteIndex=0;renderPalette();paletteInput.focus()}
+function closePalette(){palette.hidden=true}
+$('paletteOpen').onclick=openPalette;
+palette.addEventListener('pointerdown',e=>{if(e.target===palette)closePalette()});
+paletteInput.addEventListener('input',()=>{paletteIndex=0;renderPalette()});
+paletteInput.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closePalette()}
+  else if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();paletteIndex+=e.key==='ArrowDown'?1:-1;renderPalette()}
+  else if(e.key==='Enter'){e.preventDefault();const items=paletteItems(),i=items[Math.max(0,Math.min(paletteIndex,items.length-1))];if(i){closePalette();i.run()}}});
+
+// ---------------------------------------------------------------- section search (like darktable's module search)
+// Typing filters the Inspector to the sections whose name, controls or synonyms match, across all four tabs, and
+// opens the matches. Esc, the clear button or a tab click brings the tab back.
+const SEC_WORDS={decode:'white balance wb highlights reconstruction',profile:'colour color camera profile dcp icc colorchecker calibration',
+  basic:'exposure contrast highlights shadows whites blacks tone',detail:'sharpen sharpening noise reduction nr denoise grain',
+  lens:'distortion vignetting chromatic aberration ca fringe',cropping:'crop rotate straighten aspect ratio instagram print panorama',looks:'presets lut film style',
+  mypresets:'presets styles user',adjust:'temperature tint vibrance saturation white balance',curve:'curves rgb luma parametric tone',
+  mixer:'hsl hue saturation luminance colour color',pointColor:'selective colour color point',grading:'colour color wheels split toning lift gamma gain',
+  skin:'portrait skin tones',bw:'monochrome grayscale greyscale black white',transform:'perspective keystone upright geometry',
+  effects:'vignette grain dehaze texture clarity',calibration:'primaries colour color calibration',frame:'border mat',
+  ai:'denoise enlarge upscale super resolution remove heal',metadata:'exif iptc keywords rating',history:'undo snapshots',
+  performance:'gpu speed timing',outputcheck:'gamut soft proof clipping'};
+const searchInput=el('input',{type:'search',placeholder:'Search sections',autocomplete:'off',spellcheck:'false','aria-label':'Search Inspector sections (Ctrl+F)',title:'Search sections (Ctrl+F)'});
+const searchCount=el('span',{class:'insp-search-count','aria-live':'polite'});
+const searchClear=el('button',{type:'button',class:'insp-search-clear',title:'Clear search (Esc)','aria-label':'Clear search',hidden:true,text:'✕'});
+const searchEmpty=el('p',{class:'insp-search-empty',hidden:true,text:'No sections match. Ctrl+K also searches actions.'});
+insp.insertBefore(el('div',{class:'insp-search',role:'search'},icon('search'),searchInput,searchCount,searchClear),scroll);
+scroll.prepend(searchEmpty);
+const tabLabel=id=>TABS.find(t=>t[0]===id)?.[1]||'';
+function runSearch(){
+  const q=searchInput.value.trim().toLowerCase();
+  if(!q){endSearch(true);return}
+  // Light stemming, so "vignette" finds "Vignetting" and "curves" finds "Curve".
+  const words=q.split(/\s+/).map(w=>w.length>4?w.replace(/(ing|ed|es|e|s)$/,''):w);
+  if(!insp.classList.contains('searching')){insp.classList.add('searching');for(const b of Object.values(tabBodies))b.hidden=false;scopes.hidden=true}
+  searchClear.hidden=false;
+  let n=0;
+  for(const [tab,tb] of Object.entries(tabBodies))for(const sec of tb.querySelectorAll(':scope>.sec')){
+    const title=sec.querySelector('.sec-title')?.textContent||'';
+    const labels=[...sec.querySelectorAll('.row-label,.sub,.control-name,.sec-body label,.sec-body button')].filter(l=>l.textContent.trim());
+    const hay=(title+' '+(SEC_WORDS[sec.dataset.sec]||'')+' '+labels.map(l=>l.textContent).join(' ')).toLowerCase();
+    const match=words.every(w=>hay.includes(w));
+    sec.classList.toggle('search-miss',!match);
+    for(const l of labels)l.classList.toggle('hit',match&&words.some(w=>l.textContent.toLowerCase().includes(w)));
+    const head=sec.querySelector(':scope>.sec-head');
+    if(match){
+      n++;
+      if(head&&!head.querySelector('.sec-tab'))head.querySelector('.sec-title')?.after(el('span',{class:'sec-tab',text:tabLabel(tab)}));
+      // Open collapsed matches for now; endSearch() closes them again.
+      if(sec.classList.contains('collapsed')){sec.classList.remove('collapsed');sec.dataset.searchOpened='1';head?.setAttribute('aria-expanded','true')}
+    }else if(sec.dataset.searchOpened){sec.classList.add('collapsed');delete sec.dataset.searchOpened;head?.setAttribute('aria-expanded','false')}
+  }
+  searchCount.textContent=n?String(n):'';searchEmpty.hidden=n>0;scroll.scrollTop=0;
+}
+function endSearch(restoreTab){
+  insp.classList.remove('searching');
+  searchInput.value='';searchClear.hidden=true;searchCount.textContent='';searchEmpty.hidden=true;
+  for(const sec of insp.querySelectorAll('.sec.search-miss'))sec.classList.remove('search-miss');
+  for(const h of insp.querySelectorAll('.hit'))h.classList.remove('hit');
+  for(const sec of insp.querySelectorAll('.sec[data-search-opened]')){delete sec.dataset.searchOpened;sec.classList.add('collapsed');sec.querySelector(':scope>.sec-head')?.setAttribute('aria-expanded','false')}
+  if(restoreTab)showTab(activeTab);
+}
+function focusSearch(){if(body.dataset.mode!=='edit')setMode('edit');if(body.classList.contains('no-insp')){store.set('insp',true);setPanels()}searchInput.focus();searchInput.select()}
+searchInput.addEventListener('input',runSearch);
+searchInput.addEventListener('keydown',e=>{
+  if(e.key==='Escape'){e.preventDefault();e.stopPropagation();if(searchInput.value)endSearch(true);else searchInput.blur()}
+  else if(e.key==='Enter'){e.preventDefault();const first=scroll.querySelector('.sec:not(.search-miss):not([hidden])');if(first){first.scrollIntoView({block:'start'});first.querySelector('.sec-head')?.focus()}}
+});
+searchClear.onclick=()=>{endSearch(true);searchInput.focus()};
+
+// ---------------------------------------------------------------- keyboard
+document.addEventListener('keydown',e=>{
+  if(e.isComposing||document.querySelector('.drawer.open'))return;
+  const ctrl=e.ctrlKey||e.metaKey,k=e.key.toLowerCase();
+  if(ctrl&&k==='k'){e.preventDefault();palette.hidden?openPalette():closePalette();return}
+  if(ctrl&&k==='f'&&!e.shiftKey&&!e.altKey&&palette.hidden&&!cropping){e.preventDefault();focusSearch();return}
+  if(cropping&&palette.hidden&&k==='x'&&!ctrl&&!e.altKey&&!e.repeat&&!(e.target instanceof Element&&e.target.closest('input:not([type=range]):not([type=checkbox]),textarea,select'))){e.preventDefault();flipCropRatio();return}
+  if(!palette.hidden||cropping)return;
+  const typing=e.target instanceof Element&&e.target.closest('input:not([type=range]):not([type=checkbox]),textarea,select,[contenteditable=true]');
+  if(ctrl&&!e.altKey&&(k==='z'||k==='y')){if(typing)return;e.preventDefault();step(k==='y'||e.shiftKey?1:-1);return}
+  if(typing||ctrl||e.altKey)return;
+  if(e.key==='Escape'&&body.classList.contains('fs')){e.preventDefault();setFullscreen(false);return}
+  if(e.key==='Tab'&&body.classList.contains('fs')){e.preventDefault();body.classList.toggle('fs-panel');return}
+  if(e.repeat)return;
+  const run={e:()=>setMode('edit'),l:()=>setMode('looks'),g:()=>setMode('catalog'),s:()=>setScopes(scopes.classList.contains('collapsed')),c:()=>setCritical(!body.classList.contains('critical')),f:()=>setFullscreen(!body.classList.contains('fs')),'\\':()=>$('compare').click()}[e.key==='\\'?'\\':k];
+  if(run){e.preventDefault();run()}
+});
+
+// Export colour space: only the engine-rendered formats (16-bit PNG, compact HEIF) can be Display P3.
+$('exportSpace').value=store.get('exportSpace','srgb');
+const syncSpace=()=>{const engine=['png','compactHEIF'].includes($('exportFormat').value);$('exportSpace').disabled=!engine;if(!engine)$('exportSpace').value='srgb';else $('exportSpace').value=store.get('exportSpace','srgb');$('exportSpaceNote').hidden=$('exportSpace').value!=='p3'};
+$('exportSpace').addEventListener('change',()=>{store.set('exportSpace',$('exportSpace').value);syncSpace()});
+$('exportFormat').addEventListener('change',syncSpace);syncSpace();
+
+fetch('/api/gpu').then(r=>r.json()).then(info=>{$('diagExportGpu').textContent=info.ok?info.device+' · '+info.backend_type:info.error}).catch(()=>{});
+showTab(activeTab);setScopes(store.get('scopes',true));setCritical(store.get('critical',false));setPanels();setMode(store.get('mode','edit')==='catalog'?'catalog':'edit');
+UI.values(current?.edit||defaults());controls();
+})();
+</script>

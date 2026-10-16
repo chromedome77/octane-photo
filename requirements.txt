@@ -1,0 +1,9 @@
+rawpy
+numpy
+pillow
+pillow-heif
+opencv-python-headless
+wgpu
+pywebview
+pyinstaller
+onnxruntime-directml
