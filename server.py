@@ -164,10 +164,11 @@ def place_after(source,ident):
 # Files a version shares with its source by hard link: never written in place (the original is read-only; AI layers
 # are replaced atomically by engine.write_base), so a link is safe and costs no disk space. Everything else is copied.
 SHARED_FILES=(engine.AI_BASE,engine.AI_PROXY)
-def make_version(p,meta,edit):
+def make_version(p,meta,edit,label='crop'):
     """New library photo from the same original with its own edit (a virtual copy, like Lightroom's). Apply crop
     uses it so the source photo stays exactly as it was while the version keeps a non-destructive crop that can be
-    re-cropped or undone at any time. Named '<name> (crop)', '(crop 2)'..., placed right after its source."""
+    re-cropped or undone at any time; AI tools use it so their baked pixels never land on an original. Named
+    '<name> (<label>)', '(<label> 2)'..., placed right after its source."""
     edit=validate_recipe(edit)
     ident=uuid.uuid4().hex;q=LIB/ident;q.mkdir()
     try:
@@ -179,8 +180,8 @@ def make_version(p,meta,edit):
             else:shutil.copy2(f,q/f.name)
         stem,ext=os.path.splitext(meta['name'])
         with LOCK:names={json.loads(r.read_text()).get('name') for r in LIB.glob('*/meta.json')}
-        name=stem+' (crop)'+ext;n=2
-        while name in names:name=f'{stem} (crop {n}){ext}';n+=1
+        name=f'{stem} ({label}){ext}';n=2
+        while name in names:name=f'{stem} ({label} {n}){ext}';n+=1
         new={k:copy.deepcopy(v) for k,v in meta.items() if k not in ('thumb','versionOf')}
         new.update(id=ident,name=name,created=time.time(),edit=edit,versionOf={'id':p.name,'name':meta['name']})
         render(q/meta['original'],edit,q/'preview.png',1600,background=True)
@@ -577,12 +578,18 @@ class Handler(BaseHTTPRequestHandler):
                 mask=self.rfile.read(n) if n else None
                 label={'denoise':'AI noise reduction','detail':'Detail enhance','enlarge':'AI enlarge','remove':'Removing area','deblur':'Camera shake removal','dehaze':'Haze removal','sharpen':'AI sharpen'}[op]
                 def work(job):
-                    # A cropped photo: the tool works on a new photo made from the crop; the original keeps its crop box.
+                    # AI edits bake pixels, so they never land on an original: a cropped photo gets a new photo made
+                    # from the crop (the original keeps its crop box), an uncropped original a version sharing its RAW.
+                    # A photo that is already a version, a crop photo or an AI result takes further AI edits itself
+                    # (Revert AI edits undoes them). Masks, brushes and other settings never need a copy.
                     target,created=p,False
                     if has_framing(validate_recipe(meta['edit'])):
                         job.message='Making a new photo from the crop…'
                         target,_=make_crop_copy(p,meta);created=True
                         params.pop('crop',None)  # the painted area already covers the whole new photo
+                    elif not (meta.get('versionOf') or meta.get('cropOf') or meta.get('ai')):
+                        job.message='Making a new photo for the AI edit…'
+                        target,_=make_version(p,meta,meta['edit'],'AI '+op);created=True
                     tmeta=json.loads((target/'meta.json').read_text())
                     result=ai.apply_op(INTERACTIVE_WORKER.engine,target,target/tmeta['original'],op,params,mask,job)
                     with LOCK:

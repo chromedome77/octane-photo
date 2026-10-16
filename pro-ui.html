@@ -1010,7 +1010,10 @@ async function newPhotoFromCrop(){
   catch(e){status(e.message);nativeAlert(e.message,{level:'error',title:'New photo from crop'})}
   finally{cropCopyBusy=false;syncCropCopy()}
 }
-function syncCropCopy(){document.querySelectorAll('.crop-copy').forEach(b=>b.disabled=cropCopyBusy||!current||(!cropping&&!hasFraming(current.edit)));const n=$('aiCropNote');if(n)n.hidden=!hasFraming(current?.edit)}
+function syncCropCopy(){document.querySelectorAll('.crop-copy').forEach(b=>b.disabled=cropCopyBusy||!current||(!cropping&&!hasFraming(current.edit)));const n=$('aiCropNote');if(n){const t=aiNoteText(current);n.hidden=!t;n.textContent=t}}
+// What the AI panel says about where an AI edit goes (server.py: AI edits never land on an original).
+function aiNoteText(a){if(!a)return '';if(hasFraming(a.edit))return 'This photo is cropped: AI tools make a new photo from the crop, so they work on just that area. The original keeps its crop box.';
+  return a.versionOf||a.cropOf||a.ai?'AI edits apply to this copy; Revert AI edits undoes them.':'AI edits make a new photo, so this original stays exactly as it is.'}
 const cropCopyBtn=()=>el('button',{type:'button',class:'crop-copy',title:'Bake the crop, straighten and lens corrections into the pixels of a new photo (for AI tools on just that area); the original keeps its crop box',onclick:newPhotoFromCrop,text:'Bake crop into new photo'});
 $('cropClear').before(ratioSelect(),flipButton());
 // Apply crop with "Keep original" on (the default): the crop is saved as a new photo, a version that shares the RAW
@@ -1032,7 +1035,7 @@ $('cropApply').onclick=async()=>{
   catch(e){status(e.message);nativeAlert(e.message,{level:'error',title:'Apply crop'})}
 };
 SECTIONS.find(s=>s.id==='cropping').body.querySelector('.btn-row').append(cropCopyBtn());
-SECTIONS.find(s=>s.id==='ai').body.prepend(el('p',{class:'note',id:'aiCropNote',hidden:true,text:'This photo is cropped: AI tools make a new photo from the crop, so they work on just that area. The original keeps its crop box.'}));
+SECTIONS.find(s=>s.id==='ai').body.prepend(el('p',{class:'note',id:'aiCropNote',hidden:true}));
 UI.values=e=>{
   syncCropCopy();
   for(const key of rowsByKey.keys())syncAll(key);

@@ -260,6 +260,11 @@ AI-style layer (`ai_base.png`), so the new photo stays editable; **Revert AI edi
 AI tools on a cropped photo work the same way: they first make the new photo from the crop and run on that, so
 AI enlarge works on just the cropped area (the size shown is the crop's), and the original is untouched.
 
+**AI edits never change an original.** AI tools bake pixels, so on an uncropped original they first make a new photo
+("*name* (AI enlarge)", "(AI denoise)"...), a version sharing the RAW, and run on that. A photo that is already a
+copy (a crop version, a photo made from a crop, or an earlier AI result) takes further AI edits itself, and **Revert
+AI edits** undoes them. Settings that are easy to reset (exposure, masks, brushes, healing spots) never make copies.
+
 ## Filmstrip exports
 
 For the **35 mm JPEG sheet** and the **interactive HTML filmstrip**, the Export drawer shows a **Photos** picker: click
