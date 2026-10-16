@@ -121,6 +121,15 @@ body.pro .film-pick[aria-pressed=true] img{opacity:1;filter:none}
 body.pro .film-pick::after{content:'';position:absolute;top:4px;right:4px;width:11px;height:11px;border-radius:50%;border:1.5px solid #ddd;background:#0009}
 body.pro .film-pick[aria-pressed=true]::after{border-color:var(--accent);background:var(--accent)}
 body.pro .film-pick-hint{margin:6px 0 0;color:var(--faint);font-size:11px}
+/* Close buttons (drawers, AI setup, progress toasts): icon-only ghost buttons */
+body.pro button.close-btn{display:inline-grid;place-items:center;flex:none;width:28px;min-width:28px;height:28px;min-height:28px;padding:0;border:0;border-radius:4px;background:transparent;color:#a8a8a8;cursor:pointer}
+body.pro button.close-btn:hover:not(:disabled){background:#ffffff14;color:#fff}
+body.pro button.close-btn:active:not(:disabled){background:#ffffff22}
+body.pro button.close-btn:focus-visible{outline:2px solid var(--sel);outline-offset:1px}
+body.pro button.close-btn svg.ico{width:14px;height:14px;stroke-width:1.75}
+/* Inline text action inside a note ("Clear toning") */
+body.pro button.link-btn{display:inline;min-height:0;height:auto;padding:0;border:0;background:none;color:var(--accent);font-size:inherit;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+body.pro button.link-btn:hover:not(:disabled){background:none;color:#fff}
 /* Section search (Ctrl+F): filters the Inspector across all tabs */
 .insp-search{flex:0 0 34px;display:flex;align-items:center;gap:7px;padding:0 8px 0 11px;background:#262626;border-bottom:1px solid var(--line)}
 .insp-search>svg.ico{flex:none;width:14px;height:14px;color:#8a8a8a}
@@ -372,6 +381,7 @@ body.pro #exportGrayRow[hidden]{display:none}
 <svg data-icon="undo" viewBox="0 0 24 24"><path d="M9 7L4 12l5 5M4.5 12H15a5 5 0 0 1 0 10h-3"/></svg>
 <svg data-icon="redo" viewBox="0 0 24 24"><path d="M15 7l5 5-5 5M19.5 12H9a5 5 0 0 0 0 10h3"/></svg>
 <svg data-icon="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/></svg>
+<svg data-icon="close" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg>
 <svg data-icon="critical" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17z" fill="currentColor"/></svg>
 <svg data-icon="raw" viewBox="0 0 24 24"><rect x="3.5" y="6" width="17" height="13" rx="2"/><circle cx="12" cy="12.5" r="3.5"/><path d="M8 6l1.5-2h5L16 6"/></svg>
 <svg data-icon="photo" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="1.5"/><path d="M3.5 15l4.5-4 4 3.5 3-2.5 5.5 4.5"/></svg>
@@ -772,7 +782,7 @@ section({id:'skin',tab:'photo',title:'Skin Tone',keys:['skinHueU','skinSatU','sk
 // Lens filters as Black & White mix settings, in BANDS order (red, orange, yellow, green, aqua, blue, purple, magenta).
 const ZERO8=[0,0,0,0,0,0,0,0];
 const BW_FILTERS=[
-  ['Neutral','#9a9a9a',ZERO8,'No filter: plain luminance'],
+  ['Neutral','#9a9a9a',ZERO8,'No filter: plain luminance. Resets the filter mix only; toning is under Toning'],
   ['Red','#e2453c',[60,45,20,-20,-40,-60,-30,30],'Red filter: dramatic dark skies, light skin and brick'],
   ['Orange','#e8873a',[45,40,25,-10,-30,-45,-20,20],'Orange filter: darker skies, smooth skin'],
   ['Yellow','#e3c23c',[20,25,30,0,-15,-30,-15,5],'Yellow filter: a little more sky contrast, natural tones'],
@@ -790,14 +800,17 @@ const bwSec=section({id:'bw',tab:'photo',title:'Black & White',keys:['bwMix'],co
   const filters=el('div',{class:'bw-filters',role:'group','aria-label':'Lens filter'});
   const setMix=(mix,settle)=>{if(!current)return;current.edit.bwMix=mix.map(v=>Math.max(-100,Math.min(100,Math.round(v))));store.set('bwLastMix',current.edit.bwMix);bwMemo.set(current.id,[...current.edit.bwMix]);bwDeclined.delete(current.id);s.sync(current.edit);afterEdit(settle)};
   s.filters=BW_FILTERS.map(([name,color,mix,tip])=>{const btn=el('button',{type:'button','aria-pressed':'false',title:tip,style:'--f:'+color},el('i'),document.createTextNode(name));btn.onclick=()=>setMix(mix,true);filters.append(btn);return {mix,btn}});
-  b.append(checkRow('',on,'Convert to black & white'),sub('Filter'),filters,sub('Mix'));
+  // Colour Grading settings tint the grey image too (that is how toning works), so say so when they don't match a
+  // toner, e.g. midtones left over from colour work, which would otherwise look like a broken Neutral.
+  const tint=el('p',{class:'note bw-tint',hidden:true},document.createTextNode('Toning from Color Grading is tinting this grey image. '),el('button',{type:'button',class:'link-btn',onclick:()=>clearToning(),text:'Clear toning'}));
+  b.append(checkRow('',on,'Convert to black & white'),sub('Filter'),filters,tint,sub('Mix'));
   s.rows=BANDS.map(([name],i)=>{const input=el('input',{type:'range',min:'-100',max:'100',step:'1',value:'0'}),box=el('input',{class:'vbox',type:'text',value:'0'});
     const set=v=>{if(!current)return;const mix=isMono(current.edit)?[...current.edit.bwMix]:[...ZERO8];mix[i]=v;setMix(mix,false)};
     input.addEventListener('pointerdown',()=>interacting=true);input.addEventListener('change',settleInteraction);input.addEventListener('input',()=>set(+input.value));box.addEventListener('change',()=>{const v=parseFloat(box.value);if(isFinite(v)){set(v);settleInteraction()}});
     b.append(el('div',{class:'row'},el('span',{class:'row-label',text:name}),input,box,el('span')));return {input,box}});
   b.append(note('Each slider lightens (+) or darkens (−) that colour in the grey image, like a coloured filter on the lens. White balance and Calibration change the conversion too.'));
   on.onchange=()=>{if(!current)return;if(on.checked){bwDeclined.delete(current.id);current.edit.bwMix=[...(bwMemo.get(current.id)||store.get('bwLastMix',ZERO8))]}else{bwDeclined.add(current.id);current.edit.bwMix=[]}afterEdit(true);s.sync(current.edit)};
-  s.sync=e=>{const m=isMono(e);on.checked=m;s.rows.forEach((r,i)=>{r.input.value=m?e.bwMix[i]:0;r.box.value=r.input.value});s.filters.forEach(f=>f.btn.setAttribute('aria-pressed',String(m&&sameMix(e.bwMix,f.mix))))};
+  s.sync=e=>{const m=isMono(e);on.checked=m;s.rows.forEach((r,i)=>{r.input.value=m?e.bwMix[i]:0;r.box.value=r.input.value});s.filters.forEach(f=>f.btn.setAttribute('aria-pressed',String(m&&sameMix(e.bwMix,f.mix))));tint.hidden=!(m&&matchToner(e)[0]==='custom')};
   s.controls=blocked=>{on.disabled=blocked;s.filters.forEach(f=>f.btn.disabled=blocked);s.rows.forEach(r=>{r.input.disabled=blocked;r.box.disabled=blocked})};
 }});
 // The section switch also counts: switched off in B&W mode, the photo stays in colour.
@@ -828,6 +841,8 @@ function matchToner(e){
   }
   return ['custom',1];
 }
+// All toning (the Color Grading wheels) back to neutral.
+function clearToning(){if(!current)return;const d=defaults();for(const key of TONE_KEYS)current.edit[key]=clone(d[key]);values();afterEdit(true);status('Toning cleared')}
 section({id:'toning',tab:'photo',title:'Toning',keys:TONE_KEYS,build(b,s){
   const sel=el('select',{'aria-label':'Toner'},el('option',{value:'none',text:'None'}),...TONERS.map(([id,name])=>el('option',{value:id,text:name})),el('option',{value:'custom',text:'Custom',disabled:true}));
   const str=el('input',{type:'range',min:'0',max:'200',step:'1',value:'100'}),strBox=el('input',{class:'vbox',type:'text',value:'100','aria-label':'Strength value'});
@@ -835,13 +850,15 @@ section({id:'toning',tab:'photo',title:'Toning',keys:TONE_KEYS,build(b,s){
   sel.onchange=()=>{if(sel.value==='custom')return;if(+str.value===0)str.value=100;apply(true)};
   str.addEventListener('pointerdown',()=>interacting=true);str.addEventListener('input',()=>{strBox.value=str.value;apply(false)});str.addEventListener('change',settleInteraction);
   strBox.addEventListener('change',()=>{const v=parseFloat(strBox.value);if(isFinite(v)){str.value=Math.max(0,Math.min(200,v));apply(true)}strBox.value=str.value});
-  b.append(selectRow('Toner',sel),el('div',{class:'row'},el('span',{class:'row-label',text:'Strength %'}),str,strBox,el('span')),divider(),
+  const custom=el('p',{class:'note tone-custom',hidden:true},document.createTextNode('Custom toning, e.g. left over from Color Grading. '),el('button',{type:'button',class:'link-btn',onclick:()=>clearToning(),text:'Clear toning'}));
+  b.append(selectRow('Toner',sel),el('div',{class:'row'},el('span',{class:'row-label',text:'Strength %'}),str,strBox,el('span')),custom,divider(),
     sub('Shadows'),sliderRow('shadowHue','Hue',{hue:true}),sliderRow('shadowColor','Amount'),
+    sub('Midtones'),sliderRow('midHue','Hue',{hue:true}),sliderRow('midColor','Amount'),
     sub('Highlights'),sliderRow('highlightHue','Hue',{hue:true}),sliderRow('highlightColor','Amount'),
     sub('Overall'),sliderRow('globalHue','Hue',{hue:true}),sliderRow('globalColor','Amount'),sliderRow('gradeBalance','Balance'),
     note('Darkroom toners for the grey image. They are Color Grading settings, so presets, undo and export carry them; a toned photo exports in colour.'));
   s.sync=e=>{
-    const [id,k]=matchToner(e),on=id!=='none'&&id!=='custom';sel.value=id;str.disabled=strBox.disabled=!on||sel.disabled;if(!on)return;
+    const [id,k]=matchToner(e),on=id!=='none'&&id!=='custom';sel.value=id;custom.hidden=id!=='custom';str.disabled=strBox.disabled=!on||sel.disabled;if(!on)return;
     const t=TONERS.find(x=>x[0]===id)[2],keep=s.last&&s.last.photo===current?.id&&s.last.id===id&&JSON.stringify(tonerValues(t,s.last.v/100))===JSON.stringify(tonerValues(t,k));
     str.value=keep?s.last.v:Math.round(k*100);if(document.activeElement!==strBox)strBox.value=str.value;
   };
@@ -1338,6 +1355,17 @@ $('exportFormat').addEventListener('change',syncExportGray);$('export').addEvent
 let grayAsked=false;
 UI.exportGray=()=>{syncExportGray();grayAsked=!grayRow.hidden&&grayCheck.checked;return grayAsked};
 UI.exported=p=>{if(!grayAsked)return;const msg=p.grayscale?'Saved as a 16-bit grayscale PNG.':'Saved in colour: this photo is toned, so it keeps its colour channels.';setTimeout(()=>{$('exportStatus').textContent+=' '+msg;status(msg)})};
+
+// ---------------------------------------------------------------- close buttons
+// Every "×" close button (Export and camera drawers, AI setup, progress toasts, and dialogs added later) becomes the
+// same icon-only ghost button.
+function upgradeCloseButtons(){
+  for(const b of document.querySelectorAll('#closeExport,#closeCamera,#aiClose,.import-progress-close,.dialog-head button')){
+    if(b.classList.contains('close-btn')||!/^[×✕]$/.test(b.textContent.trim()))continue;
+    b.classList.add('close-btn');b.replaceChildren(icon('close'));b.title=b.classList.contains('import-progress-close')?'Dismiss':'Close (Esc)';
+  }
+}
+upgradeCloseButtons();document.addEventListener('DOMContentLoaded',upgradeCloseButtons);
 
 // ---------------------------------------------------------------- keyboard
 document.addEventListener('keydown',e=>{
