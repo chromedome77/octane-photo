@@ -12,9 +12,11 @@ and tone slider is a GPU-only update. The recipe schema and request/response pro
 import io
 import json
 import math
+import struct
 import sys
 import threading
-from collections import OrderedDict
+import zlib
+from collections import OrderedDict, deque
 from pathlib import Path
 
 import cv2
@@ -371,16 +373,20 @@ def detail_layers(img):
 _POOL = None
 
 
-def in_bands(fn, rows, bands=16):
-    """fn(a, b) over row bands [a, b) on a thread pool. NumPy releases the GIL while casting and copying, so
-    float16 conversions of a 24 MP base run ~7x faster than in one pass."""
+def _pool():
     global _POOL
     if _POOL is None:
         from concurrent.futures import ThreadPoolExecutor
         import os
         _POOL = ThreadPoolExecutor(min(16, os.cpu_count() or 4), thread_name_prefix='octane-bands')
+    return _POOL
+
+
+def in_bands(fn, rows, bands=16):
+    """fn(a, b) over row bands [a, b) on a thread pool. NumPy releases the GIL while casting and copying, so
+    float16 conversions of a 24 MP base run ~7x faster than in one pass."""
     step = max(32, -(-rows // bands))
-    list(_POOL.map(lambda a: fn(a, min(rows, a + step)), range(0, rows, step)))
+    list(_pool().map(lambda a: fn(a, min(rows, a + step)), range(0, rows, step)))
     return _POOL
 
 
@@ -539,21 +545,78 @@ def read_base_srgb(path):
     return np.ascontiguousarray(data[..., ::-1]).astype(np.float32) * (1.0 / 65535.0)
 
 
+PNG_BAND_BYTES = 4 << 20   # scanline bytes per deflate band
+
+
+def _adler32_combine(a, b, n):
+    """Adler-32 of X + Y from a = adler32(X), b = adler32(Y) and n = len(Y) (zlib's adler32_combine)."""
+    m, r = 65521, n % 65521
+    s1 = ((a & 0xffff) + (b & 0xffff) + m - 1) % m
+    s2 = (r * (a & 0xffff) + (a >> 16) + (b >> 16) + m - r) % m
+    return s2 << 16 | s1
+
+
+def write_png16(path, rgb):
+    """Write H x W x 3 uint16 RGB as a 16-bit PNG. cv2.imencode deflates on one thread after trying every filter
+    on every row (~40 MB/s); here every row gets the Up filter and bands of rows are deflated (run-length matching,
+    zlib releases the GIL) on the band pool into one zlib stream: each band ends in a sync flush and is its own IDAT
+    chunk, and the bands' Adler-32s are combined. ~15x faster at about the same size for photos (Up + RLE matched
+    cv2's adaptive filters + level 1); any PNG reader reads it."""
+    rgb = np.ascontiguousarray(rgb)
+    h, w = rgb.shape[:2]
+    line = w * 6
+    step = max(1, PNG_BAND_BYTES // line)
+
+    def band(a):
+        b = min(h, a + step)
+        be = rgb[max(0, a - 1):b].byteswap().view(np.uint8).reshape(-1, line)   # PNG samples are big-endian
+        rows = np.empty((b - a, line + 1), np.uint8)
+        rows[:, 0] = 2                                                          # filter Up: byte minus the one above
+        if a == 0:
+            rows[0, 1:] = be[0]
+        np.subtract(be[1:], be[:-1], out=rows[1 if a == 0 else 0:, 1:])
+        z = zlib.compressobj(1, zlib.DEFLATED, -15, 9, zlib.Z_RLE)
+        data = z.compress(rows) + z.flush(zlib.Z_FINISH if b == h else zlib.Z_SYNC_FLUSH)
+        data = b'\x78\x01' + data if a == 0 else data                           # zlib header before the first band
+        return data, zlib.crc32(data, zlib.crc32(b'IDAT')), zlib.adler32(rows), rows.nbytes
+
+    def chunk(kind, data, crc=None):
+        crc = zlib.crc32(data, zlib.crc32(kind)) if crc is None else crc
+        return [struct.pack('>I', len(data)) + kind, data, struct.pack('>I', crc)]
+
+    pool, pending, adler = _pool(), deque(), 1
+    with open(path, 'wb') as f:
+        f.writelines([b'\x89PNG\r\n\x1a\n'] + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 16, 2, 0, 0, 0)))
+        for a in range(0, h, step):
+            pending.append(pool.submit(band, a))
+            while len(pending) > 16 or (pending and a + step >= h):         # written in order, 16 bands in flight
+                data, crc, part, n = pending.popleft().result()
+                f.writelines(chunk(b'IDAT', data, crc))
+                adler = _adler32_combine(adler, part, n)
+        f.writelines(chunk(b'IDAT', struct.pack('>I', adler)) + chunk(b'IEND', b''))   # zlib trailer, end
+
+
 def write_base(folder, srgb):
     """Atomically store a base layer (float32 sRGB in [0,1] or uint16) plus a 3072 px proxy for fast previews."""
     folder = Path(folder)
-    u16 = srgb if srgb.dtype == np.uint16 else (np.clip(srgb, 0, 1) * 65535 + 0.5).astype(np.uint16)
+    if srgb.dtype == np.uint16:
+        u16 = srgb
+    else:
+        u16 = np.empty(srgb.shape, np.uint16)
+        in_bands(lambda a, b: np.copyto(u16[a:b], np.clip(srgb[a:b], 0, 1) * 65535 + 0.5, casting='unsafe'),
+                 len(srgb))
     h, w = u16.shape[:2]
     proxy = u16
     if max(h, w) > PROXY_EDGE:
         s = PROXY_EDGE / max(h, w)
         proxy = cv2.resize(u16, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA)
     for name, arr in ((AI_PROXY, proxy), (AI_BASE, u16)):
-        ok, buf = cv2.imencode('.png', np.ascontiguousarray(arr[..., ::-1]), [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if not ok:
-            raise EngineError('Could not store the AI result.')
         tmp = folder / (name + '.tmp')
-        tmp.write_bytes(buf.tobytes())
+        try:
+            write_png16(tmp, arr)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         tmp.replace(folder / name)
     return w, h
 

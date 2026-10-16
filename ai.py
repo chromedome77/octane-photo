@@ -14,13 +14,15 @@ import hashlib
 import json
 import math
 import os
+import queue
 import threading
 import shutil
 import time
 import urllib.request
 import uuid
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -522,6 +524,8 @@ def super_resolve(img, model_id, out_scale, blend, job, engine=None):
 
 
 TEXTURE_STRIP = 512
+TEXTURE_WORKERS = max(1, min(12, (os.cpu_count() or 2) - 1))
+TEXTURE_MEMORY = 5 << 29   # 2.5 GiB for the strips in flight, each ~48 bytes per pixel (strip + halo)
 
 
 def _luma(a):
@@ -535,7 +539,10 @@ def restore_texture(out, src, amount, job):
        source, the missing source band is added back; edges are untouched because only lost energy is restored;
     2. matched grain - fine, luminance-only grain at the source's own noise level, strongest in smooth areas
        (skin, sky, cloth) and midtones and absent at strong edges, which is what makes pores and weave read
-       as real instead of airbrushed."""
+       as real instead of airbrushed.
+    Strips run on a thread pool (OpenCV and NumPy release the GIL). Each strip reads its halo rows as they were
+    before any strip was written, and the grain is drawn from one seeded generator in strip order, so the result
+    does not depend on the number of threads or their timing."""
     if amount <= 0:
         return out
     sh, sw = src.shape[:2]
@@ -548,42 +555,111 @@ def restore_texture(out, src, amount, job):
     halo = int(6 * s2) // 2 + 2
     is_int = out.dtype == np.uint16
     rng = np.random.default_rng(20240607)
-    total = (oh + TEXTURE_STRIP - 1) // TEXTURE_STRIP
-    for n, y0 in enumerate(range(0, oh, TEXTURE_STRIP)):
-        if job.cancel.is_set():
-            raise AiError('Cancelled')
-        y1 = min(oh, y0 + TEXTURE_STRIP)
-        a0, a1 = max(0, y0 - halo), min(oh, y1 + halo)
-        o = out[a0:a1].astype(np.float32) / 65535.0 if is_int else out[a0:a1].copy()
+
+    def strip(y0, y1, above, below, noise):
+        a0, a1 = y0 - len(above), y1 + len(below)
+        o = np.concatenate((above, out[y0:y1], below), dtype=np.float32)
+        if is_int:
+            o /= 65535.0
         c0 = max(0, int(a0 / s) - 3)
         c1 = min(sh, int(a1 / s) + 4)
-        m = np.float32([[1 / s, 0, 0.5 / s - 0.5], [0, 1 / s, 0.5 / s - 0.5 - c0 + (a0 / s) * 0]])
         # destination row r (of the strip) corresponds to output row a0 + r
-        m[1, 2] = (0.5 + a0) / s - 0.5 - c0
-        low = cv2.warpAffine(src[c0:c1], m, (ow, a1 - a0), flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
-                             borderMode=cv2.BORDER_REFLECT_101)
-        yo, yl = _luma(o), _luma(low)
-        band_o = cv2.GaussianBlur(yo, (0, 0), s1) - cv2.GaussianBlur(yo, (0, 0), s2)
-        band_l = cv2.GaussianBlur(yl, (0, 0), s1) - cv2.GaussianBlur(yl, (0, 0), s2)
-        eo = np.sqrt(np.maximum(cv2.GaussianBlur(band_o * band_o, (0, 0), s2), 0))
-        el = np.sqrt(np.maximum(cv2.GaussianBlur(band_l * band_l, (0, 0), s2), 0))
-        lost = np.clip(1.0 - eo / (el + 1e-4), 0.0, 1.0)            # fraction of source texture the network removed
-        delta = (0.8 * amount) * lost * band_l
+        m = np.float32([[1 / s, 0, 0.5 / s - 0.5], [0, 1 / s, (0.5 + a0) / s - 0.5 - c0]])
+        # The maths below works in place (out=, dst=): with several strips in flight, fresh 18 MB temporaries
+        # cost more than the arithmetic. Each line keeps the evaluation order of the expression in its comment.
+        yo = _luma(o)
+        yl = _luma(cv2.warpAffine(src[c0:c1], m, (ow, a1 - a0), flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
+                                  borderMode=cv2.BORDER_REFLECT_101))
+        wide = cv2.GaussianBlur(yo, (0, 0), s2)
+        band_o = cv2.GaussianBlur(yo, (0, 0), s1)
+        band_o -= wide                                              # band_o = blur(yo, s1) - blur(yo, s2)
+        band_l = cv2.GaussianBlur(yl, (0, 0), s1)
+        band_l -= cv2.GaussianBlur(yl, (0, 0), s2, dst=yl)
+        del yl
+        eo = cv2.GaussianBlur(np.multiply(band_o, band_o, out=band_o), (0, 0), s2, dst=band_o)
+        np.sqrt(np.maximum(eo, 0, out=eo), out=eo)                  # eo = sqrt(max(blur(band_o²), 0)), el alike
+        el = cv2.GaussianBlur(band_l * band_l, (0, 0), s2)
+        np.sqrt(np.maximum(el, 0, out=el), out=el)
+        el += 1e-4
+        lost = np.divide(eo, el, out=eo)
+        np.subtract(1.0, lost, out=lost)
+        np.clip(lost, 0.0, 1.0, out=lost)                           # lost = clip(1 - eo / (el + 1e-4), 0, 1):
+        del el                                                      # fraction of source texture the network removed
+        delta = lost
+        delta *= 0.8 * amount
+        delta *= band_l                                             # delta = (0.8 amount) lost band_l
+        del band_l
         # grain: fine + medium scale, normalised to unit variance
-        g = np.zeros_like(yo)
+        g, noise = None, noise.result()
         for sig, wgt in ((0.6, 0.55), (0.45 * s + 0.4, 0.85)):
-            nz = cv2.GaussianBlur(rng.standard_normal(yo.shape, dtype=np.float32), (0, 0), sig)
-            g += wgt * nz / (float(nz.std()) + 1e-6)
-        edge = cv2.GaussianBlur(np.abs(yo - cv2.GaussianBlur(yo, (0, 0), s2)), (0, 0), s2)
-        smooth = np.clip(1.0 - edge / 0.04, 0.0, 1.0)
-        yd = np.minimum(yo * 1.6, 1.0)   # the stored base is un-exposed; weight by roughly how it displays
-        tone = np.clip(4.0 * yd * (1.0 - yd), 0.4, 1.0)
-        delta += (1.0 * amount * sigma_n) * g * (0.5 + 0.5 * smooth) * tone
-        r0, r1 = y0 - a0, y1 - a0
-        o = np.clip(o[r0:r1] + delta[r0:r1, :, None], 0.0, 1.0)
-        out[y0:y1] = (o * 65535.0 + 0.5).astype(np.uint16) if is_int else o
-        job.progress = (n + 1) / total
-        job.message = 'Restoring natural texture…'
+            nz = noise.pop(0)                                       # pop: freed once used
+            cv2.GaussianBlur(nz, (0, 0), sig, dst=nz)
+            d = float(nz.std()) + 1e-6
+            nz *= wgt
+            nz /= d                                                 # g += wgt nz / (std(nz) + 1e-6)
+            g = nz if g is None else np.add(g, nz, out=g)
+        del nz
+        edge = np.abs(np.subtract(yo, wide, out=wide), out=wide)
+        cv2.GaussianBlur(edge, (0, 0), s2, dst=edge)
+        edge /= 0.04
+        smooth = np.clip(np.subtract(1.0, edge, out=edge), 0.0, 1.0, out=edge)    # smooth = clip(1 - edge / 0.04, 0, 1)
+        # the stored base is un-exposed; weight by roughly how it displays
+        yd = np.minimum(np.multiply(yo, 1.6, out=yo), 1.0, out=yo)  # yd = min(yo 1.6, 1)
+        tone = 4.0 * yd
+        tone *= np.subtract(1.0, yd, out=yd)
+        np.clip(tone, 0.4, 1.0, out=tone)                           # tone = clip(4 yd (1 - yd), 0.4, 1)
+        g *= 1.0 * amount * sigma_n
+        smooth *= 0.5
+        smooth += 0.5
+        g *= smooth
+        g *= tone
+        delta += g                                                  # delta += (amount sigma_n) g (0.5 + 0.5 smooth) tone
+        core = o[y0 - a0:y1 - a0]
+        core += delta[y0 - a0:y1 - a0, :, None]
+        np.clip(core, 0.0, 1.0, out=core)
+        if is_int:
+            core *= 65535.0
+            core += 0.5
+        out[y0:y1] = core   # float -> uint16 truncates, as astype does
+
+    def draw(orders):
+        """The grain, strip after strip from the one generator; strips start before theirs is ready."""
+        for fut, shape in iter(orders.get, None):
+            try:
+                fut.set_result([rng.standard_normal(shape, dtype=np.float32) for _ in range(2)])
+            except BaseException as e:
+                fut.set_exception(e)
+
+    strips = [(y0, min(oh, y0 + TEXTURE_STRIP)) for y0 in range(0, oh, TEXTURE_STRIP)]
+    most = max(1, min(TEXTURE_WORKERS, len(strips), TEXTURE_MEMORY // ((TEXTURE_STRIP + 2 * halo) * ow * 48)))
+    rounds = -(-len(strips) // most)
+    workers = -(-len(strips) // rounds)   # as few threads as finish in the same number of rounds: less memory, no slower
+    pool = ThreadPoolExecutor(workers, thread_name_prefix='ai-texture')
+    orders = queue.SimpleQueue()
+    drawer = threading.Thread(target=draw, args=(orders,), daemon=True, name='ai-texture-grain')
+    drawer.start()
+    pending, done = deque(), 0
+    job.progress, job.message = 0.0, 'Restoring natural texture…'
+    try:
+        above = out[:0].copy()
+        for y0, y1 in strips:
+            if job.cancel.is_set():
+                raise AiError('Cancelled')
+            a1 = min(oh, y1 + halo)
+            # copy the neighbours' halo rows now, while no strip that writes them has been queued
+            below, next_above = out[y1:a1].copy(), out[max(y0, y1 - halo):y1].copy()
+            noise = Future()
+            orders.put((noise, (a1 - y0 + len(above), ow)))
+            pending.append(pool.submit(strip, y0, y1, above, below, noise))
+            above = next_above
+            while len(pending) > workers or (pending and y1 == oh):
+                pending.popleft().result()
+                done += 1
+                job.progress = done / len(strips)
+    finally:
+        orders.put(None)   # the drawer serves every strip queued before this, so no strip waits forever
+        pool.shutdown(wait=True, cancel_futures=True)
+        drawer.join()
     return out
 
 
