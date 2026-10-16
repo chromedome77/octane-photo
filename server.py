@@ -110,7 +110,7 @@ def asset_path(ident):
 class RawWorker:
     """One serial in-process lane with its own bounded decode cache (same contract as the macOS helper)."""
     def __init__(self,cache_mb=256):self.lock=threading.Lock();self.engine=engine.Engine(cache_mb)
-    def close(self):self.engine.cache.clear();self.engine.full=None
+    def close(self):self.engine.cache.clear();self.engine.full=None;self.engine.linear=None
     def request(self,payload,base=False):
         with self.lock:
             try:return self.engine.base(payload) if base else self.engine.process(payload)

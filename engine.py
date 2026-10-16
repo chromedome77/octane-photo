@@ -140,14 +140,16 @@ def reconstruct_highlights(img, ceiling, strength):
     if strength <= 0:
         return np.minimum(img, ceiling.min())
     lo, hi = ceiling * 0.90, ceiling * 0.985
-    near = (img >= lo).any(axis=2)
+    near = np.empty(img.shape[:2], bool)
+    in_bands(lambda a, b: np.any(img[a:b] >= lo, axis=2, out=near[a:b]), len(img))
     if not near.any():
         return img
     h, w = near.shape
     s = min(1.0, 512 / max(h, w))
     size = (max(1, round(w * s)), max(1, round(h * s)))
-    small = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+    small = _pool().submit(cv2.resize, img, size, interpolation=cv2.INTER_AREA)  # OpenCV runs single-threaded here
     clipped = cv2.resize(near.astype(np.float32), size, interpolation=cv2.INTER_AREA)
+    small = small.result()
     total = small.sum(axis=2)
     ratio = small / np.maximum(total, 1e-6)[..., None]
     bright = np.clip((small / ceiling).max(axis=2) / 0.6, 0.0, 1.0)
@@ -161,7 +163,8 @@ def reconstruct_highlights(img, ceiling, strength):
     rho = np.maximum(_sample(chroma, ys, xs, (h, w)), 0.02)
     k = (v / rho).max(axis=1, keepdims=True)
     rebuilt = np.maximum(v, k * rho)
-    out = img.copy()
+    out = np.empty_like(img)
+    in_bands(lambda a, b: np.copyto(out[a:b], img[a:b]), len(img))
     out[ys, xs] = v + m * (rebuilt - v) * min(1.0, strength / 100.0)
     return out
 
@@ -389,6 +392,13 @@ def in_bands(fn, rows, bands=16):
     step = max(32, -(-rows // bands))
     list(_pool().map(lambda a: fn(a, min(rows, a + step)), range(0, rows, step)))
     return _POOL
+
+
+def band_max(img):
+    """Per-channel maximum of an H x W x C image over row bands (exact: a maximum does not depend on order)."""
+    step = max(32, -(-len(img) // 16))
+    parts = _pool().map(lambda a: img[a:a + step].reshape(-1, img.shape[2]).max(axis=0), range(0, len(img), step))
+    return np.max(list(parts), axis=0)
 
 
 def pack_base(img, layers):
@@ -739,6 +749,7 @@ class Engine:
         self.cache_limit = max(32, min(2048, cache_mb)) * 1024 * 1024
         self.lock = threading.Lock()
         self.full = None  # (key, full-resolution 8-channel base, metadata) for the zoomed editor, one photo at a time
+        self.linear = None  # (key, read-only full_linear() result) for crop copies, one photo at a time
 
     # cache -------------------------------------------------------
     def _cache_get(self, key):
@@ -863,10 +874,11 @@ class Engine:
             l, t, cw, ch = t, l, ch, cw
         if cw > 0 and ch > 0 and (cw, ch) != rgb16.shape[1::-1] and l + cw <= rgb16.shape[1] and t + ch <= rgb16.shape[0]:
             rgb16 = rgb16[t:t + ch, l:l + cw]
-        img = rgb16.astype(np.float32) * (1.0 / 65535.0)
+        img = np.empty(rgb16.shape, np.float32)
+        in_bands(lambda a, b: np.multiply(rgb16[a:b], np.float32(1.0 / 65535.0), out=img[a:b]), len(img))
         del rgb16
         ceiling = channel_ceilings(raw)
-        seen = img.reshape(-1, 3).max(axis=0)
+        seen = band_max(img)
         ceiling = np.where(seen > 0.9 * ceiling, np.minimum(ceiling, seen), ceiling).astype(np.float32)
         if highlights:
             img = reconstruct_highlights(img, ceiling, r.hlRecon)
@@ -961,7 +973,14 @@ class Engine:
             img = self._profile(img, raw, camera_profile, self._raw_meta(path, raw))
         finally:
             raw.close()
-        return np.maximum(transform(img, M2020_TO_709), 0.0)
+        out = np.empty_like(img)
+
+        def band(a, b):
+            # One row past the band, so its last pixels take OpenCV's vector path as in a single call (the
+            # scalar tail it uses for a buffer's final pixels rounds differently).
+            np.maximum(transform(img[a:b + 1], M2020_TO_709)[:b - a], 0.0, out=out[a:b])
+        in_bands(band, len(img))
+        return out
 
     @staticmethod
     def _profile(img, raw, choice, meta):
@@ -1025,9 +1044,25 @@ class Engine:
         if use_ai and base.is_file():
             img = _srgb_lut()[(read_base_srgb(base) * 65535 + 0.5).astype(np.uint16)]
         else:
-            img = self.full_linear(path, r.cameraProfile)
+            img = self._kept_linear(path, r.cameraProfile)
         img = self._geometry(np.ascontiguousarray(img, np.float32), r)
         return np.clip(srgb_encode(img), 0.0, 1.0)
+
+    def _kept_linear(self, path, choice):
+        """full_linear(), kept for one photo and camera profile at a time: sending the same photo's crop to
+        another AI tool (or re-cropping it) skips the RAW decode. Read-only, since the next crop shares it."""
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size, choice, self._profiles_stamp())
+        with self.lock:
+            if self.linear and self.linear[0] == key:
+                return self.linear[1]
+            self.linear = None  # free the previous one before decoding
+        img = self.full_linear(path, choice)
+        if img.nbytes <= self.cache_limit:  # 24 MP: 288 MB
+            img.flags.writeable = False
+            with self.lock:
+                self.linear = (key, img)
+        return img
 
     def fit_chart(self, req):
         """ColorChecker calibration from a RAW: camera-space decode (no highlight rebuild) with the photo's geometry,
