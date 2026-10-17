@@ -507,7 +507,7 @@ function sliderRow(key,label,opts={}){
   box.addEventListener('pointermove',e=>{if(!scrub)return;const dx=e.clientX-scrub.x;if(!scrub.moved&&Math.abs(dx)<3)return;if(!scrub.moved){scrub.moved=true;interacting=true}
     real.value=scrub.v+dx*(+real.max-+real.min)/(e.shiftKey?2400:500);real.dispatchEvent(new Event('input'));syncAll(key)});
   box.addEventListener('pointerup',()=>{if(!scrub)return;const moved=scrub.moved;scrub=null;if(moved){settleInteraction();real.dispatchEvent(new Event('change'))}else{box.focus();box.select()}});
-  reset.onclick=()=>{const d=defaults()[key];if(typeof d==='number')apply(d)};
+  reset.onclick=()=>{const d=developDefaults()[key];if(typeof d==='number')apply(d)};
   if(mirror)rowsByKey.get(key).push(r);else rowsByKey.set(key,[r]);
   syncRow(r);
   return row;
@@ -540,7 +540,7 @@ function section(def){
   if(store.get('collapsed-'+s.id,!!s.collapsed))s.el.classList.add('collapsed');
   collapsible(head,s.el,on=>store.set('collapsed-'+s.id,!on));
   reset.disabled=!s.keys.length;
-  reset.onclick=()=>{if(!current)return;const d=defaults();for(const k of s.keys)current.edit[k]=clone(d[k]);if(current.edit.stash?.[s.id]){const st={...current.edit.stash};delete st[s.id];current.edit.stash=st}values();controls();afterEdit(true)};
+  reset.onclick=()=>{if(!current)return;const d=developDefaults();for(const k of s.keys)current.edit[k]=clone(d[k]);if(current.edit.stash?.[s.id]){const st={...current.edit.stash};delete st[s.id];current.edit.stash=st}values();controls();afterEdit(true)};
   if(toggle){toggle.disabled=!s.keys.length;toggle.onclick=()=>setSectionOn(s,toggle.getAttribute('aria-checked')!=='true')}
   s.build(bodyEl,s);
   s.extraBuild?.(extra);

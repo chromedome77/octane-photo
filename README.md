@@ -75,6 +75,8 @@ NumPy/OpenCV) is the CPU part; a base refresh takes about 0.2–0.4 s, and only 
 | Crop | Ratio presets, lock aspect, numeric left / right / top / bottom, angle, on-viewer crop |
 | Profiles, presets | Camera profiles (below), film looks with previews |
 
+**Capture sharpening, as in Lightroom:** camera RAW photos start at Sharpening 40 / Radius 1.0 / Detail 25 (demosaiced sensor data is soft until sharpened; camera JPEGs are already sharpened, so they start at 0). Reset returns a RAW photo there; switching the Detail section off still means no sharpening. On first start after this change, existing RAW photos still at 0 were moved to 40 once (photos with an AI layer, or with Detail switched off, were left alone).
+
 Plus DaVinci Resolve-style primaries (lift, gamma, gain, contrast with pivot, midtone detail, colour boost), skin
 tone uniformity, black & white mixer, masks (brush, gradients, luminance and colour ranges, AI subject, sky and
 person) with dodge and burn, healing, AI tools and frames. Not built yet: adjustment layers with blend modes, red eye,

@@ -37,6 +37,12 @@ DEFAULT = dict({k:d for k,_,_,d in NUMERIC},crop=None,noiseMode='manual',lensCor
     view='auto',colorBands=[],cameraProfile='auto',stash={},masks=[],spots=[],**{k:list(IDENTITY_CURVE) for k in CURVES})
 # Presets carry looks, not this photo's masks and healing spots (local_edits.LOCAL_KEYS).
 PRESET_KEYS=[k for k in DEFAULT if k not in local_edits.LOCAL_KEYS]
+# Lightroom's capture sharpening for camera RAW files (Amount 40, Radius 1.0, Detail 25): demosaiced sensor data is
+# soft until sharpened, so RAW photos start here (and Reset returns here); JPEGs, sharpened in camera, start at 0.
+RAW_SHARPENING={'sharpness':40,'sharpRadius':1.0,'sharpDetail':25}
+def initial_edit(original):
+    """A new photo's settings: the defaults, plus capture sharpening for a camera RAW."""
+    return {**DEFAULT,**(RAW_SHARPENING if Path(original).suffix.lower() in RAW_EXT else {})}
 TOKEN = secrets.token_urlsafe(32)
 LOCK = threading.RLock()
 CAMERA_ROOT = None  # None = scan every drive letter for a DCIM folder; a path = scan its child folders (tests)
@@ -682,9 +688,10 @@ class Handler(BaseHTTPRequestHandler):
                         copied=copy_original(path,destination,digest)
                         shutil.rmtree(p)
                         return self.send({**meta,'duplicate':True,'copiedTo':str(copied)})
-            info=render(managed,DEFAULT,p/'preview.png',1600,background=True)
+            edit=initial_edit(original)
+            info=render(managed,edit,p/'preview.png',1600,background=True)
             copied=copy_original(path,destination,digest)
-            meta=dict(id=ident,name=path.name,original=original,sha256=digest,created=time.time(),edit=DEFAULT.copy(),**info)
+            meta=dict(id=ident,name=path.name,original=original,sha256=digest,created=time.time(),edit=edit,**info)
             with LOCK:atomic_json(p/'meta.json',meta)
             return self.send({**meta,'copiedTo':str(copied)})
         except BaseException:
@@ -708,8 +715,9 @@ class Handler(BaseHTTPRequestHandler):
                 for record in LIB.glob('*/meta.json'):
                     meta=json.loads(record.read_text())
                     if meta.get('sha256')==digest.hexdigest():shutil.rmtree(p);return self.send({**meta,'duplicate':True})
-            info=render(p/original,DEFAULT,p/'preview.png',1600,background=True)
-            meta=dict(id=ident,name=name,original=original,sha256=digest.hexdigest(),created=time.time(),edit=DEFAULT.copy(),**info)
+            edit=initial_edit(original)
+            info=render(p/original,edit,p/'preview.png',1600,background=True)
+            meta=dict(id=ident,name=name,original=original,sha256=digest.hexdigest(),created=time.time(),edit=edit,**info)
             with LOCK:atomic_json(p/'meta.json',meta)
             return self.send(meta)
         except BaseException:
@@ -753,6 +761,28 @@ def acquire_library_lock(lib):
     except OSError:
         handle.close();return None
 
+def migrate_raw_sharpening():
+    """One-time library update (2026-10-17): RAW photos still at Sharpening 0 get Lightroom's capture sharpening
+    (RAW_SHARPENING). Skipped: photos with an AI layer (crop and AI copies: their pixels are no longer the sensor's) and
+    photos whose Detail section is switched off. Runs at start, before the editor can change anything, and is recorded
+    in .migrations.json so it never runs twice. Returns how many photos changed."""
+    record=LIB/'.migrations.json'
+    try:done=json.loads(record.read_text())
+    except (OSError,ValueError):done=[]
+    if 'raw-sharpening-40' in done:return 0
+    changed=0
+    with LOCK:
+        for path in LIB.glob('*/meta.json'):
+            try:meta=json.loads(path.read_text())
+            except (OSError,ValueError):continue
+            edit=meta.get('edit') or {}
+            switched_off=any(isinstance(v,dict) and 'sharpness' in v for v in (edit.get('stash') or {}).values())
+            if Path(meta.get('original','')).suffix.lower() not in RAW_EXT or meta.get('ai') or switched_off or (edit.get('sharpness') or 0)!=0:continue
+            meta['edit']={**edit,**RAW_SHARPENING};atomic_json(path,meta);changed+=1
+        atomic_json(record,done+['raw-sharpening-40'])
+    if changed:print(f'Octane: added capture sharpening (40) to {changed} RAW photo(s) that were at 0.')
+    return changed
+
 def start_server(data_dir=None,port=0,camera_root=None):
     """Start the loopback host. Returns (server, url, lock_file) or (None, existing_url, None) if one is running."""
     global LIB, CAMERA_ROOT
@@ -768,6 +798,7 @@ def start_server(data_dir=None,port=0,camera_root=None):
             except (OSError,ValueError,KeyError):time.sleep(.25)
         raise SystemExit('Octane is already starting. Try again shortly.')
     camera_profiles.open_store(LIB/'profiles')
+    migrate_raw_sharpening()
     server=ThreadingHTTPServer(('127.0.0.1',port),Handler)
     url=f'http://127.0.0.1:{server.server_port}'
     atomic_json(LIB/'.server.json',{'url':url,'pid':os.getpid()})
