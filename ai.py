@@ -81,12 +81,14 @@ MODELS = {
               'release.'),
     # AI masks (segment()): each is downloaded the first time that kind of mask is made. mask_input: the square
     # input size; logits: the output needs a sigmoid (U2-Net models output probabilities). dml_fusion=False: DirectML
-    # runs the graph node by node (see _make_session); rtx: runs in FP32 on NVIDIA TensorRT for RTX when installed.
+    # runs the graph node by node (see _make_session); idle_release: its DirectML session closes after that many
+    # seconds without an AI task (see release_idle_sessions); rtx: runs in FP32 on NVIDIA TensorRT for RTX when
+    # installed.
     'maskSubject': dict(
         title='AI mask · subject', name='BiRefNet lite', file='birefnet_lite.onnx',
         url='https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model.onnx',
         bytes=224005088, sha256='5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333', license='MIT',
-        optional=True, mask_input=1024, logits=True, dml_fusion=False, rtx=True,
+        optional=True, mask_input=1024, logits=True, dml_fusion=False, idle_release=60, rtx=True,
         about='Optional. Selects the main subject for Masks > Subject (salient object segmentation).'),
     'maskSky': dict(
         title='AI mask · sky', name='Sky segmentation (U2-Net, xiongzhu666)', file='skyseg.onnx',
@@ -165,6 +167,8 @@ def start_job(kind, label, fn):
 
     def run():
         try:
+            if kind != 'mask':
+                release_idle_sessions()  # e.g. AI enlarge gets the video memory a subject mask's session holds
             job.result = fn(job)
             job.state = 'cancelled' if job.cancel.is_set() else 'done'
             job.progress = 1.0 if job.state == 'done' else job.progress
@@ -175,6 +179,7 @@ def start_job(kind, label, fn):
         except Exception as e:  # surface, never crash the host
             job.state, job.message = 'error', f'{type(e).__name__}: {e}'
         finally:
+            _arm_idle_release()
             _busy.release()
     threading.Thread(target=run, daemon=True, name='ai-' + kind).start()
     return job
@@ -480,6 +485,48 @@ def get_session(model_id):
             _sessions[model_id] = _make_session(model_id, device, s['dmlDevice'])
             _provider_used[model_id] = _sessions[model_id][1]
         return _sessions[model_id][0]
+
+
+# DirectML pools every buffer a session allocates until the session closes, and a buffer freed during a run is reused
+# only once the GPU has finished with it. BiRefNet's pool reaches about 10 GB at 1024 px (with pooling off it peaks at
+# 16 GB and runs 25-60x slower; ONNX Runtime's arena shrinkage cannot reach the pool), so a model with idle_release
+# closes its DirectML session that many seconds after the last AI task, and when a task other than a mask starts.
+# Closing takes about 0.25 s; reopening costs the next mask about 3.7 s.
+_release_timer = [None]
+
+
+def _releasable():
+    """Model ids of the open DirectML sessions with idle_release (callers hold _session_lock)."""
+    return [m for m, (_s, provider) in _sessions.items()
+            if MODELS.get(m, {}).get('idle_release') and provider.startswith('DirectML')]
+
+
+def release_idle_sessions():
+    """Close the DirectML sessions of models with idle_release. Callers hold _busy, so no task is using them."""
+    with _session_lock:
+        for model_id in _releasable():
+            _sessions.pop(model_id)
+
+
+def _release_when_idle():
+    if _busy.acquire(blocking=False):  # else a task is running, and it restarts the countdown when it ends
+        try:
+            release_idle_sessions()
+        finally:
+            _busy.release()
+
+
+def _arm_idle_release():
+    """Restart the countdown when an AI task ends (callers hold _busy)."""
+    if _release_timer[0]:
+        _release_timer[0].cancel()
+    with _session_lock:
+        delays = [MODELS[m]['idle_release'] for m in _releasable()]
+    _release_timer[0] = None
+    if delays:
+        _release_timer[0] = threading.Timer(min(delays), _release_when_idle)
+        _release_timer[0].daemon = True
+        _release_timer[0].start()
 
 
 def calibrate(job=None):

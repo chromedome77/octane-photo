@@ -288,8 +288,19 @@ default fused graph, it ran as slowly as on the CPU.
 - *NVIDIA TensorRT for RTX:* once installed (below), it runs BiRefNet in FP32 faster still and with far less video
   memory. Its masks are within 2/255 of the CPU's, on 0.00005% of pixels. FP16 moved edges by up to 24/255, so it is not
   used. Speed numbers stay out of this README (see *Licences* below).
-- *Video memory:* DirectML keeps about 10 GB of video memory for BiRefNet once a subject mask has run, as it did before.
-  The sky and person U2-Nets already ran in about 13 ms on DirectML, fused or not.
+- *Video memory:* DirectML pools every buffer a session has used until the session closes. BiRefNet's pool reaches
+  about 10 GB, fused or not. So BiRefNet's DirectML session closes 60 s after the last AI task (`idle_release` in
+  `ai.MODELS`) and when another kind of AI task starts, such as AI enlarge. On the RTX 5080 this took Octane's own video
+  memory from about 10 GB to 0.4 GB.
+  - *Masks within a minute of each other* keep the open session and take as long as before: 0.63–0.76 s per job,
+    against 0.63–0.73 s before in the same test.
+  - *A mask after the session has closed* reopens it: 4.3–4.7 s, against 5.0 s for the first mask of a session.
+  - *Closing* takes about 0.25 s, at the start of the task that triggers it.
+  - *Same result:* the stored masks stay byte-identical.
+  - *Not used:* ONNX Runtime's arena shrinkage does not reach DirectML's pool. DirectML without the pool
+    (`ep.dml.disable_memory_arena`) holds 1.2 GB between masks, but a run takes 4–10 s and peaks at 16 GB.
+  - *Not affected:* the TensorRT session stays open, because it holds far less. The sky and person U2-Nets hold about
+    0.6 GB each and already ran in about 13 ms on DirectML, fused or not.
 
 Each tool stores its result as a non-destructive base layer (`ai_base.png` beside the original, shown in the layers
 strip); your edits, crop and exports apply on top, and **Revert AI edits** deletes it. The AI layer is stored in
