@@ -14,12 +14,29 @@ backup/
 *.log
 *.tmp
 
-# Photos and libraries never go in the repository
-*.arw
-*.ARW
-*.dng
-*.DNG
-*.cr3
-*.nef
-*.raf
-*.heic
+# Photos and libraries never go in the repository: camera RAW, rendered images and sidecars, in any letter case.
+# Only the app's own icons and artwork under assets/ are allowed. (A local pre-commit / pre-push hook enforces this
+# too, and also refuses any file over 5 MB.)
+*.[aA][rR][wW]
+*.[dD][nN][gG]
+*.[cC][rR][23]
+*.[nN][eE][fF]
+*.[nN][rR][wW]
+*.[rR][aA][fF]
+*.[oO][rR][fF]
+*.[rR][wW]2
+*.[pP][eE][fF]
+*.[sS][rR][wW]
+*.[xX]3[fF]
+*.[jJ][pP][gG]
+*.[jJ][pP][eE][gG]
+*.[pP][nN][gG]
+*.[hH][eE][iI][cCfF]
+*.[aA][vV][iI][fF]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[wW][eE][bB][pP]
+*.[bB][mM][pP]
+*.[pP][sS][dDbB]
+*.[xX][mM][pP]
+!assets/**
