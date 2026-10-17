@@ -143,9 +143,10 @@ def make_crop_copy(p,meta):
         shutil.copy2(p/meta['original'],q/meta['original'])
         w,h=engine.write_base(q,BACKGROUND_WORKER.bake(p/meta['original'],edit))
         framing={k:copy.deepcopy(edit[k]) for k in FRAMING_KEYS}
-        # Healing is baked into the new base; masks move into the new photo's frame.
+        # Healing is baked into the new base; masks (and their AI rasters) move into the new photo's frame.
         geometry=engine.geometry_params(engine.Recipe(edit),meta.get('width') or w,meta.get('height') or h)
-        new_edit=validate_recipe({**edit,**{k:copy.deepcopy(DEFAULT[k]) for k in FRAMING_KEYS},'spots':[],'masks':local_edits.reframe_masks(edit['masks'],geometry)})
+        masks=local_edits.reframe_rasters(local_edits.reframe_masks(edit['masks'],geometry),geometry,p,q,w/h)
+        new_edit=validate_recipe({**edit,**{k:copy.deepcopy(DEFAULT[k]) for k in FRAMING_KEYS},'spots':[],'masks':masks})
         stem,ext=os.path.splitext(meta['name'])
         now=time.time()
         new={k:v for k,v in meta.items() if k not in ('thumb','ai','cropOf')}
@@ -171,8 +172,10 @@ def place_after(source,ident):
     atomic_json(LIB/'order.json',order)
 
 # Files a version shares with its source by hard link: never written in place (the original is read-only; AI layers
-# are replaced atomically by engine.write_base), so a link is safe and costs no disk space. Everything else is copied.
+# are replaced atomically by engine.write_base; an AI mask raster is named by its content and never rewritten), so a
+# link is safe and costs no disk space. Everything else is copied.
 SHARED_FILES=(engine.AI_BASE,engine.AI_PROXY)
+def shared_file(name):return name in SHARED_FILES or re.fullmatch(r'mask-[0-9a-f]{16}\.png',name) is not None
 def make_version(p,meta,edit,label='crop'):
     """New library photo from the same original with its own edit (a virtual copy, like Lightroom's). Apply crop
     uses it so the source photo stays exactly as it was while the version keeps a non-destructive crop that can be
@@ -183,7 +186,7 @@ def make_version(p,meta,edit,label='crop'):
     try:
         for f in p.iterdir():
             if not f.is_file() or f.name=='meta.json' or f.suffix=='.tmp':continue
-            if f.name==meta['original'] or f.name in SHARED_FILES:
+            if f.name==meta['original'] or shared_file(f.name):
                 try:os.link(f,q/f.name)
                 except OSError:shutil.copy2(f,q/f.name)  # another volume or a file system without hard links
             else:shutil.copy2(f,q/f.name)
@@ -300,6 +303,12 @@ class Handler(BaseHTTPRequestHandler):
             m=re.fullmatch('/api/assets/([a-f0-9]{32})/preview',path)
             if m:
                 p=asset_path(m[1])/'preview.png';return self.send(p.read_bytes(),kind='image/png')
+            m=re.fullmatch('/api/assets/([a-f0-9]{32})/mask/([0-9a-f]{16})',path)
+            if m:
+                # An AI mask raster for the GPU preview: 8-bit coverage of the unframed photo, row-major.
+                a=local_edits.read_raster(asset_path(m[1]),m[2])
+                if a is None:return self.send({'error':'AI mask not found'},404)
+                return self.send(a.tobytes(),kind='application/octet-stream',extra={'X-Octane-Width':str(a.shape[1]),'X-Octane-Height':str(a.shape[0])})
             return self.send({'error':'Not found'},404)
         except (ValueError,OSError) as e:self.send({'error':str(e)},400)
     def do_POST(self):
@@ -541,6 +550,24 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(job.public())
             if action=='cancel':
                 return self.send({'cancelled':ai.cancel_job(self.read_json().get('id',''))})
+            if action=='mask':
+                # AI subject / sky / person selection: a raster of the unframed photo (healing and AI layers
+                # included), stored beside the original as mask-<ref>.png for a mask component to point at.
+                body=self.read_json();p=asset_path(body.get('id',''));kind=body.get('kind')
+                if kind not in ai.MASK_MODELS:raise ValueError('Unknown AI mask')
+                model=ai.MASK_MODELS[kind]
+                if not ai.is_installed(model):raise ai.AiError(ai.MODELS[model]['name']+' is not installed.')
+                meta=json.loads((p/'meta.json').read_text());recipe=validate_recipe(body.get('edit',meta['edit']))
+                unframed=engine.Recipe({**recipe,**{k:copy.deepcopy(DEFAULT[k]) for k in FRAMING_KEYS}})
+                def work(job):
+                    job.message='Preparing image…'
+                    with INTERACTIVE_WORKER.lock:
+                        img,info,_=INTERACTIVE_WORKER.engine._base(p/meta['original'],unframed,ai.MASK_EDGE,'render')
+                    a=ai.segment(img,kind,recipe['exposure'],job)
+                    job.message='Saving mask…'
+                    ref=local_edits.save_raster(p,a)
+                    return {'id':p.name,'kind':kind,'ref':ref,'width':int(a.shape[1]),'height':int(a.shape[0]),'coverage':round(float(a.mean())/255,4)}
+                return self.send(ai.start_job('mask','Finding the '+kind,work).public())
             if action=='remove-model':
                 model=self.read_json().get('model')
                 if model in ai.RUNTIMES:

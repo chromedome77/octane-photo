@@ -105,14 +105,27 @@ function frameData({w,h,bw,bh,px=0,py=0,flags=0,sw=0,sh=0,air=[0,0,0],scale=1,fw
 
 // Masks -> maskData rows (develop.wgsl). Mirrors pack_masks() in local_edits.py. Only visible masks are packed;
 // G.maskOrder lists their ids in packed order (the overlay, G.maskOverlayId, is sent as its packed index + 1).
+// rasters: {ref: {w, h, data: Uint8Array}} for AI components; a component whose raster is missing selects nothing.
 const MASK_ADJ=['exposure','contrast','highlights','shadows','whites','blacks','temperature','tint','texture','clarity','dehaze','saturation','sharpness','noise','colorHue','colorSat'];
-const PART_TYPES={brush:0,linear:1,radial:2},MASK_MODES={add:0,subtract:1,intersect:2};
-function buildMasks(edit){
+const PART_TYPES={brush:0,linear:1,radial:2,luminance:3,color:4,ai:5},MASK_MODES={add:0,subtract:1,intersect:2};
+// An AI mask raster as maskData rows: three 8-bit samples per float (b0 + 256 b1 + 65536 b2), twelve per row,
+// zero-padded. Mirrors pack_raster() in local_edits.py; packed once and kept on the raster.
+function packRaster(r){
+  if(r.packed)return r.packed;
+  const d=r.data,n=d.length,out=new Float32Array(Math.ceil(n/12)*4);
+  for(let k=0,i=0;k<out.length;k++,i+=3)out[k]=(i<n?d[i]:0)+(i+1<n?d[i+1]:0)*256+(i+2<n?d[i+2]:0)*65536;
+  return r.packed=out;
+}
+function buildMasks(edit,rasters={}){
   // Two passes: count the rows, then fill one Float32Array (painting re-packs on every pointer move).
   const shown=(edit.masks||[]).filter(m=>m.on!==false);
-  const partRows=p=>{const k=PART_TYPES[p.type];if(k===1)return 2;if(k===2)return 3;let n=2;for(const s of p.strokes||[])n+=3+(s.pts.length>>1)*(s.auto?2:1);return n};
-  let total=1;for(const m of shown){total+=5;for(const p of m.parts||[])total+=partRows(p)}
-  const out=new Float32Array(total*4),order=[];let o=4,auto=0;
+  // AI rasters come right after the header row, each once, in order of first use.
+  const where={},blocks=[];let start=1;
+  for(const m of shown)for(const p of m.parts||[])if(p.type==='ai'&&!(p.ref in where)&&rasters[p.ref]){const r=rasters[p.ref],b=packRaster(r);where[p.ref]=[start,r.w,r.h];blocks.push(b);start+=b.length/4}
+  const partRows=p=>{const k=PART_TYPES[p.type];if(k===1||k===3||k===5)return 2;if(k===2)return 3;if(k===4)return 2+(p.samples||[]).length;let n=2;for(const s of p.strokes||[])n+=3+(s.pts.length>>1)*(s.auto?2:1);return n};
+  let total=start;for(const m of shown){total+=5;for(const p of m.parts||[])total+=partRows(p)}
+  const out=new Float32Array(total*4),order=[];let o=4,flags=0;
+  for(const b of blocks){out.set(b,o);o+=b.length}
   const put=(a,b,c,d)=>{out[o]=a;out[o+1]=b;out[o+2]=c;out[o+3]=d;o+=4};
   for(const m of shown){
     const parts=m.parts||[],adj=m.adjust||{};let rows=5;for(const p of parts)rows+=partRows(p);
@@ -126,25 +139,54 @@ function buildMasks(edit){
           const pts=s.pts,n=pts.length>>1;let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
           for(let i=0;i<n;i++){const x=pts[2*i],y=pts[2*i+1];if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y}
           put(x0,y0,x1,y1);put(s.r,(s.feather??50)/100,(s.flow??100)/100,(s.density??100)/100);put(s.erase?1:0,s.auto?1:0,n,0);
-          if(s.auto){auto=1;const c=s.col;for(let i=0;i<n;i++){put(pts[2*i],pts[2*i+1],c[3*i],c[3*i+1]);put(c[3*i+2],0,0,0)}}
+          if(s.auto){flags|=1;const c=s.col;for(let i=0;i<n;i++){put(pts[2*i],pts[2*i+1],c[3*i],c[3*i+1]);put(c[3*i+2],0,0,0)}}
           else for(let i=0;i<n;i++)put(pts[2*i],pts[2*i+1],0,0);
         }
       }else if(kind===1)put(p.x0,p.y0,p.x1,p.y1);
-      else{const a=(p.angle||0)*Math.PI/180;put(p.cx,p.cy,p.rx,p.ry);put(Math.cos(a),Math.sin(a),(p.feather??50)/100,0)}
+      else if(kind===2){const a=(p.angle||0)*Math.PI/180;put(p.cx,p.cy,p.rx,p.ry);put(Math.cos(a),Math.sin(a),(p.feather??50)/100,0)}
+      else if(kind===3){flags|=2;put((p.lo??0)/100,(p.hi??100)/100,(p.smooth??50)/100,0)}
+      else if(kind===4){flags|=1;const ss=p.samples||[];put(ss.length,(p.refine??50)/100,(p.smooth??50)/100,0);for(const c of ss)put(c[0],c[1],c[2],c[3])}
+      else{const w=where[p.ref];if(w)put(w[0],w[1],w[2],0);else put(0,0,0,0)}
     }
     order.push(m.id);
   }
-  out[0]=order.length;out[1]=auto;
+  out[0]=order.length;out[1]=flags;out[2]=start;
   return {data:out,order};
 }
 G.buildMasks=buildMasks;G.MASK_ADJ=MASK_ADJ;
 G.maskOverlayId=null;G.maskOverlayStyle=0;G.maskOrder=[];G.maskVersion=0;
+// AI mask rasters (GET /api/assets/<id>/mask/<ref>: 8-bit coverage of the unframed photo), fetched once per photo
+// and ref. A raster that arrives bumps G.maskVersion and redraws.
+const rasterCache=new Map();  // 'id/ref' -> {w, h, data} | 'loading' | 'missing'
+async function loadRaster(id,ref,key){
+  rasterCache.set(key,'loading');
+  try{
+    const r=await api('/api/assets/'+id+'/mask/'+ref),w=+r.headers.get('X-Octane-Width'),h=+r.headers.get('X-Octane-Height');
+    const data=new Uint8Array(await r.arrayBuffer());
+    if(!(w>0&&h>0&&data.length===w*h))throw Error('Incomplete AI mask from the photo engine');
+    rasterCache.set(key,{w,h,data});
+  }catch(e){rasterCache.set(key,'missing');console.warn('AI mask '+ref+':',e.message)}
+  G.maskVersion++;if(current?.id===id)queueRender();
+  document.dispatchEvent(new CustomEvent('octane-raster',{detail:{id,ref}}));
+}
+// The loaded rasters of a photo's AI components (missing ones start loading).
+function rastersFor(id,masks){
+  const out={};
+  for(const m of masks||[])for(const p of m.parts||[]){
+    if(p.type!=='ai'||!p.ref||out[p.ref])continue;
+    const key=id+'/'+p.ref,r=rasterCache.get(key);
+    if(r?.data)out[p.ref]=r;else if(!r&&id)loadRaster(id,p.ref,key);
+  }
+  return out;
+}
+G.raster=(id,ref)=>{const r=rasterCache.get(id+'/'+ref);return r?.data?r:r||null};
+G.forgetRaster=(id,ref)=>{rasterCache.delete(id+'/'+ref)};
 // Upload the edit's masks when they changed (mask-ui.html bumps G.maskVersion while a stroke is drawn in place).
 let maskKey=null;
 function uploadMasks(edit){
   const key=edit.masks||null;
   if(maskKey&&maskKey[0]===key&&maskKey[1]===G.maskVersion)return;
-  const {data,order}=buildMasks(edit),d=G.device;
+  const {data,order}=buildMasks(edit,rastersFor(current?.id,key)),d=G.device;
   if(data.byteLength>G.maskBuf.size){G.maskBuf.destroy();G.maskBuf=d.createBuffer({size:Math.max(data.byteLength,G.maskBuf.size*2),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST})}
   d.queue.writeBuffer(G.maskBuf,0,data);G.maskOrder=order;maskKey=[key,G.maskVersion];
 }
@@ -386,7 +428,9 @@ G.probe=async function(x,y){
     enc.copyBufferToBuffer(G.probeBuf,0,G.probeRead,0,128);d.queue.submit([enc.finish()]);
     await G.probeRead.mapAsync(GPUMapMode.READ);
     const v=new Float32Array(G.probeRead.getMappedRange().slice(0));G.probeRead.unmap();
-    return {scene:[v[0],v[1],v[2]],Y:v[3],display:[v[4],v[5],v[6]],gamut:v[7]>.5,lab:[v[8],v[9],v[10]],hue:v[11],input:[v[12],v[13],v[14]],range:v[15],skin:v[19]};
+    // maskKey: what a luminance range (0..100) and a colour range (Oklab) compare at this pixel (develop.wgsl probe()).
+    return {scene:[v[0],v[1],v[2]],Y:v[3],display:[v[4],v[5],v[6]],gamut:v[7]>.5,lab:[v[8],v[9],v[10]],hue:v[11],input:[v[12],v[13],v[14]],range:v[15],skin:v[19],
+      maskKey:{lum:v[20]*100,lab:[v[21],v[22],v[23]]}};
   }finally{G.probeBusy=false}
 };
 

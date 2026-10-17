@@ -27,6 +27,7 @@ from PIL import Image, ImageOps
 
 import camera_profiles as profiles
 import heal
+import local_edits
 from gpu_engine import GPU, GpuError, needs_detail
 
 cv2.setNumThreads(0)  # let OpenCV pick; avoids oversubscription with the server's worker threads
@@ -1685,7 +1686,8 @@ class Engine:
         try:
             disp = GPU.develop(img, {**recipe, 'outputSpace': 1 if space == 'p3' else 0}, result.get('format'),
                                dither=not sixteen, aux=aux, airlight=air, scale=self.base_scale(img, result, r),
-                               geometry=result.get('geometry'))
+                               geometry=result.get('geometry'),
+                               rasters=local_edits.load_rasters(path.parent, recipe.get('masks')))
         except GpuError as e:
             raise EngineError(str(e))
         del img

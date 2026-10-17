@@ -11,8 +11,10 @@
 // Local adjustments (masks): vector brush strokes, linear and radial gradients from the recipe, rasterised here
 // per pixel in the coordinates of the uncropped, unrotated photo (Frame.g0..g4 map each output pixel back through
 // crop, straighten, perspective and lens distortion), so the preview, a zoomed region and export tiles all draw
-// the same mask. Like Lightroom, each mask's sliders are offsets added to the global sliders, weighted by the
-// mask, inside the same scene-referred stages (sharpness and noise act on the base before develop()).
+// the same mask. Luminance and colour ranges select by each pixel's own value in the unedited base, and AI subject,
+// sky and person masks sample a stored raster of the unframed photo through the same mapping. Like Lightroom, each
+// mask's sliders are offsets added to the global sliders, weighted by the mask, inside the same scene-referred
+// stages (sharpness and noise act on the base before develop()).
 //
 // Parameter slots. gpu-preview.html and gpu_engine.py both parse the `// @param <recipe key> [length] [curve]
 // [=default]` comments below, so this list is the only definition of the parameter layout.
@@ -368,16 +370,23 @@ fn calibration() -> mat3x3<f32> {
 
 // ---------------------------------------------------------------- masks (local adjustments)
 // maskData rows (vec4):
-//   [0] mask count; 1 when a stroke uses Auto Mask; 0; 0
+//   [0] mask count; flags (1: Auto Mask or a colour range needs the base's Oklab, 2: a luminance range needs the
+//       luminance key); row of the first mask; 0
+//   then the AI mask rasters, each once: 8-bit coverage, three samples per float (b0 + 256 b1 + 65536 b2), twelve
+//     per row, row-major (raster_at())
 //   per mask: [amount (0..2), invert, part count, rows in this mask], then 4 rows of its 16 sliders (exposure,
 //     contrast, highlights, shadows | whites, blacks, temperature, tint | texture, clarity, dehaze, saturation |
-//     sharpness, noise, colour hue, colour amount), then its parts, each [type (0 brush, 1 linear, 2 radial),
-//     mode (0 add, 1 subtract, 2 intersect), invert, rows in this part] followed by
+//     sharpness, noise, colour hue, colour amount), then its parts, each [type (0 brush, 1 linear, 2 radial,
+//     3 luminance range, 4 colour range, 5 AI), mode (0 add, 1 subtract, 2 intersect), invert, rows in this part]
+//     followed by
 //     brush:  [stroke count, 0, 0, 0], then per stroke [bounding box of its points: min x, min y, max x, max y],
 //             [radius (long-edge units), feather 0..1, flow 0..1, density 0..1], [erase, auto mask, point count, 0]
 //             and its points: [x, y, 0, 0] each, or with Auto Mask [x, y, Oklab L, a], [b, 0, 0, 0]
 //     linear: [x0, y0, x1, y1]: full effect up to (x0, y0), none from (x1, y1)
 //     radial: [centre x, y, radius x, y (long-edge units)], [cos, sin of the rotation, feather 0..1, 0]
+//     luminance range: [low, high (0..1 of lum_key()), smoothness 0..1, 0]
+//     colour range: [sample count, refine 0..1, smoothness 0..1, 0], then per sample [Oklab L, a, b, spread]
+//     AI: [row of its raster (0 = none: selects nothing), raster width, height, 0]
 // Positions are normalised source coordinates (sensor_pos()).
 
 // Where an output pixel sits in the uncropped, unrotated source photo (normalised): the same chain the base
@@ -456,6 +465,66 @@ fn radial_cover(c: vec4<f32>, e: vec4<f32>, s: vec2<f32>, asp: vec2<f32>, aa: f3
   return 1.0 - ss(1.0 - e.z - px, 1.0 + px, d);
 }
 
+// Ranges compare the unedited base with its fine luminance detail taken out (a resolution-independent blur), so
+// noise does not speckle them and the preview, a zoomed region and the export agree.
+fn range_rgb(px0: vec4<f32>) -> vec3<f32> { return max(px0.xyz * exp2(-px0.w), vec3<f32>(0.0)); }
+
+// Luminance range key, 0..1: the lightness (CIE L* / 100) a neutral of the pixel's luminance shows on the display
+// with the photo's global Exposure and view transform, so 0..100 reads like the photo's own tones.
+fn lum_key(c: vec3<f32>) -> f32 {
+  let y = vec3<f32>(max(dot(LUM2020, c), 0.0) * exp2(p(I_EXPOSURE)));
+  let view = u32(p(I_VIEW) + 0.5);
+  let wp = select(5.0, p(I_WHITE_POINT), p(I_WHITE_POINT) > 0.5);
+  let yd = max(dot(lum_out(), dec3(select(view_agx(y, wp, view == 2u), view_standard(y), view == 0u))), 0.0);
+  return select(yd * 9.033, 1.16 * pow(yd, 1.0 / 3.0) - 0.16, yd > 0.008856);
+}
+
+// Luminance range: full selection from low to high, fading to none over up to 0.3 beyond them (smoothness).
+fn luminance_cover(d: vec4<f32>, k: f32) -> f32 {
+  let f = max(d.z * 0.3, 0.004);
+  return ss(d.x - f, d.x, k) * (1.0 - ss(d.y, d.y + f, k));
+}
+
+// Colour range: how close the pixel is to the nearest eyedropper sample, in chromaticity (Oklab a, b over L: the same
+// at any exposure, so light and shade of one colour match) plus a little lightness. Refine sets the tolerance (a
+// sampled area adds its spread), smoothness how gradually the selection fades past it.
+fn color_cover(start: u32, d: vec4<f32>, lab: vec3<f32>) -> f32 {
+  let tol = 0.02 + d.y * d.y * 0.22;
+  let soft = d.z * 0.9;
+  let q = lab.yz / max(lab.x, 0.08);
+  var v = 0.0;
+  for (var i = 0u; i < u32(d.x); i = i + 1u) {
+    let c = maskData[start + i];
+    let dist = length(q - c.yz / max(c.x, 0.08)) + 0.25 * abs(lab.x - c.x);
+    let t = tol + c.w;
+    v = max(v, 1.0 - ss(t * (1.0 - soft), t * (1.0 + soft) + 1e-4, dist));
+  }
+  return v;
+}
+
+// One 8-bit sample k of an AI raster that starts at row `base` (0..255).
+fn raster_at(base: u32, k: u32) -> f32 {
+  let j = k % 12u;
+  let v = u32(maskData[base + k / 12u][j / 3u]);
+  return f32((v >> (8u * (j % 3u))) & 255u);
+}
+
+// AI mask: the raster (coverage of the unframed photo, pixel centres at (i + 0.5) / size) sampled bilinearly at the
+// source position, edges extended.
+fn raster_cover(d: vec4<f32>, s: vec2<f32>) -> f32 {
+  let w = u32(d.y);
+  let h = u32(d.z);
+  if (d.x < 0.5 || w == 0u || h == 0u) { return 0.0; }
+  let u = clamp(s * vec2<f32>(f32(w), f32(h)) - 0.5, vec2<f32>(0.0), vec2<f32>(f32(w - 1u), f32(h - 1u)));
+  let i0 = vec2<u32>(floor(u));
+  let i1 = min(i0 + 1u, vec2<u32>(w - 1u, h - 1u));
+  let f = u - floor(u);
+  let b = u32(d.x);
+  let top = mix(raster_at(b, i0.y * w + i0.x), raster_at(b, i0.y * w + i1.x), f.x);
+  let bottom = mix(raster_at(b, i1.y * w + i0.x), raster_at(b, i1.y * w + i1.x), f.x);
+  return mix(top, bottom, f.y) / 255.0;
+}
+
 struct Local {
   t0: vec4<f32>,  // exposure, contrast, highlights, shadows
   t1: vec4<f32>,  // whites, blacks, temperature, tint
@@ -473,12 +542,14 @@ fn masks_local(gpos: vec2<f32>, px0: vec4<f32>) -> Local {
   let s = sensor_pos(gpos);
   let asp = F.g4.yz;
   let aa = F.g3.z / F.a.x * asp.x;  // one output pixel in long-edge units, for anti-aliased hard edges
+  let flags = u32(head.y + 0.5);
   var lab = vec3<f32>(0.0);
-  // Auto Mask compares colours with the fine luminance detail taken out (a resolution-independent blur), so noise
-  // does not speckle the mask and the preview, a zoomed region and the export agree.
-  if (head.y > 0.5) { lab = to_oklab(max(px0.xyz * exp2(-px0.w), vec3<f32>(0.0))); }
+  var lk = 0.0;
+  // Auto Mask and colour ranges compare Oklab colours, luminance ranges the luminance key, of range_rgb().
+  if ((flags & 1u) != 0u) { lab = to_oklab(range_rgb(px0)); }
+  if ((flags & 2u) != 0u) { lk = lum_key(range_rgb(px0)); }
   let shown = u32(F.f.z + 0.5);
-  var o = 1u;
+  var o = max(1u, u32(head.z + 0.5));
   for (var m = 0u; m < count; m = m + 1u) {
     let h = maskData[o];
     var mv = 0.0;
@@ -489,7 +560,10 @@ fn masks_local(gpos: vec2<f32>, px0: vec4<f32>) -> Local {
       var v = 0.0;
       if (kind == 0u) { v = brush_cover(po + 2u, u32(maskData[po + 1u].x), s, asp, aa, lab); }
       else if (kind == 1u) { v = linear_cover(maskData[po + 1u], s, asp, aa); }
-      else { v = radial_cover(maskData[po + 1u], maskData[po + 2u], s, asp, aa); }
+      else if (kind == 2u) { v = radial_cover(maskData[po + 1u], maskData[po + 2u], s, asp, aa); }
+      else if (kind == 3u) { v = luminance_cover(maskData[po + 1u], lk); }
+      else if (kind == 4u) { v = color_cover(po + 2u, maskData[po + 1u], lab); }
+      else { v = raster_cover(maskData[po + 1u], s); }
       if (ph.z > 0.5) { v = 1.0 - v; }
       let mode = u32(ph.y + 0.5);
       if (mode == 0u) { mv = max(mv, v); } else if (mode == 1u) { mv = mv * (1.0 - v); } else { mv = mv * v; }
@@ -854,6 +928,9 @@ fn probe() {
   probeOut[2] = vec4<f32>(lab, wrap360(degrees(atan2(lab.z, lab.y))));
   probeOut[3] = vec4<f32>(src[2u * i].xyz, dv.wrange);
   probeOut[4] = vec4<f32>(to_oklab(src[2u * i].xyz), dv.wskin);
+  // What a luminance and a colour range compare here (the mask eyedroppers).
+  let rr = range_rgb(src[2u * i]);
+  probeOut[5] = vec4<f32>(lum_key(rr), to_oklab(rr));
 }
 
 // Scopes on a subsampled grid: histogram (4 x 256), waveform/parade (4 channels x 256 columns x 256 levels)

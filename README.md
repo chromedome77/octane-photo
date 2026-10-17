@@ -76,8 +76,9 @@ NumPy/OpenCV) is the CPU part; a base refresh takes about 0.2–0.4 s, and only 
 | Profiles, presets | Camera profiles (below), film looks with previews |
 
 Plus DaVinci Resolve-style primaries (lift, gamma, gain, contrast with pivot, midtone detail, colour boost), skin
-tone uniformity, black & white mixer, masks with dodge and burn, healing, AI tools and frames. Not built yet:
-adjustment layers with blend modes, luminosity / colour range and AI subject masks, red eye, upright auto-detection.
+tone uniformity, black & white mixer, masks (brush, gradients, luminance and colour ranges, AI subject, sky and
+person) with dodge and burn, healing, AI tools and frames. Not built yet: adjustment layers with blend modes, red eye,
+upright auto-detection.
 
 ### Masks and healing
 
@@ -87,8 +88,10 @@ coordinates of the **uncropped, unrotated photo**: x and y run 0..1 across its w
 of its long edge. Crop, straighten, perspective and lens distortion never move them; undo covers every change and
 *Apply crop* versions keep them.
 
-- **Masks.** Each mask has components: **brush** strokes, **linear** and **radial** gradients, each one added,
-  subtracted or intersected, and each invertible. The whole mask can be inverted, hidden, renamed and scaled by
+- **Masks.** Each mask has components: **brush** strokes, **linear** and **radial** gradients, **luminance** and
+  **colour ranges**, and AI **subject**, **sky** and **person** selections, each one added, subtracted or intersected
+  (the *Add…*, *Subtract…* and *Intersect…* menus under a mask's components, or the mode menu of each component), and
+  each invertible. The whole mask can be inverted, hidden, renamed and scaled by
   *Amount* (0–200 %). Its sliders are Lightroom's local set: exposure, contrast, highlights, shadows, whites, blacks,
   temperature, tint, texture, clarity, dehaze, saturation, sharpness (below 0 softens), noise and colour (hue and
   amount). Like Lightroom they are offsets added to the photo's own sliders where the mask covers it, inside the same
@@ -99,6 +102,23 @@ of its long edge. Crop, straighten, perspective and lens distortion never move t
   erase strokes take coverage away. Brushes **A** and **B** and **Erase** keep separate settings.
 - **Dodge and burn** are brush presets on the same system: *Dodge* / *Burn* make a mask at exposure ±0.35 EV and pick
   Brush B (soft, flow 20), so strokes build up gradually.
+- **Luminance range.** Selects by tone: 0 is black and 100 white as the photo shows them (its global Exposure and view
+  transform applied to the pixel's luminance, as CIE L*). Drag the ends of the range on the tone ramp, or between
+  them to move it; *Smoothness* fades the selection out over up to 30 beyond each end. The **eyedropper** (on when
+  the component is made) takes a click's tone ±5 or a dragged area's whole range; `Shift` widens the range.
+- **Colour range.** Selects by colour: click a colour with the eyedropper, drag over an area to take its spread too,
+  `Shift`+click to add colours (up to 5; click a swatch to remove one). Colours are compared by chromaticity (Oklab
+  a and b over L, the same at any exposure, so the light and shaded sides of a colour are selected alike) plus a
+  little lightness; *Refine* sets how far a colour may be from the picked ones, *Smoothness* how gradually it fades.
+  Both ranges compare the unedited base with its fine texture smoothed out (the same blur Auto Mask uses), so noise
+  does not speckle them and the preview, a zoomed region and exports agree. The overlay shows while the eyedropper
+  is on.
+- **Subject, sky and person (AI).** The model runs once on the uncropped photo as the engine has it (healing and AI
+  layers included) and the result, an 8-bit mask up to 2048 px, is stored beside the original as
+  `mask-<ref>.png`; the component points at it by `ref` (a hash of its content, so undo always finds the version it
+  had). Edges are snapped to the photo's own with a guided filter. *Update* finds it again, e.g. after an AI edit.
+  Each kind uses its own optional model, downloaded (with a prompt) the first time that kind of mask is made; see
+  *AI tools*. *Bake crop into new photo* resamples the mask into the new photo's frame; versions copy it.
 - **Healing (Remove).** Click a blemish for a round spot, or paint over it for a brushed one. A source is found
   automatically: candidates around the spot are scored on how well their surroundings match the spot's surroundings
   along its edge (with the average difference removed, since healing matches colour and light there anyway),
@@ -109,11 +129,15 @@ of its long edge. Crop, straighten, perspective and lens distortion never move t
   Spots run in the base stage, part of the base key, so the preview, the zoomed full-resolution region and exports
   all heal from the same data. *Content-aware remove (AI)* opens the LaMa **Remove area** tool rather than
   duplicating it.
-- **How masks render.** `develop.wgsl` draws every mask per pixel from the vector data (packed into its own storage
+- **How masks render.** `develop.wgsl` draws every mask per pixel from the recipe's data (packed into its own storage
   buffer by `buildMasks()` in `gpu-preview.html` and `local_edits.pack_masks()` for exports; the two produce
   identical buffers). `engine.geometry_params()` describes the framing, and the shader runs it backwards per output
   pixel: crop box, inverse straighten and perspective homography, lens distortion remap. So the preview, a zoomed
-  native-resolution region and export tiles draw the same mask without any rasterised mask image.
+  native-resolution region and export tiles draw the same mask. Ranges are worked out per pixel from the base; AI
+  masks are the only stored rasters: they ride in the same buffer (three 8-bit samples per float) and are sampled
+  bilinearly through that mapping. The preview fetches them from `/api/assets/<id>/mask/<ref>`, exports read the
+  files. The pixel readout's probe also returns what the ranges compare, so the eyedropper picks exactly what the
+  shader selects.
 - **On the photo.** Pins mark each mask (click to select, hover to see it), gradients have small handles (the dark
   one rotates a radial gradient), the brush shows its size and feather, and spots show their source with an arrow.
 - **Keys:** `K` brush, `M` linear, `Shift+M` radial, `Q` heal / clone, `O` overlay, `Shift+O` overlay style (red
@@ -233,13 +257,20 @@ verifies them, benchmarks every DirectML GPU and the CPU, and picks the fastest.
 | Remove camera shake | NAFNet GoPro deblur (MIT) | GPU via DirectML |
 | Remove haze | PGL-Net-S, RUDB weights (Apache-2.0) | GPU via DirectML |
 | Remove area | LaMa big-lama (Apache-2.0) | CPU (its FFT layers are not supported by DirectML) |
+| Subject mask (optional) | BiRefNet lite, onnx-community export (MIT), 224 MB | GPU via DirectML (CPU if an operator fails there) |
+| Sky mask (optional) | Sky segmentation, U2-Net by xiongzhu666 (MIT), 176 MB | GPU via DirectML |
+| Person mask (optional) | U2-Net human segmentation, rembg release (Apache-2.0), 176 MB | GPU via DirectML |
+
+The three mask models are optional: *Download & set up everything* leaves them out, and Masks > *Subject*, *Sky* or
+*Person* asks before downloading the one it needs (each also has its own *Install* in setup). Each sees the photo at
+its own square input (1024 px for BiRefNet, 320 px for the U2-Nets) at the photo's Exposure.
 
 Each tool stores its result as a non-destructive base layer (`ai_base.png` beside the original, shown in the layers
 strip); your edits, crop and exports apply on top, and **Revert AI edits** deletes it. The AI layer is stored in
 display range, so highlight detail above sensor white is clipped in it. **Limit AI results to N px long edge**
 (default 3000) shrinks stored results; *Natural texture* restores fine texture after GAN upscaling.
-Models are pinned to exact Hugging Face revisions (the optional faithful model to its GitHub release asset) and
-checked by size and SHA-256.
+Models are pinned to exact Hugging Face revisions (the optional faithful and person-mask models to GitHub release
+assets) and checked by size and SHA-256.
 
 **AI enlarge is pluggable.** `ai.register_enlarge_backend(name, label, run, available, note, visible)` adds a model
 or engine behind the same tool (size limit, natural texture and new photo from a crop stay shared); a *Model* menu
@@ -506,8 +537,9 @@ ColorChecker solver · `gpu_engine.py` export renderer · `develop.wgsl` the col
 scanner · `ai.py` neural tools · `Octane.html` editor · `gpu-preview.html` WebGPU runtime · `pro-ui.html` interface
 shell · `profile-ui.html` Camera Profile tool, chart grid and Output Check · `display_color.py` ICC profiles, export
 tagging and output check · `advisor.py` optional AI suggestions (local Ollama or Codex) · `presets.py` user presets ·
-`mono.py` grayscale export for black & white photos · `mask-ui.html` Masks tab (masks, brush, healing) and its tools on
-the viewer · `local_edits.py` mask and spot schema, GPU packing and reframing · `heal.py` heal and clone ·
+`mono.py` grayscale export for black & white photos · `mask-ui.html` Masks tab (masks, brush, ranges, AI masks,
+healing) and its tools on the viewer · `local_edits.py` mask and spot schema, GPU packing, AI mask rasters and
+reframing · `heal.py` heal and clone ·
 `tools\check_local_edits.py` checks for both · `ai-ui.html`, `app-ui.html` panels · `tools\icloud-uploader\` the
 separate iCloud Photos upload tool · `tools\instagram-carousel\` the separate Instagram carousel tool.
 
@@ -580,5 +612,18 @@ Masks and healing (scratch libraries, A7C ARWs; `tools\check_local_edits.py` rep
   clone spots, moving a source and New source. *Bake crop into new photo* kept the masks' effect in place (block
   mean difference 0.23 levels against a 9.9-level effect).
 - 12 masks with 108,000 brush points added about 4 ms of GPU time to a preview frame; packing them takes 5–13 ms.
+Range and AI mask components (scratch library, A7C ARW; `tools\check_local_edits.py` repeats the first three):
+- `buildMasks()` and `pack_masks()` gave identical buffers in 80 random cases covering all six component types and
+  AI rasters (one missing); raster packing returns every 8-bit sample exactly.
+- On the GPU, luminance range, colour range and AI raster components matched a NumPy model of them within 0.0001
+  of coverage, alone and combined with add, intersect, subtract and invert; an AI raster lands through crop and
+  straighten; a colour range keeps one hue across 1.5 EV of shade (and 0.8 of it 5 EV away) and leaves other hues out.
+- With luminance, colour and AI (stored raster) masks combined with a radial gradient under crop and straighten, the
+  WebGPU preview matched the engine's render within one level, and a native-resolution zoomed region matched the
+  4800 × 3440 export within one level. *Bake crop into new photo* resampled the AI raster into the new frame (mean
+  effect difference 0.27 levels).
+- Driven in headless Edge: making colour and luminance range masks, eyedropper click, drag and Shift, the range bar
+  (handles, keyboard), the Intersect menu, undo per step; *Subject* with its model missing asks before downloading
+  and changes nothing when declined.
 Not exercised: USB camera import, drag-and-drop from Explorer, the Save dialog on export, other camera brands.
 Existing edits load unchanged, but photos render differently than before (AgX tone mapping, Oklab colour tools).

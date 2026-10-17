@@ -1,4 +1,4 @@
-"""Neural tools for Octane: detail enhance, AI denoise, AI enlarge and area removal.
+"""Neural tools for Octane: detail enhance, AI denoise, AI enlarge, area removal and AI subject, sky and person masks.
 
 Runs open ONNX models locally with ONNX Runtime (DirectML GPU, CPU fallback). Models are downloaded on
 demand into %LOCALAPPDATA%\\Octane\\Models, pinned to an exact upstream revision and verified by SHA-256.
@@ -78,6 +78,26 @@ MODELS = {
         about='Optional. Enlarges 2x or 4x while keeping the photo\'s own skin, hair and fabric detail instead of '
               'painting new detail. Several times slower than Real-ESRGAN. Downloaded from the author\'s GitHub '
               'release.'),
+    # AI masks (segment()): each is downloaded the first time that kind of mask is made. mask_input: the square
+    # input size; logits: the output needs a sigmoid (U2-Net models output probabilities).
+    'maskSubject': dict(
+        title='AI mask · subject', name='BiRefNet lite', file='birefnet_lite.onnx',
+        url='https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model.onnx',
+        bytes=224005088, sha256='5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333', license='MIT',
+        optional=True, mask_input=1024, logits=True,
+        about='Optional. Selects the main subject for Masks > Subject (salient object segmentation).'),
+    'maskSky': dict(
+        title='AI mask · sky', name='Sky segmentation (U2-Net, xiongzhu666)', file='skyseg.onnx',
+        url='https://huggingface.co/JianyuanWang/skyseg/resolve/3ba8c6df1d9ba9ff26f637c7ba9568ac11a9aa7f/skyseg.onnx',
+        bytes=175997079, sha256='ab9c34c64c3d821220a2886a4a06da4642ffa14d5b30e8d5339056a089aa1d39', license='MIT',
+        optional=True, mask_input=320,
+        about='Optional. Selects the sky for Masks > Sky.'),
+    'maskPerson': dict(
+        title='AI mask · people', name='U2-Net human segmentation', file='u2net_human_seg.onnx',
+        url='https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net_human_seg.onnx',
+        bytes=175997641, sha256='01eb6a29a5c4d8edb30b56adad9bb3a2a0535338e480724a213e0acfd2d1c73c', license='Apache-2.0',
+        optional=True, mask_input=320,
+        about='Optional. Selects people for Masks > Person. Downloaded from the rembg project\'s GitHub release.'),
 }
 STANDARD_MODELS = [m for m in MODELS if not MODELS[m].get('optional')]   # what "set up everything" installs
 
@@ -1216,3 +1236,65 @@ def apply_op(eng, photo_dir, original, op, params, mask_png, job):
     new_w, new_h = engine.write_base(photo_dir, out)
     return {'op': op, 'width': new_w, 'height': new_h, 'originalWidth': w, 'originalHeight': h,
             'provider': getattr(job, 'provider', None) or next(iter(_provider_used.values()), 'CPU')}
+
+# ------------------------------------------------------------------ AI masks (subject, sky, person)
+MASK_MODELS = {'subject': 'maskSubject', 'sky': 'maskSky', 'person': 'maskPerson'}
+MASK_EDGE = 2048   # long edge of a stored mask raster (pixels); develop.wgsl samples it bilinearly at any size
+_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], np.float32)
+_IMAGENET_STD = np.array([0.229, 0.224, 0.225], np.float32)
+# Linear Rec.2020 -> Rec.709, row-major (M2020_TO_709 in develop.wgsl).
+_M2020_TO_709 = np.array([[1.660490809, -0.587640989, -0.072849820], [-0.124550420, 1.132899854, -0.008349433],
+                          [-0.018150730, -0.100578919, 1.118729649]], np.float32)
+
+
+def mask_view(img, exposure):
+    """An unframed base (linear Rec.2020) roughly as the editor shows it, sRGB in [0, 1]: the photo's Exposure and
+    develop.wgsl's standard view (a soft shoulder above 0.82). The segmentation models expect ordinary photos."""
+    import engine
+    v = np.maximum(img.reshape(-1, 3) @ _M2020_TO_709.T, 0.0).reshape(img.shape) * np.float32(2.0 ** exposure)
+    v = np.where(v > 0.82, 0.82 + 0.18 * (1.0 - np.exp(-(v - 0.82) / 0.18)), v)
+    return engine.srgb_encode(v)
+
+
+def _run_mask_model(model_id, blob):
+    """One forward pass; a DirectML session that fails at run time (an operator it cannot run) is retried on the CPU."""
+    session = get_session(model_id)
+    feed = {session.get_inputs()[0].name: blob}
+    try:
+        return session.run(None, feed)
+    except Exception:
+        if not _provider_used.get(model_id, '').startswith('DirectML'):
+            raise
+    with _session_lock:
+        options = _ort().SessionOptions()
+        options.log_severity_level = 3
+        _sessions[model_id] = (_ort().InferenceSession(str(model_path(model_id)), options, providers=['CPUExecutionProvider']), 'CPU')
+        _provider_used[model_id] = 'CPU'
+    return _sessions[model_id][0].run(None, feed)
+
+
+def segment(img, kind, exposure, job):
+    """AI selection of the subject, the sky or people in an unframed base (linear Rec.2020, H x W x 3 float32):
+    coverage as H x W uint8 (0..255). The model sees the photo squeezed to its square input; its answer is scaled
+    back up and its edges snapped to the photo's own edges with a guided filter."""
+    import engine
+    model_id = MASK_MODELS[kind]
+    spec = MODELS[model_id]
+    view = mask_view(img, exposure)
+    h, w = view.shape[:2]
+    n = spec['mask_input']
+    job.message, job.progress = 'Finding the %s…' % kind, 0.15
+    x = (cv2.resize(view, (n, n), interpolation=cv2.INTER_AREA) - _IMAGENET_MEAN) / _IMAGENET_STD
+    out = _run_mask_model(model_id, np.ascontiguousarray(x.transpose(2, 0, 1)[None], np.float32))
+    if job.cancel.is_set():
+        raise AiError('Cancelled')
+    prob = np.asarray(out[0], np.float32).reshape(n, n)
+    if spec.get('logits'):
+        prob = 1.0 / (1.0 + np.exp(-prob))
+    job.message, job.progress = 'Refining the edges…', 0.75
+    prob = np.clip(cv2.resize(prob, (w, h), interpolation=cv2.INTER_CUBIC), 0.0, 1.0)
+    # Guided filter against the photo's luminance: the model's coarse edge follows the real one (hair, branches).
+    guide = np.ascontiguousarray(engine.luma(view), np.float32)
+    prob = engine.guided(guide, prob, max(2, round(1.5 * max(h, w) / n)), 1e-3)
+    job.provider = _provider_used.get(model_id)
+    return (np.clip(prob, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)

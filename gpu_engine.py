@@ -172,15 +172,16 @@ class GpuDevelop:
             buf = self._buffers[name] = self.device.create_buffer(size=size, usage=usage)
         return buf
 
-    def develop(self, img, recipe, fmt, dither=False, aux=None, airlight=None, scale=1.0, geometry=None):
+    def develop(self, img, recipe, fmt, dither=False, aux=None, airlight=None, scale=1.0, geometry=None, rasters=None):
         """Scene-referred linear Rec.2020 (H x W x 3 float32) -> display-encoded sRGB floats in [0, 1].
         aux is the engine's detail_layers() output (H x W x 4), needed for texture, clarity, dehaze, defringe.
         scale is base pixels per full-resolution pixel (sizes the sharpening radius). geometry is the framing as
-        engine.geometry_params() gives it, so masks land where they were drawn."""
+        engine.geometry_params() gives it, so masks land where they were drawn. rasters: the AI masks' rasters
+        (local_edits.load_rasters)."""
         h, w = img.shape[:2]
         air = list(airlight or (0.0, 0.0, 0.0)) + [1.0 if aux is not None else 0.0]
         geom = list(geometry or NO_GEOMETRY)
-        masks = local_edits.pack_masks(recipe.get('masks'))
+        masks = local_edits.pack_masks(recipe.get('masks'), rasters)
         out = np.empty((h, w, 3), np.float32)
         blur = oklab_blur(img) if needs_blur(recipe) else None
         # Every pixel's base data (RGB + detail layers), padded by MARGIN so tiles can read their neighbours.
