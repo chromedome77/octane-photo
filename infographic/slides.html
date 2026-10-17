@@ -167,7 +167,7 @@ h1 {
   <p class="lede">My Windows RAW photo editor, rebuilt around the GPU in two days with Claude Code.</p>
   <div class="montage">
     <div class="card main"><img src="shots/cover-main.png" alt=""></div>
-    <div class="card left"><img src="shots/cover-bw.png" alt=""></div>
+    <div class="card left"><img src="shots/cover-left.png" alt=""></div>
     <div class="card right"><img src="shots/cover-profile.png" alt=""></div>
   </div>
   <div class="trio">
@@ -185,7 +185,7 @@ h1 {
   <h1>One shader: preview = export</h1>
   <p class="lede">I kept my Python + WebView2 app and rebuilt its pipeline around one GPU shader: LibRaw → linear Rec.2020 → AgX.</p>
   <div class="shot"><img src="shots/scopes.png" alt=""></div>
-  <p class="caption">GPU scopes and readouts: an Oklab vectorscope with a skin-tone line, scene and display values.</p>
+  <p class="caption">GPU scopes and readouts: a waveform here, plus histogram, RGB parade and an Oklab vectorscope.</p>
   <div class="stat"><div class="num">3–5<span class="unit">ms</span></div><div class="label">per live 1200 px preview frame on the RTX 5080</div></div>
   <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
 </section>
@@ -219,10 +219,10 @@ h1 {
   <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>05</b> / 12</div></div>
   <div class="kicker">Step 4 · Versions and export</div>
   <h1>Originals are always kept</h1>
-  <p class="lede">Crops and AI edits become new versions that share the RAW. Exports can be Display P3 for iPhone, iPad and Mac.</p>
+  <p class="lede">Crops and AI edits become new versions that share the original file. Exports can be Display P3 for iPhone, iPad and Mac.</p>
   <div class="pair">
     <figure style="width: 466px"><div class="shot"><img src="shots/versions-pool.png" alt=""></div>
-      <p class="caption">One RAW and three crop versions in the Media Pool</p></figure>
+      <p class="caption">One photo and three crop versions in the Media Pool</p></figure>
     <figure style="width: 493px"><div class="shot"><img src="shots/versions-p3.png" alt=""></div>
       <p class="caption">A 16-bit PNG export in Display P3</p></figure>
   </div>
@@ -231,7 +231,7 @@ h1 {
     <div><span>AI tool</span>→<b>“name (AI enlarge)”</b></div>
     <div><span>Original</span>→<b>never changed</b></div>
   </div>
-  <div class="stat"><div class="num">0</div><div class="label">extra RAW copies: versions hard-link the original</div></div>
+  <div class="stat"><div class="num">0</div><div class="label">extra copies: every version hard-links the original</div></div>
   <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
 </section>
 
@@ -254,7 +254,7 @@ h1 {
   <h1>Zoom into the real pixels</h1>
   <p class="lede">Past fit, the viewer fetches only the visible region at full resolution and develops it with the same shader.</p>
   <div class="shot"><img src="shots/zoom.png" alt=""></div>
-  <p class="caption">At 100% it matches LibRaw’s decode pixel for pixel.</p>
+  <p class="caption">Here a 1024 px JPEG at 214%, drawn pixel-true. On a RAW, 100% matches LibRaw’s decode pixel for pixel.</p>
   <div class="stat"><div class="num">3.5<span class="unit">s</span><span class="arrow">→</span>0.2<span class="unit">s</span></div><div class="label">per zoom step</div></div>
   <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
 </section>
@@ -266,7 +266,7 @@ h1 {
   <h1>Masks, dodge &amp; burn, healing</h1>
   <p class="lede">Brushes, gradients, colour and luminance ranges and AI subject, sky and person masks, drawn per pixel on the GPU. Plus heal and clone.</p>
   <div class="shot"><img src="shots/masks.png" alt=""></div>
-  <p class="caption">A radial mask lifting the subject, with its red overlay on.</p>
+  <p class="caption">A linear gradient darkening the sky, with its red overlay on.</p>
   <div class="stat"><div class="num">~4<span class="unit">ms</span></div><div class="label">per frame for 12 masks with 108,000 brush points</div></div>
   <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
 </section>
@@ -278,7 +278,7 @@ h1 {
   <h1>A black &amp; white mode</h1>
   <p class="lede">Press V for lens-filter mixes, selenium-to-cyanotype toning, film-stock grain and Ansel Adams’ Zone System.</p>
   <div class="shot inset"><img src="shots/bw.png" alt=""><div class="over"><img src="shots/zones.png" alt=""></div></div>
-  <p class="caption">Greens darkened to lift the subject, platinum / palladium toning; inset, each zone’s share of the photo.</p>
+  <p class="caption">Cool paper toning on the 4:5 crop; inset, the zone scale with each zone’s share of the photo.</p>
   <div class="stat"><div class="num">11</div><div class="label">zones, 0 to X, with Zone V as 18% grey</div></div>
   <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
 </section>
@@ -291,9 +291,9 @@ h1 {
   <p class="lede">Instagram, print and panorama crop ratios, and Ctrl+F to find any Inspector section, like darktable.</p>
   <div class="pair">
     <figure style="width: 611px"><div class="shot"><img src="shots/crop.png" alt=""></div>
-      <p class="caption">Instagram 4:5, with the 1080 × 1350 target</p></figure>
+      <p class="caption">Instagram 4:5, with a warning when the crop is under 1080 × 1350</p></figure>
     <figure style="width: 347px"><div class="shot"><img src="shots/search.png" alt=""></div>
-      <p class="caption">“sharp” finds Detail, set to Lightroom’s RAW defaults</p></figure>
+      <p class="caption">“sharp” finds Detail, whichever tab it’s on</p></figure>
   </div>
   <div class="chips">
     <span class="g">Instagram</span><i>1:1</i><i>4:5</i><i>3:4</i><i>1.91:1</i><i>9:16</i>

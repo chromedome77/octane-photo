@@ -14,9 +14,9 @@ HERE = Path(__file__).parent
 # name: (screenshot, (left, top, right, bottom) in screenshot pixels, or None for the whole frame)
 CROPS = {
     'cover-main': ('editor', (540, 130, 3200, 1700)),
-    'cover-bw': ('bw', (926, 160, 2030, 1540)),
+    'cover-left': ('masks', (900, 160, 2000, 1537)),
     'cover-profile': ('profile', (2445, 440, 3200, 1075)),
-    'scopes': ('scope_vector', (1000, 140, 3200, 1560)),
+    'scopes': ('scope_wave', (1000, 140, 3200, 1560)),
     'editor': ('editor', None),
     'profile': ('profile', (540, 130, 3200, 1700)),
     'versions-pool': ('export_p3', (0, 140, 520, 620)),
