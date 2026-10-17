@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How I built Octane 2.0</title>
+<!-- Instagram carousel, 1080 x 1350 (4:5). render.py turns each <section class="slide"> into 01.png, 02.png, ... -->
+<style>
+:root {
+  --bg: #1c1c1c; --panel: #282828; --bar: #1f1f1f; --line: #3a3a3a; --box: #1a1a1a;
+  --text: #d4d4d4; --hi: #f3f3f3; --dim: #9c9c9c; --faint: #6f6f6f;
+  --accent: #e2453c; --sel: #e0773a;
+  --display: "Bahnschrift", "Segoe UI", sans-serif;
+  --ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: #0d0d0d; }
+body { font-family: var(--ui); color: var(--text); -webkit-font-smoothing: antialiased; }
+body.render .slide { display: none; }
+body.render .slide.show { display: flex; }
+body:not(.render) .slide { margin: 40px auto; }
+
+.slide {
+  width: 1080px; height: 1350px; position: relative; overflow: hidden;
+  display: flex; flex-direction: column; padding: 52px 48px 44px;
+  background:
+    radial-gradient(1200px 620px at 50% -180px, rgba(226, 69, 60, .10), transparent 70%),
+    linear-gradient(#202020, var(--bg) 380px);
+}
+/* nothing may shrink: an overfull slide pushes its footer out, and render.py reports it */
+.slide > * { flex-shrink: 0; }
+
+/* top bar, like the app's brand corner */
+.top { display: flex; align-items: center; gap: 14px; height: 44px; }
+.top svg { width: 40px; height: 40px; }
+.brand { font-family: var(--display); font-size: 31px; font-weight: 600; color: var(--hi); letter-spacing: .01em; }
+.brand small { font-weight: 400; font-size: 24px; color: var(--dim); margin-left: 10px; }
+.count { margin-left: auto; font-family: var(--display); font-size: 25px; color: var(--dim); letter-spacing: .06em; }
+.count b { color: var(--hi); font-weight: 600; }
+
+.kicker {
+  margin-top: 54px; display: flex; align-items: center; gap: 14px;
+  font-family: var(--display); font-size: 24px; font-weight: 600; letter-spacing: .14em; text-transform: uppercase;
+  color: var(--accent);
+}
+.kicker::before { content: ""; width: 34px; height: 4px; border-radius: 2px; background: var(--accent); }
+h1 {
+  margin-top: 16px; font-family: var(--display); font-weight: 600; font-size: 64px; line-height: 1.04;
+  color: var(--hi); letter-spacing: -.005em;
+}
+.lede { margin-top: 20px; font-size: 30px; line-height: 1.4; color: var(--text); max-width: 975px; }
+
+/* screenshots */
+.shot {
+  margin-top: 34px; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: var(--box);
+  box-shadow: 0 26px 70px rgba(0, 0, 0, .55), 0 0 0 1px rgba(0, 0, 0, .6);
+}
+.shot img { display: block; width: 100%; }
+.caption { margin-top: 14px; font-size: 21px; line-height: 1.35; color: var(--dim); }
+.caption b { color: var(--text); font-weight: 600; }
+
+/* the step's number */
+.stat { margin-top: auto; display: flex; align-items: center; gap: 26px; padding-top: 22px; }
+.stat .num {
+  font-family: var(--display); font-weight: 600; font-size: 96px; line-height: .95; color: var(--accent);
+  white-space: nowrap; letter-spacing: -.01em;
+}
+.stat .num .unit { font-size: 60px; margin-left: 4px; }
+.stat .num .arrow { color: var(--faint); font-weight: 400; margin: 0 6px; }
+.stat .label { font-size: 26px; line-height: 1.32; color: var(--text); max-width: 520px; }
+
+/* footer: credit and progress */
+.foot { margin-top: 30px; display: flex; align-items: center; gap: 22px; font-size: 20px; color: var(--faint); }
+.foot .bars { margin-left: auto; display: flex; gap: 6px; }
+.foot .bars i { width: 26px; height: 5px; border-radius: 3px; background: #3a3a3a; }
+.foot .bars i.on { background: var(--accent); }
+
+/* cover */
+.cover h1 { font-size: 92px; margin-top: 18px; }
+.cover .lede { font-size: 33px; max-width: 900px; }
+.montage { position: relative; margin-top: 38px; height: 526px; }
+.montage .card {
+  position: absolute; border-radius: 12px; overflow: hidden; border: 1px solid #444;
+  box-shadow: 0 30px 80px rgba(0, 0, 0, .7);
+}
+.montage .card img { display: block; width: 100%; }
+.montage .main { left: 52px; top: 0; width: 880px; }
+.montage .left { left: -6px; top: 192px; width: 250px; transform: rotate(-4deg); }
+.montage .right { right: -8px; top: 250px; width: 300px; transform: rotate(3.5deg); }
+.trio { margin-top: auto; display: flex; gap: 18px; }
+.trio div {
+  flex: 1; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px 18px;
+}
+.trio b { display: block; font-family: var(--display); font-weight: 600; font-size: 72px; line-height: 1; color: var(--accent); }
+.trio span { display: block; margin-top: 10px; font-size: 22px; line-height: 1.3; color: var(--text); }
+
+/* side by side screenshots (workflow) */
+.pair { margin-top: 34px; display: flex; gap: 18px; align-items: flex-start; }
+.pair figure { flex: none; }   /* widths are set per slide so both screenshots come out the same height */
+.pair .shot { margin-top: 0; }
+
+.chips { margin-top: 26px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 8px; }
+.chips i {
+  font-style: normal; font-size: 21px; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+  border-radius: 6px; padding: 5px 11px;
+}
+.chips .g {
+  font-family: var(--display); font-size: 19px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--sel); margin: 0 4px 0 10px;
+}
+.chips .g:first-child { margin-left: 0; }
+
+.flow { margin-top: 30px; display: flex; gap: 14px; }
+.flow div {
+  flex: 1; display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-radius: 10px;
+  background: var(--panel); border: 1px solid var(--line); font-size: 21px; color: var(--faint); white-space: nowrap;
+}
+.flow span { color: var(--dim); }
+.flow b { color: var(--hi); font-weight: 600; }
+
+/* inset on a screenshot */
+.inset { position: relative; }
+.inset .over {
+  position: absolute; right: 22px; bottom: 22px; width: 430px; border-radius: 10px; overflow: hidden;
+  border: 1px solid #555; box-shadow: 0 16px 40px rgba(0, 0, 0, .7);
+}
+.inset .over img { display: block; width: 100%; }
+
+/* session tree */
+.tree-wrap { margin-top: 30px; }
+.root {
+  display: inline-flex; align-items: center; gap: 12px; padding: 10px 18px; border-radius: 8px;
+  background: #3a1d1b; border: 1px solid var(--accent); color: var(--hi); font-size: 23px; font-weight: 600;
+}
+.root i { width: 11px; height: 11px; border-radius: 50%; background: var(--accent); }
+.cols { display: flex; gap: 16px; margin-top: 6px; }
+.cols > ul:first-child { flex: 0 0 452px; }
+.cols > ul:last-child { flex: 1; }
+.tree, .tree ul { list-style: none; }
+.tree { padding-left: 18px; }
+.tree ul { padding-left: 18px; }
+.tree li { position: relative; padding-left: 20px; }
+.tree li::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; border-left: 2px solid #4a4a4a; }
+.tree li:last-child::before { bottom: auto; height: 24px; }
+.tree li::after { content: ""; position: absolute; left: 0; top: 24px; width: 16px; border-top: 2px solid #4a4a4a; }
+.node {
+  display: inline-block; margin: 8px 0; padding: 7px 12px; border-radius: 7px; background: var(--panel);
+  border: 1px solid var(--line); font-size: 21px; line-height: 1.3; color: var(--text); white-space: nowrap;
+}
+.node.lead { color: var(--hi); border-color: #5a5a5a; font-weight: 600; }
+.legend { margin-top: 18px; font-size: 21px; color: var(--dim); }
+
+/* closing */
+.closing .trio { margin-top: 34px; }
+.closing .trio b { font-size: 66px; }
+.closing .shot { margin-top: 34px; }
+.closing .sign { margin-top: auto; font-family: var(--display); font-size: 40px; font-weight: 600; color: var(--hi); }
+.closing .sign span { color: var(--accent); }
+</style>
+</head>
+<body>
+
+<!-- 1 · cover -->
+<section class="slide cover">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>01</b> / 12</div></div>
+  <div class="kicker">Build log · 16–17 Oct 2026</div>
+  <h1>How I built<br>Octane 2.0</h1>
+  <p class="lede">My Windows RAW photo editor, rebuilt around the GPU in two days with Claude Code.</p>
+  <div class="montage">
+    <div class="card main"><img src="shots/cover-masks.png" alt=""></div>
+    <div class="card left"><img src="shots/cover-bw.png" alt=""></div>
+    <div class="card right"><img src="shots/cover-profile.png" alt=""></div>
+  </div>
+  <div class="trio">
+    <div><b>2</b><span>days, 16 and 17 October</span></div>
+    <div><b>22</b><span>Claude Code sessions</span></div>
+    <div><b>1</b><span>GPU shader for preview and export</span></div>
+  </div>
+  <div class="foot">Swipe for the steps →<div class="bars">BARS</div></div>
+</section>
+
+<!-- 2 · pipeline -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>02</b> / 12</div></div>
+  <div class="kicker">Step 1 · The pipeline</div>
+  <h1>One shader: preview = export</h1>
+  <p class="lede">I kept my Python + WebView2 app and rebuilt its pipeline around one GPU shader: LibRaw → linear Rec.2020 → AgX.</p>
+  <div class="shot"><img src="shots/scopes.png" alt=""></div>
+  <p class="caption">GPU scopes and readouts: an Oklab vectorscope with a skin-tone line, scene and display values.</p>
+  <div class="stat"><div class="num">3–5<span class="unit">ms</span></div><div class="label">per live 1200 px preview frame on the RTX 5080</div></div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 3 · the look -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>03</b> / 12</div></div>
+  <div class="kicker">Step 2 · The look</div>
+  <h1>A Resolve-style Photo page</h1>
+  <p class="lede">Media Pool, viewer and an Inspector with RAW, Photo, Effects and File tabs, holding the full Lightroom toolset.</p>
+  <div class="shot"><img src="shots/editor.png" alt=""></div>
+  <p class="caption">Bahnschrift and Segoe UI Variable, small round handles, a red switch on every section.</p>
+  <div class="stat"><div class="num">12</div><div class="label">Lightroom panels; sharpening redraws in about 4 ms</div></div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 4 · camera profiles -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>04</b> / 12</div></div>
+  <div class="kicker">Step 3 · Colour</div>
+  <h1>Camera profiles from a ColorChecker</h1>
+  <p class="lede">Drag a grid onto the chart, click Measure, save a DNG-style profile. Built in a parallel session.</p>
+  <div class="shot"><img src="shots/profile.png" alt=""></div>
+  <p class="caption">ΔE 2000 for every patch. Tested on a synthetic chart; a real chart shot is still to come.</p>
+  <div class="stat"><div class="num">0.25</div><div class="label">mean ΔE00 after the fit (matrix only: 0.91)</div></div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 5 · versions and export -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>05</b> / 12</div></div>
+  <div class="kicker">Step 4 · Versions and export</div>
+  <h1>Originals are always kept</h1>
+  <p class="lede">Crops and AI edits become new versions that share the RAW. Exports can be Display P3 for iPhone, iPad and Mac.</p>
+  <div class="pair">
+    <figure style="width: 466px"><div class="shot"><img src="shots/versions-pool.png" alt=""></div>
+      <p class="caption">One RAW and three crop versions in the Media Pool</p></figure>
+    <figure style="width: 493px"><div class="shot"><img src="shots/versions-p3.png" alt=""></div>
+      <p class="caption">A 16-bit PNG export in Display P3</p></figure>
+  </div>
+  <div class="flow">
+    <div><span>Apply crop</span>→<b>“name (crop)”</b></div>
+    <div><span>AI tool</span>→<b>“name (AI enlarge)”</b></div>
+    <div><span>Original</span>→<b>never changed</b></div>
+  </div>
+  <div class="stat"><div class="num">0</div><div class="label">extra RAW copies: versions hard-link the original</div></div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 6 · AI -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>06</b> / 12</div></div>
+  <div class="kicker">Step 5 · AI</div>
+  <h1>AI tools that stay on the PC</h1>
+  <p class="lede">Enlarge, detail, denoise, sharpen, deblur, dehaze and remove run on open models. Optional: NVIDIA TensorRT and a “faithful” enlarge model.</p>
+  <div class="shot"><img src="shots/ai.png" alt=""></div>
+  <p class="caption">Each model is pinned to an exact file and checked with SHA-256.</p>
+  <div class="stat"><div class="num">7</div><div class="label">AI tools; photos are never uploaded</div></div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 7 · zoom -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>07</b> / 12</div></div>
+  <div class="kicker">Step 6 · Zoom</div>
+  <h1>Zoom into the real pixels</h1>
+  <p class="lede">Past fit, the viewer fetches only the visible region at full resolution and develops it with the same shader.</p>
+  <div class="shot"><img src="shots/zoom.png" alt=""></div>
+  <p class="caption">At 100% it matches LibRaw’s decode pixel for pixel.</p>
+  <div class="stat"><div class="num">3.5<span class="unit">s</span><span class="arrow">→</span>0.2<span class="unit">s</span></div><div class="label">per zoom step</div></div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 8 · masks -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>08</b> / 12</div></div>
+  <div class="kicker">Step 7 · Local edits</div>
+  <h1>Masks, dodge &amp; burn, healing</h1>
+  <p class="lede">Brushes, gradients, colour and luminance ranges and AI subject, sky and person masks, drawn per pixel on the GPU. Plus heal and clone.</p>
+  <div class="shot"><img src="shots/masks.png" alt=""></div>
+  <p class="caption">A radial mask lifting the subject, with its red overlay on.</p>
+  <div class="stat"><div class="num">~4<span class="unit">ms</span></div><div class="label">per frame for 12 masks with 108,000 brush points</div></div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 9 · black & white -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>09</b> / 12</div></div>
+  <div class="kicker">Step 8 · Black &amp; white</div>
+  <h1>A black &amp; white mode</h1>
+  <p class="lede">Press V for lens-filter mixes, selenium-to-cyanotype toning, film-stock grain and Ansel Adams’ Zone System.</p>
+  <div class="shot inset"><img src="shots/bw.png" alt=""><div class="over"><img src="shots/zones.png" alt=""></div></div>
+  <p class="caption">Portrait filter with selenium toning; inset, the zone scale with each zone’s share of the photo.</p>
+  <div class="stat"><div class="num">11</div><div class="label">zones, 0 to X, with Zone V as 18% grey</div></div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 10 · workflow -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>10</b> / 12</div></div>
+  <div class="kicker">Step 9 · Workflow</div>
+  <h1>The everyday details</h1>
+  <p class="lede">Instagram, print and panorama crop ratios, and Ctrl+F to find any Inspector section, like darktable.</p>
+  <div class="pair">
+    <figure style="width: 611px"><div class="shot"><img src="shots/crop.png" alt=""></div>
+      <p class="caption">Instagram 4:5, with the 1080 × 1350 target</p></figure>
+    <figure style="width: 347px"><div class="shot"><img src="shots/search.png" alt=""></div>
+      <p class="caption">“sharp” finds Detail, set to Lightroom’s RAW defaults</p></figure>
+  </div>
+  <div class="chips">
+    <span class="g">Instagram</span><i>1:1</i><i>4:5</i><i>3:4</i><i>1.91:1</i><i>9:16</i>
+    <span class="g">Print</span><i>3:2</i><i>4:3</i><i>5:4</i><i>7:5</i><i>14:11</i><i>16:10</i><i>16:9</i><i>Letter</i><i>A4 √2</i>
+    <span class="g">Panorama</span><i>2:1</i><i>2.39:1</i><i>XPan 65:24</i><i>3:1</i>
+  </div>
+  <div class="stat"><div class="num">18</div><div class="label">crop ratios, from 1:1 to XPan 65:24</div></div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 11 · sessions -->
+<section class="slide">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>11</b> / 12</div></div>
+  <div class="kicker">Step 10 · Teamwork</div>
+  <h1>22 Claude Code sessions</h1>
+  <p class="lede">Camera profiles, NVIDIA enlarge, masks and the speed-ups ran in parallel sessions, all branching from one main session.</p>
+  <div class="tree-wrap">
+    <div class="root"><i></i>Main session: plan, pipeline, UI, tools</div>
+    <div class="cols">
+      <ul class="tree">
+        <li><span class="node lead">Camera profiles + ColorChecker</span></li>
+        <li><span class="node lead">iCloud Photos upload</span>
+          <ul><li><span class="node">iCloud uploader tool</span>
+            <ul><li><span class="node">Instagram carousel tool</span></li>
+                <li><span class="node">Instagram API branch</span></li></ul></li></ul></li>
+        <li><span class="node lead">Masks, brush and healing</span>
+          <ul><li><span class="node">Range and AI masks</span>
+            <ul><li><span class="node">Faster AI subject mask</span>
+              <ul><li><span class="node">Free 10 GB of video memory</span></li></ul></li></ul></li></ul></li>
+      </ul>
+      <ul class="tree">
+        <li><span class="node lead">NVIDIA TensorRT enlarge</span>
+          <ul>
+            <li><span class="node">Faster enlarge (CPU stages)</span>
+              <ul>
+                <li><span class="node">Crop copy: no RAW re-decode</span>
+                  <ul><li><span class="node">Faster full-res geometry</span>
+                    <ul><li><span class="node">Frame only the rows needed</span></li></ul></li></ul></li>
+                <li><span class="node">Parallel PNG reader</span>
+                  <ul><li><span class="node">Skip a float round trip</span></li></ul></li>
+              </ul></li>
+            <li><span class="node">Faithful enlarge models</span>
+              <ul><li><span class="node">Normal exposure for AI</span>
+                <ul><li><span class="node">Tone lock for Real-ESRGAN</span>
+                  <ul><li><span class="node">TensorRT 4x speed back</span></li></ul></li>
+                    <li><span class="node">Dehaze for JPEGs</span></li></ul></li></ul></li>
+          </ul></li>
+      </ul>
+    </div>
+    <p class="legend">Bold: started by the main session. Each step in: a session started by the one above it.</p>
+  </div>
+  <div class="foot">Built with Claude Code<div class="bars">BARS</div></div>
+</section>
+
+<!-- 12 · closing -->
+<section class="slide closing">
+  <div class="top">LOGO<div class="brand">Octane<small>Photo 2.0</small></div><div class="count"><b>12</b> / 12</div></div>
+  <div class="kicker">Shipping</div>
+  <h1>Ready to install</h1>
+  <p class="lede">A PyInstaller build, an Inno Setup installer and a private GitHub repo. Still to build: adjustment layers, HDR output, film emulation.</p>
+  <div class="trio">
+    <div><b>86 MB</b><span>64-bit installer for Program Files</span></div>
+    <div><b>0</b><span>photos on GitHub: git hooks refuse them</span></div>
+    <div><b>2</b><span>side tools: iCloud uploader, Instagram carousel</span></div>
+  </div>
+  <div class="shot"><img src="shots/filmstrip.png" alt=""></div>
+  <p class="caption">The Export drawer’s filmstrip preview, “Memory page” style.</p>
+  <div class="sign">From sensor to film<span>.</span></div>
+  <div class="foot">Built with Claude Code · Octane Photo 2.0.0 for Windows 11<div class="bars">BARS</div></div>
+</section>
+
+<script>
+// The app's own aperture mark (from its brand corner) and the progress bars, filled in once for every slide.
+const LOGO = '<svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="g" x1="4" y1="3" x2="28" y2="29" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#6aa8ff"/><stop offset=".55" stop-color="#7b6cff"/><stop offset="1" stop-color="#2ed3c3"/></linearGradient></defs><path fill="url(#g)" stroke="url(#g)" stroke-width="2.2" stroke-linejoin="round" fill-rule="evenodd" d="M21.36 3.07L28.93 10.64V21.36L21.36 28.93H10.64L3.07 21.36V10.64L10.64 3.07ZM23 16L20.95 11.05L16 9L11.05 11.05L9 16L11.05 20.95L16 23L20.95 20.95Z"/><path fill="#fff" d="M16 12.6L19.4 16L16 19.4L12.6 16Z"/></svg>';
+const slides = [...document.querySelectorAll('.slide')];
+slides.forEach((slide, i) => {
+  // each slide gets its own gradient id: a gradient defined inside a hidden slide would not paint
+  const top = slide.querySelector('.top');
+  top.innerHTML = top.innerHTML.replace('LOGO', LOGO.replaceAll('id="g"', `id="g${i}"`).replaceAll('url(#g)', `url(#g${i})`));
+  slide.querySelector('.bars').innerHTML = slides.map((_, j) => `<i class="${j === i ? 'on' : ''}"></i>`).join('');
+});
+// render.py calls show(n) for slide n (1-based)
+window.show = n => {
+  document.body.classList.add('render');
+  slides.forEach((s, i) => s.classList.toggle('show', i === n - 1));
+  return slides[n - 1].scrollHeight;
+};
+</script>
+</body>
+</html>
