@@ -75,7 +75,7 @@ NumPy/OpenCV) is the CPU part; a base refresh takes about 0.2–0.4 s, and only 
 | Crop | Ratio presets, lock aspect, numeric left / right / top / bottom, angle, on-viewer crop |
 | Profiles, presets | Camera profiles (below), film looks with previews |
 
-**Capture sharpening, as in Lightroom:** camera RAW photos start at Sharpening 40 / Radius 1.0 / Detail 25 (demosaiced sensor data is soft until sharpened; camera JPEGs are already sharpened, so they start at 0). Reset returns a RAW photo there; switching the Detail section off still means no sharpening. On first start after this change, existing RAW photos still at 0 were moved to 40 once (photos with an AI layer, or with Detail switched off, were left alone).
+**Lightroom's RAW defaults:** camera RAW photos start at Sharpening 40 / Radius 1.0 / Detail 25 and Color noise reduction 25 (Detail and Smoothness 50): demosaiced sensor data is soft and has colour speckle until these are applied, while camera JPEGs are already processed, so they start at 0. Reset returns a RAW photo there; switching the Detail section off still means none of either. When the app first starts after each of these changes, existing RAW photos still at 0 for that setting are moved to the default once (photos with an AI layer, or with that section switched off, are left alone). Colour NR costs about 0.25 s per preview and 0.6 s on the first zoom of a 24 MP RAW.
 
 Plus DaVinci Resolve-style primaries (lift, gamma, gain, contrast with pivot, midtone detail, colour boost), skin
 tone uniformity, black & white mixer, masks (brush, gradients, luminance and colour ranges, AI subject, sky and
