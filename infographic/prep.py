@@ -13,7 +13,7 @@ HERE = Path(__file__).parent
 
 # name: (screenshot, (left, top, right, bottom) in screenshot pixels, or None for the whole frame)
 CROPS = {
-    'cover-masks': ('masks', (540, 130, 3200, 1700)),
+    'cover-main': ('editor', (540, 130, 3200, 1700)),
     'cover-bw': ('bw', (926, 160, 2030, 1540)),
     'cover-profile': ('profile', (2445, 440, 3200, 1075)),
     'scopes': ('scope_vector', (1000, 140, 3200, 1560)),
@@ -22,7 +22,7 @@ CROPS = {
     'versions-pool': ('export_p3', (0, 140, 520, 620)),
     'versions-p3': ('export_p3', (2420, 20, 3200, 700)),
     'ai': ('ai_setup', (1680, 30, 3200, 1010)),
-    'zoom': ('zoom86', (545, 90, 2410, 1300)),
+    'zoom': ('zoom', (545, 90, 2410, 1300)),
     'masks': ('masks', (540, 130, 3200, 1700)),
     'bw': ('bw', (540, 130, 3200, 1700)),
     'zones': ('zone', (2440, 310, 3200, 530)),
