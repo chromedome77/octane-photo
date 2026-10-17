@@ -629,15 +629,19 @@ def super_resolve(img, model_id, out_scale, blend, job, engine=None):
             core = pending.result()
             if i + 1 < len(tiles):
                 pending = pool.submit(_run_tile, session, name, img, *tiles[i + 1], to_model, lock)
+            # The steps below work in place on arrays this loop owns. At 4x on a fast GPU this thread is the bottleneck,
+            # and fresh arrays, or OpenCV's copies of non-contiguous ones, cost more than the arithmetic.
             if lock:
                 res, patch = core
-                res = np.clip(res, 0.0, 1.0)
+                res = cv2.merge(tuple(res.transpose(2, 0, 1)))  # the model's planes, interleaved once for OpenCV
+                np.clip(res, 0.0, 1.0, out=res)
                 core, level = res[PAD * 4:PAD * 4 + th * 4, PAD * 4:PAD * 4 + tw * 4], _level_offset(patch, res)
             if from_model is not None:
                 core = _lookup(from_model, core)
             ty0, tx0 = round(y * out_scale), round(x * out_scale)
             ty1, tx1 = round((y + th) * out_scale), round((x + tw) * out_scale)
-            core = cv2.resize(core, (tx1 - tx0, ty1 - ty0), interpolation=cv2.INTER_AREA if out_scale < 4 else cv2.INTER_LINEAR)
+            if core.shape[:2] != (ty1 - ty0, tx1 - tx0):  # at 4x it is the output tile already: resize would only copy
+                core = cv2.resize(core, (tx1 - tx0, ty1 - ty0), interpolation=cv2.INTER_AREA if out_scale < 4 else cv2.INTER_LINEAR)
             if lock:
                 core += _level_map(level, ty1 - ty0, tx1 - tx0, th, tw)
             if out_scale <= 1:
@@ -647,7 +651,10 @@ def super_resolve(img, model_id, out_scale, blend, job, engine=None):
                 core = base + (core - base) * blend
                 out[y:y + th, x:x + tw] = core
             else:
-                out[ty0:ty1, tx0:tx1] = (np.clip(core, 0, 1) * 65535 + 0.5).astype(np.uint16)
+                np.clip(core, 0, 1, out=core)
+                core *= 65535
+                core += 0.5
+                out[ty0:ty1, tx0:tx1] = core  # the cast truncates, as astype(np.uint16) does
             job.progress = (i + 1) / len(tiles)
             job.message = f'Tile {i + 1} of {len(tiles)}'
     finally:
