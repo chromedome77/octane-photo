@@ -341,13 +341,37 @@ const covers=(r,v)=>r[0]<=v[0]+1e-6&&r[1]<=v[1]+1e-6&&r[2]>=v[2]-1e-6&&r[3]>=v[3
 function hideDetail(){
   if(G.dcanvas)G.dcanvas.style.display='none';
   if(G.detail){G.detail.src.destroy();G.detail=null}
+  detailLoading(false);
 }
 G.hideDetail=hideDetail;
+
+// While the native-resolution region is on its way, the screen shows the enlarged (soft) preview: say so, so the
+// softness isn't mistaken for the photo.
+function detailLoading(on){
+  let el=G.loadingBadge;
+  if(!el){
+    if(!on)return;
+    const host=$('photoViewport').parentElement;if(getComputedStyle(host).position==='static')host.style.position='relative';
+    el=G.loadingBadge=document.createElement('div');el.id='detailLoading';el.setAttribute('role','status');el.textContent='Loading full-resolution detail…';
+    el.style.cssText='position:absolute;top:10px;right:14px;z-index:6;padding:4px 9px;border-radius:3px;background:#000b;color:#e8e8e8;font:12px var(--font-ui,system-ui);pointer-events:none;display:none';
+    host.append(el);
+  }
+  el.style.display=on?'block':'none';
+}
+
+// Pixel-true display of the region: at 2:1 and closer every photo pixel is drawn as a crisp block instead of being
+// smoothed (between 1:1 and 2:1 the smooth filter looks better than uneven blocks).
+function detailPixels(){
+  const t=G.detail;if(!t||!G.dcanvas)return;
+  const shown=$('photoSurface').getBoundingClientRect().width*Math.min(3,Math.max(1,devicePixelRatio||1));
+  G.dcanvas.style.imageRendering=shown/t.sourceW>=1.9?'pixelated':'auto';
+}
 
 function placeDetail(){
   const t=G.detail,s=G.dcanvas.style,[x0,y0,x1,y1]=t.rect;
   if(G.dcanvas.width!==t.w||G.dcanvas.height!==t.h){G.dcanvas.width=t.w;G.dcanvas.height=t.h}
   s.left=x0*100+'%';s.top=y0*100+'%';s.width=(x1-x0)*100+'%';s.height=(y1-y0)*100+'%';s.display='block';
+  detailPixels();
 }
 
 // Develop the region with the parameters frame() just uploaded. Returns the region drawn, if any.
@@ -370,7 +394,9 @@ G.updateDetail=async function(){
   if(!want){hideDetail();return}
   const key=G.detailKey(a),t=G.detail;
   if(t&&(t.id!==a.id||t.geomKey!==geomKey(a)))hideDetail();  // a region from other framing would sit in the wrong place
-  if(G.detail&&G.detail.key===key&&covers(G.detail.rect,want.view)&&G.detail.res>=want.scale*.92)return;
+  detailPixels();
+  if(G.detail&&G.detail.key===key&&covers(G.detail.rect,want.view)&&G.detail.res>=want.scale*.92){detailLoading(false);return}
+  detailLoading(true);
   // One request at a time; whatever changed meanwhile is fetched when it lands. An older region of the same framing
   // stays up (with live colour) until then.
   if(G.detailBusy){G.detailAgain=true;return}
@@ -391,8 +417,9 @@ G.updateDetail=async function(){
       scale:+(r.headers.get('X-Octane-Base-Scale')||1),air:num('Airlight',3),
       ms:+(r.headers.get('X-Octane-Render-MS')||0),fetchMS:Math.round(performance.now()-t0)};
     placeDetail();
+    detailLoading(false);
     G.draw();
-  }catch(e){console.warn('Detail region:',e.message)}
+  }catch(e){console.warn('Detail region:',e.message);detailLoading(false)}
   finally{G.detailBusy=false;if(G.detailAgain){G.detailAgain=false;G.viewChanged()}}
 };
 
