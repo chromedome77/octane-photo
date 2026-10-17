@@ -4,9 +4,9 @@ Runs open ONNX models locally with ONNX Runtime (DirectML GPU, CPU fallback). Mo
 demand into %LOCALAPPDATA%\\Octane\\Models, pinned to an exact upstream revision and verified by SHA-256.
 Nothing is uploaded; only the model files are downloaded, and only when the user asks.
 
-On NVIDIA RTX GPUs, AI enlarge can optionally run through NVIDIA TensorRT for RTX: an ONNX Runtime plugin
-downloaded on request from NVIDIA's own GitHub release into %LOCALAPPDATA%\\Octane\\Runtimes. It loads into
-the same ONNX Runtime as DirectML, which stays the default and the fallback.
+On NVIDIA RTX GPUs, AI enlarge and the subject mask can optionally run through NVIDIA TensorRT for RTX: an ONNX
+Runtime plugin downloaded on request from NVIDIA's own GitHub release into %LOCALAPPDATA%\\Octane\\Runtimes. It loads
+into the same ONNX Runtime as DirectML, which stays the default and the fallback.
 
 (Ollama serves language/vision-to-text models and cannot output images, so it is not used here.)
 """
@@ -80,12 +80,13 @@ MODELS = {
               'painting new detail. Several times slower than Real-ESRGAN. Downloaded from the author\'s GitHub '
               'release.'),
     # AI masks (segment()): each is downloaded the first time that kind of mask is made. mask_input: the square
-    # input size; logits: the output needs a sigmoid (U2-Net models output probabilities).
+    # input size; logits: the output needs a sigmoid (U2-Net models output probabilities). dml_fusion=False: DirectML
+    # runs the graph node by node (see _make_session); rtx: runs in FP32 on NVIDIA TensorRT for RTX when installed.
     'maskSubject': dict(
         title='AI mask · subject', name='BiRefNet lite', file='birefnet_lite.onnx',
         url='https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model.onnx',
         bytes=224005088, sha256='5600024376f572a557870a5eb0afb1e5961636bef4e1e22132025467d0f03333', license='MIT',
-        optional=True, mask_input=1024, logits=True,
+        optional=True, mask_input=1024, logits=True, dml_fusion=False, rtx=True,
         about='Optional. Selects the main subject for Masks > Subject (salient object segmentation).'),
     'maskSky': dict(
         title='AI mask · sky', name='Sky segmentation (U2-Net, xiongzhu666)', file='skyseg.onnx',
@@ -283,6 +284,9 @@ def install_models(model_ids, job):
         finally:
             sub.state = 'done'
         finished += weight[model_id]
+    for model_id in todo:  # compile for TensorRT now, so the first mask starts quickly
+        if MODELS[model_id].get('rtx') and is_runtime_installed('tensorrt'):
+            _prepare_rtx(model_id, job)
     job.message = 'Detecting the fastest processor…'
     calibrate(job)
     return status()
@@ -445,6 +449,12 @@ def _make_session(model_id, device, dml_index):
     if use_dml:
         options.enable_mem_pattern = False  # required by DirectML
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        if MODELS[model_id].get('dml_fusion') is False:
+            # DirectML compiles a model into fused partitions by default. BiRefNet's export (16,400 nodes, most of them
+            # shape arithmetic, plus a deformable-convolution decoder) ran as slowly that way as on the CPU: 3.95 s
+            # against 3.9 s per mask on an RTX 5080, and 0.4-2.8 s from run to run once its graph was pre-folded.
+            # Node by node it takes 0.16 s, steadily, with the same result (within 0.03/255).
+            options.add_session_config_entry('ep.dml.disable_graph_fusion', '1')
         # FP16 weights where the model allows it (faster on the GPU); FP32 if that fails for any reason.
         for path, tag in ([(lambda: ensure_fp16(model_id), ' · FP16')] if MODELS[model_id].get('fp16') else []) + [(lambda: model_path(model_id), '')]:
             try:
@@ -991,8 +1001,9 @@ register_enlarge_backend('realesrgan', 'Real-ESRGAN x4plus', _esrgan_enlarge, la
 # ------------------------------------------------------------------ NVIDIA TensorRT for RTX (optional runtime)
 # NVIDIA's ONNX Runtime plugin (Apache-2.0) with the TensorRT for RTX runtime (NVIDIA licence), downloaded only when the
 # user asks, from NVIDIA's GitHub release, pinned by SHA-256. It plugs into the ONNX Runtime Octane already ships (no CUDA
-# install, no second runtime) and needs an RTX 30-series or newer GPU. The FP16 enlarge model is compiled for the GPU
-# on first use and saved as an EP-context model, so later sessions start in under a second.
+# install, no second runtime) and needs an RTX 30-series or newer GPU. The FP16 enlarge model and the FP32 subject-mask
+# model are compiled for the GPU on first use (or at install) and saved as EP-context models, so later sessions start in
+# about a second.
 RTX_EP = 'NvTensorRTRTXExecutionProvider'
 _RTX_REL = 'v0.4.2'
 RUNTIMES = {
@@ -1005,10 +1016,10 @@ RUNTIMES = {
                'tensorrt_onnxparser_rtx_1_6.dll': 2306672, 'tensorrt_plugins.dll': 48753264, 'LICENSE': 14101,
                'ThirdPartyNotices.txt': 333797, 'TRT_RTX_Acknowledgements.txt': 107164, 'TRT_RTX_README.txt': 1484,
                'Privacy.md': 1399},
-        about='Runs AI enlarge on NVIDIA RTX 30-series or newer GPUs with the same model and look. '
+        about='Runs AI enlarge and the AI subject mask on NVIDIA RTX 30-series or newer GPUs with the same models and look. '
               'Downloaded from NVIDIA\'s GitHub release.'),
 }
-_rtx = {'registered': False, 'dll_dir': None}
+_rtx = {'registered': False, 'dll_dir': None, 'failed': {}}  # failed: model id -> why it stays on DirectML this session
 
 
 def runtime_dir(runtime_id):
@@ -1072,12 +1083,24 @@ def install_runtime(runtime_id, job):
         finally:
             archive.unlink(missing_ok=True)
             shutil.rmtree(staging, ignore_errors=True)
+    _rtx['failed'].clear()
     if is_installed('enhance'):
         try:
             _rtx_engine(job)  # compile for this GPU now, so the first enlarge starts quickly and a problem shows here
         except AiError as e:
             raise AiError(f"{spec['title']} is installed but cannot run on this PC. {e} AI enlarge keeps using DirectML.")
+    for model_id in MODELS:
+        if MODELS[model_id].get('rtx') and is_installed(model_id):
+            _prepare_rtx(model_id, job)
     return status()
+
+
+def _prepare_rtx(model_id, job):
+    """Compile a mask model for TensorRT ahead of its first mask (about a minute); if that fails it stays on DirectML."""
+    try:
+        _rtx_engine(job, model_id)
+    except Exception as e:
+        _rtx['failed'][model_id] = str(e)
 
 
 def remove_runtime(runtime_id):
@@ -1100,7 +1123,8 @@ def remove_runtime(runtime_id):
 
 
 def _rtx_engine(job=None, model_id='enhance'):
-    """(session, label) for an enlarge model's FP16 copy on TensorRT for RTX, built once per process."""
+    """(session, label) for a model on TensorRT for RTX, built once per process: an enlarge model's FP16 copy at
+    Octane's tile shape, or a mask model at its square input in FP32 (FP16 moved BiRefNet's edges by up to 24/255)."""
     key = model_id + '@tensorrt'
     with _session_lock:
         if key in _sessions:
@@ -1119,11 +1143,13 @@ def _rtx_engine(job=None, model_id='enhance'):
         if device is None:
             raise AiError('NVIDIA TensorRT for RTX needs an RTX 30-series or newer GPU with a current driver.')
         gpu = dict(device.device.metadata).get('Description') or 'NVIDIA GPU'
-        fp16 = ensure_fp16(model_id)
+        spec = MODELS[model_id]
+        src = ensure_fp16(model_id) if spec.get('fp16') else model_path(model_id)
         cache = folder / 'cache'
         cache.mkdir(exist_ok=True)
-        ctx = cache / f"{fp16.stem}.{hashlib.sha256(gpu.encode()).hexdigest()[:8]}.ctx.onnx"
-        shape = '%s:1x3x%dx%d' % (onnx_input_name(fp16), TILE + 2 * PAD, TILE + 2 * PAD)  # Octane's one tile shape
+        ctx = cache / f"{src.stem}.{hashlib.sha256(gpu.encode()).hexdigest()[:8]}.ctx.onnx"
+        side = spec.get('mask_input') or TILE + 2 * PAD  # the model's one input shape (Octane's tile for enlarge)
+        shape = '%s:1x3x%dx%d' % (onnx_input_name(src), side, side)
 
         def options(compile_to=None):
             o = ort.SessionOptions()
@@ -1142,11 +1168,11 @@ def _rtx_engine(job=None, model_id='enhance'):
             except Exception:
                 ctx.unlink(missing_ok=True)  # e.g. after a driver or runtime change: compile again
         if session is None:
-            if job:  # Real-ESRGAN takes seconds; the larger DAT transformer a few minutes
+            if job:  # Real-ESRGAN takes seconds; BiRefNet about a minute; the larger DAT transformer a few minutes
                 job.message = 'Preparing NVIDIA TensorRT for this GPU (first use only, up to a few minutes)…'
             tmp = ctx.with_name(ctx.stem + '.tmp.onnx')
             try:
-                session = ort.InferenceSession(str(fp16), sess_options=options(tmp))
+                session = ort.InferenceSession(str(src), sess_options=options(tmp))
                 tmp.replace(ctx)
             except OSError:
                 pass  # works without the saved engine; the next start compiles again
@@ -1304,12 +1330,24 @@ def mask_view(img, exposure):
     return engine.srgb_encode(v)
 
 
-def _run_mask_model(model_id, blob):
-    """One forward pass; a DirectML session that fails at run time (an operator it cannot run) is retried on the CPU."""
+def _run_mask_model(model_id, blob, job):
+    """One forward pass -> (outputs, provider). NVIDIA TensorRT for RTX first where the model allows it, the runtime is
+    installed and AI setup is not set to the CPU (if it cannot start or run, DirectML for the rest of the session), then
+    the DirectML or CPU session; a DirectML session that fails at run time (an operator it cannot run) is retried on
+    the CPU."""
+    note = ''
+    if (MODELS[model_id].get('rtx') and model_id not in _rtx['failed'] and is_runtime_installed('tensorrt')
+            and load_settings()['device'] != 'cpu'):
+        try:
+            session, provider = _rtx_engine(job, model_id)
+            return session.run(None, {session.get_inputs()[0].name: blob}), provider
+        except Exception as e:
+            _rtx['failed'][model_id] = str(e)
+            note = f' (TensorRT unavailable: {e})'
     session = get_session(model_id)
     feed = {session.get_inputs()[0].name: blob}
     try:
-        return session.run(None, feed)
+        return session.run(None, feed), _provider_used.get(model_id, 'CPU') + note
     except Exception:
         if not _provider_used.get(model_id, '').startswith('DirectML'):
             raise
@@ -1318,7 +1356,7 @@ def _run_mask_model(model_id, blob):
         options.log_severity_level = 3
         _sessions[model_id] = (_ort().InferenceSession(str(model_path(model_id)), options, providers=['CPUExecutionProvider']), 'CPU')
         _provider_used[model_id] = 'CPU'
-    return _sessions[model_id][0].run(None, feed)
+    return _sessions[model_id][0].run(None, feed), 'CPU' + note
 
 
 def segment(img, kind, exposure, job):
@@ -1333,7 +1371,7 @@ def segment(img, kind, exposure, job):
     n = spec['mask_input']
     job.message, job.progress = 'Finding the %s…' % kind, 0.15
     x = (cv2.resize(view, (n, n), interpolation=cv2.INTER_AREA) - _IMAGENET_MEAN) / _IMAGENET_STD
-    out = _run_mask_model(model_id, np.ascontiguousarray(x.transpose(2, 0, 1)[None], np.float32))
+    out, provider = _run_mask_model(model_id, np.ascontiguousarray(x.transpose(2, 0, 1)[None], np.float32), job)
     if job.cancel.is_set():
         raise AiError('Cancelled')
     prob = np.asarray(out[0], np.float32).reshape(n, n)
@@ -1350,5 +1388,5 @@ def segment(img, kind, exposure, job):
         # an arm and a body): steepen it, then snap it to the photo's edges again at a finer radius.
         t = np.clip((prob - 0.2) / 0.6, 0.0, 1.0)
         prob = engine.guided(guide, t * t * (3.0 - 2.0 * t), max(2, r // 3), 2e-4)
-    job.provider = _provider_used.get(model_id)
+    job.provider = provider
     return (np.clip(prob, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)

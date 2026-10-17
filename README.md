@@ -259,13 +259,37 @@ verifies them, benchmarks every DirectML GPU and the CPU, and picks the fastest.
 | Remove camera shake | NAFNet GoPro deblur (MIT) | GPU via DirectML |
 | Remove haze | PGL-Net-S, RUDB weights (Apache-2.0) | GPU via DirectML |
 | Remove area | LaMa big-lama (Apache-2.0) | CPU (its FFT layers are not supported by DirectML) |
-| Subject mask (optional) | BiRefNet lite, onnx-community export (MIT), 224 MB | GPU via DirectML (CPU if an operator fails there) |
+| Subject mask (optional) | BiRefNet lite, onnx-community export (MIT), 224 MB | GPU via DirectML, or NVIDIA TensorRT for RTX (optional); CPU if an operator fails |
 | Sky mask (optional) | Sky segmentation, U2-Net by xiongzhu666 (MIT), 176 MB | GPU via DirectML |
 | Person mask (optional) | U2-Net human segmentation, rembg release (Apache-2.0), 176 MB | GPU via DirectML |
 
 The three mask models are optional: *Download & set up everything* leaves them out, and Masks > *Subject*, *Sky* or
 *Person* asks before downloading the one it needs (each also has its own *Install* in setup). Each sees the photo at
 its own square input (1024 px for BiRefNet, 320 px for the U2-Nets) at the photo's Exposure.
+
+**Subject mask speed.** DirectML runs BiRefNet node by node (`dml_fusion=False` in `ai.MODELS`). With DirectML's
+default fused graph, it ran as slowly as on the CPU.
+- *Measured* on an idle RTX 5080 (driver 617.42, ONNX Runtime DirectML 1.24.4) with a Core Ultra 7 265KF.
+  - *Model:* the median per mask over 2048 px bases of six A7C RAWs.
+  - *Mask job:* the whole `/api/ai/mask` call on one of them, including the base decode and saving the mask.
+  - *First job:* the first mask of a session, which also opens the model.
+
+  | Path | Model | Mask job | First job |
+  |---|---|---|---|
+  | DirectML, fused graph (before) | 3.95 s | 4.6–4.7 s | 7.7 s |
+  | CPU | 3.9 s | 4.1 s | 7.9 s |
+  | **DirectML, node by node (now)** | **0.16 s** | **0.62–0.65 s** | 5.0 s |
+
+- *Same result:* the stored masks are byte-identical to before, and within 1/255 of the CPU's on every photo.
+- *Not used:*
+  - *Folded graph.* A graph pre-folded by ONNX Runtime and saved swung between 0.4 and 2.8 s from run to run while
+    fused.
+  - *FP16.* Octane's FP16 copy took 0.11 s but moved mask edges by up to 29/255 (0.2% of pixels).
+- *NVIDIA TensorRT for RTX:* once installed (below), it runs BiRefNet in FP32 faster still and with far less video
+  memory. Its masks are within 2/255 of the CPU's, on 0.00005% of pixels. FP16 moved edges by up to 24/255, so it is not
+  used. Speed numbers stay out of this README (see *Licences* below).
+- *Video memory:* DirectML keeps about 10 GB of video memory for BiRefNet once a subject mask has run, as it did before.
+  The sky and person U2-Nets already ran in about 13 ms on DirectML, fused or not.
 
 Each tool stores its result as a non-destructive base layer (`ai_base.png` beside the original, shown in the layers
 strip); your edits, crop and exports apply on top, and **Revert AI edits** deletes it. The AI layer is stored in
@@ -339,12 +363,16 @@ The next tile is inferred while the previous one is stored, so the CPU work over
 downloads NVIDIA's ONNX Runtime plugin with the TensorRT for RTX runtime. The source is
 `TensorRT-RTX-EP-ABI-v0.4.2-cu13.zip` from github.com/NVIDIA/TensorRT-RTX-EP-ABI, 105 MB, pinned by SHA-256. Only the
 expected files are unpacked into `%LOCALAPPDATA%\Octane\Runtimes\tensorrt-rtx-0.4.2`.
+- **Subject masks:** Masks > *Subject* uses it automatically when it is installed, unless AI setup is set to the CPU.
+  If it cannot start, masks fall back to DirectML for the rest of the session.
 - **What it adds:** *Real-ESRGAN x4plus · NVIDIA TensorRT* in the AI enlarge model menu, and *Faithful · 4xNomos2
   DAT2 · NVIDIA TensorRT* once the faithful model is installed. DirectML stays the default.
 - **How it loads:** the plugin goes into the onnxruntime-directml build Octane already ships, so there is no CUDA
   install and no helper process. It needs an RTX 30-series or newer GPU.
-- **First use:** the FP16 model is compiled for the GPU (a few seconds; a few minutes for the faithful model) and
-  saved as an EP-context model in `...\cache`, so later sessions load it quickly.
+- **First use:** the model is compiled for the GPU and saved as an EP-context model in `...\cache`, so later sessions
+  load it quickly. This takes a few seconds for Real-ESRGAN (FP16), about a minute for BiRefNet (FP32) and a few
+  minutes for the faithful model (FP16). Installing the runtime or the subject model compiles BiRefNet right away;
+  otherwise the first subject mask does.
 - **Fallback:** if TensorRT cannot start (driver, GPU), the job falls back to DirectML and the provider note says so.
 - **Removal:** the plugin keeps its DLLs loaded until Octane exits, so removing it after use deletes the folder at the
   next start.

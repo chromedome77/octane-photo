@@ -124,7 +124,7 @@ function render(){
       row.querySelector('.meta').textContent=fmtMB(r.bytes)+' download · '+r.license;
       const chip=row.querySelector('.ai-chip');chip.textContent=r.removing?'REMOVED AT RESTART':r.installed?'INSTALLED':'NOT INSTALLED';chip.classList.toggle('on',r.installed);
       const b=row.querySelector('button');b.textContent=r.installed?'Remove':'Install';b.disabled=busy||r.removing;
-      b.onclick=r.installed?async()=>{if(!await nativeConfirm('Remove '+r.title+'? AI enlarge goes back to DirectML. If it was used since Octane started, its files are deleted the next time Octane starts.',{title:'GPU acceleration'}))return;try{await jsonPost('/api/ai/remove-model',{model:id})}catch(e){nativeAlert(e.message,{level:'error',title:'GPU acceleration'})}refresh()}:()=>installRuntime(id,r);
+      b.onclick=r.installed?async()=>{if(!await nativeConfirm('Remove '+r.title+'? AI enlarge and subject masks go back to DirectML. If it was used since Octane started, its files are deleted the next time Octane starts.',{title:'GPU acceleration'}))return;try{await jsonPost('/api/ai/remove-model',{model:id})}catch(e){nativeAlert(e.message,{level:'error',title:'GPU acceleration'})}refresh()}:()=>installRuntime(id,r);
       rl.append(row);
     }
     const standard=Object.values(ai.models).filter(m=>!m.optional),missing=standard.filter(m=>!m.installed);  // optional models have their own Install
