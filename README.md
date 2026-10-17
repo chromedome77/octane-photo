@@ -307,6 +307,25 @@ Real-ESRGAN, so Real-ESRGAN stays the default and the menu remembers your choice
   shifted colour and drew cartoon eyes at 4x. Real-ESRGAN invented hair strands. Nomos2 stayed closest to the
   originals. Upscalers under non-commercial licences (4x-UltraSharp, Remacri, ClearRealityV1) were not considered.
 
+**Level lock (Real-ESRGAN x4plus).** Besides painting new detail, Real-ESRGAN x4plus shifted local tone and colour
+(about 2 ΔE), brightened sunlit skin and lace, and left faint seams between its tiles in smooth areas. Detail enhance
+and AI enlarge now keep the photo's own levels. After the model, each tile's input blurred by 2 px, minus the result
+shrunk back to the input size and blurred alike, is added to the result. The model still draws the fine detail;
+everything coarser stays the photo's.
+- *Measured* on the same 16 A7C crops, at the UI defaults with *Natural texture*: PSNR rose 2.1–2.2 dB at 2x, 1.9 dB
+  at 4x and 2.4–2.9 dB for detail enhance. Colour error fell from 0.9–2.7 ΔE to 0.1–1.1. Highlights above display
+  white came back within 0.4% of the original's level (before: 0.6–1.4% brighter).
+  - *Side effects:* the tile seams went away, fine detail was kept (high-pass correlation unchanged), and edges got
+    fewer dark halos than before, not more.
+  - *Noise and speed:* on noisy inputs it still gained 1.6 dB, and on DirectML it costs no time.
+- *Why sRGB code values:* the same correction in linear light left dark rings around bokeh and dark bands beside
+  sunlit skin. Next to a bright edge it is as large as the bright side, and the dark side cannot absorb it.
+- *Blur size:* 2 px (`ai.LEVEL_SIGMA`). A smaller blur scored higher on clean crops but copied the input's colour
+  noise back into noisy ones.
+- *Not used* by AI noise reduction and AI sharpen: removing noise is their job, and the lock would put the coarse part
+  of it back. The faithful model is unchanged.
+- *For developers:* a model opts in with `level_lock=True` in `ai.MODELS`.
+
 **FP16 on the GPU.** Real-ESRGAN x4plus runs with half-precision weights on DirectML. The FP16 copy
 (`realesrgan-x4plus.<sha>.fp16v1.onnx`) is converted on this PC from the verified FP32 download the first time the
 model is used. `ai.convert_fp16` edits the ONNX protobuf directly, so the `onnx` package is not needed. Inputs and
@@ -599,6 +618,14 @@ AI input exposure for the faithful model (scratch `OCTANE_HOME`, the 16 A7C crop
 - The shipped path matches the measured transform at 65–78 dB PSNR, on DirectML and on TensorRT (TensorRT vs DirectML
   69.7 dB). Real-ESRGAN, and Nomos2 on a JPEG's base, are bit-identical to before.
 - `apply_op` turns the transform on for a RAW original and leaves a JPEG original's base as it is.
+Level lock for Real-ESRGAN x4plus (scratch `OCTANE_HOME`, the 16 A7C crops, RTX 5080):
+- The shipped path matches the measured lock bit for bit at 4x. At 2x, 1.6x and 1x it is within 87–96 dB PSNR (the
+  clip falls at a different step), including edge tiles narrower than a full tile.
+- AI noise reduction, and Real-ESRGAN with the flag off, are bit-identical to before.
+- On DirectML, 2x, 4x and detail enhance of a 2000×1300 image took no longer than before.
+- Halos: in 7 of the crops (sunlit skin, lace, sequins, bokeh, sky, hair), the windows near edges where each variant
+  erred darkest were checked by eye in Octane's default view against the original, at 2x, 4x and in a real-use 2x of
+  native pixels.
 Masks and healing (scratch libraries, A7C ARWs; `tools\check_local_edits.py` repeats the first three):
 - The shader's output-to-photo mapping lands within 0.001 px of where the engine's own framing takes each pixel
   from (crop, straighten, perspective, distortion; 1200 px to 6000 px), so masks stay on the content.
