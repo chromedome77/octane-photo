@@ -340,7 +340,9 @@ function sampleCss(c){
   return 'rgb('+rgb.map(enc).join(',')+')';
 }
 // A new component: tools for brush and gradients, a range component that starts the eyedropper, or an AI mask.
-const AI_KINDS={subject:['Subject','maskSubject','the main subject'],sky:['Sky','maskSky','the sky'],person:['Person','maskPerson','people']};
+// kind: [label, model id in ai.py, what it finds, model name]
+const AI_KINDS={subject:['Subject','maskSubject','the main subject','BiRefNet lite'],sky:['Sky','maskSky','the sky','a U2-Net sky model'],
+  person:['Person','maskPerson','people','U2-Net human segmentation']};
 function startComponent(type,pend){
   if(!ready())return setTool(null),status(onPhotoPage()?'Wait for the GPU preview, then try again.':'Open a photo on the Photo page first.');
   if(type in AI_KINDS)return runAiMask(type,pend);
@@ -778,7 +780,7 @@ function partOptions(p){
     box.append(sw,slider('Refine','refine','How different a colour may be from the picked ones and still be selected'),slider('Smoothness','smooth','How gradually the selection fades out at the edge of the range'),
       el('div',{class:'btn-row'},picker()),note('Light and shade of a picked colour are selected alike. Shift+click adds colours (up to 5); click a swatch to remove it.'));
   }else{
-    const [label,model]=AI_KINDS[p.kind]||['AI'],r=G.raster(current?.id,p.ref);
+    const [label,,,model]=AI_KINDS[p.kind]||['AI'],r=G.raster(current?.id,p.ref);
     box.append(note(label+' found by '+(model||'an AI model')+(r==='missing'?'. Its stored mask is missing: Update makes it again.':' on this photo. After an AI edit or healing, Update finds it again.')),
       el('div',{class:'btn-row'},btn('Update','Find the '+label.toLowerCase()+' again on the photo as it is now',()=>runAiMask(p.kind,null,p),ICON[p.kind])));
   }

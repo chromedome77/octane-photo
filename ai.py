@@ -1295,6 +1295,12 @@ def segment(img, kind, exposure, job):
     prob = np.clip(cv2.resize(prob, (w, h), interpolation=cv2.INTER_CUBIC), 0.0, 1.0)
     # Guided filter against the photo's luminance: the model's coarse edge follows the real one (hair, branches).
     guide = np.ascontiguousarray(engine.luma(view), np.float32)
-    prob = engine.guided(guide, prob, max(2, round(1.5 * max(h, w) / n)), 1e-3)
+    r = max(2, round(1.5 * max(h, w) / n))
+    prob = engine.guided(guide, prob, r, 1e-3)
+    if n < 512:
+        # A 320 px model's edge spans several photo pixels and the filter leaves grey halos in narrow gaps (between
+        # an arm and a body): steepen it, then snap it to the photo's edges again at a finer radius.
+        t = np.clip((prob - 0.2) / 0.6, 0.0, 1.0)
+        prob = engine.guided(guide, t * t * (3.0 - 2.0 * t), max(2, r // 3), 2e-4)
     job.provider = _provider_used.get(model_id)
     return (np.clip(prob, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)

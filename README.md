@@ -116,7 +116,9 @@ of its long edge. Crop, straighten, perspective and lens distortion never move t
 - **Subject, sky and person (AI).** The model runs once on the uncropped photo as the engine has it (healing and AI
   layers included) and the result, an 8-bit mask up to 2048 px, is stored beside the original as
   `mask-<ref>.png`; the component points at it by `ref` (a hash of its content, so undo always finds the version it
-  had). Edges are snapped to the photo's own with a guided filter. *Update* finds it again, e.g. after an AI edit.
+  had). Edges are snapped to the photo's own with a guided filter (the 320 px sky and person models' wide edges are
+  steepened first, then snapped again more finely, which keeps narrow gaps such as between an arm and a body free
+  of grey halos). *Update* finds it again, e.g. after an AI edit.
   Each kind uses its own optional model, downloaded (with a prompt) the first time that kind of mask is made; see
   *AI tools*. *Bake crop into new photo* resamples the mask into the new photo's frame; versions copy it.
 - **Healing (Remove).** Click a blemish for a round spot, or paint over it for a brushed one. A source is found
@@ -625,5 +627,13 @@ Range and AI mask components (scratch library, A7C ARW; `tools\check_local_edits
 - Driven in headless Edge: making colour and luminance range masks, eyedropper click, drag and Shift, the range bar
   (handles, keyboard), the Intersect menu, undo per step; *Subject* with its model missing asks before downloading
   and changes nothing when declined.
+- The three mask models, installed through *Install* into a scratch `OCTANE_HOME`, passed their size and SHA-256
+  checks. On A7C photos: *Subject* outlined a stop sign and a group of four; *Sky* found the sky over a tree line and
+  through branches, and nothing in a photo without sky; *Person* found every person in a crowded field, background
+  people included, and nothing in a street scene. Made from the Masks tab as Person, *Add* Sky, *Subtract* Subject,
+  then *Update*. Sky and person take about 2 s; subject about 10 s on DirectML while other work had the GPU 68 %
+  busy (6 s on the CPU; FP16 weights were no faster there).
+- With a real person mask (and the ranges) under crop and straighten, preview vs render and the zoomed region vs
+  the 4800 × 3440 export again stayed within one level.
 Not exercised: USB camera import, drag-and-drop from Explorer, the Save dialog on export, other camera brands.
 Existing edits load unchanged, but photos render differently than before (AgX tone mapping, Oklab colour tools).
