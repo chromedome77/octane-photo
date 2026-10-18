@@ -218,9 +218,9 @@ def make_version(p,meta,edit,label='crop'):
 INTERACTIVE_WORKER=RawWorker(2048)
 BACKGROUND_WORKER=RawWorker(512)
 
-def render(original,recipe,output,limit,action='render',background=False,space='srgb',gray=False,frame=None):
+def render(original,recipe,output,limit,action='render',background=False,space='srgb',gray=False,frame=None,fine=None):
     worker=BACKGROUND_WORKER if background else INTERACTIVE_WORKER
-    return worker.request(dict(input=str(original),output=str(output),recipe=recipe,limit=limit,action=action,space=space,gray=gray,frame=frame))
+    return worker.request(dict(input=str(original),output=str(output),recipe=recipe,limit=limit,action=action,space=space,gray=gray,frame=frame,fine=fine))
 
 class Handler(BaseHTTPRequestHandler):
     server_version='OctaneLocal/2'
@@ -361,30 +361,31 @@ class Handler(BaseHTTPRequestHandler):
                 req=self.read_json();p=asset_path(req['id']);recipe=validate_recipe(req.get('edit',{}))
                 meta=json.loads((p/'meta.json').read_text())
                 format=req.get('format','png')
-                if format not in ('png','compactHEIF','jpeg','webJpeg'):raise ValueError('Invalid export format')
+                if format not in ('png','compactHEIF','jpeg','webJpeg','fineColor','fineGray'):raise ValueError('Invalid export format')
                 space=req.get('space','srgb')
                 if space not in ('srgb','p3'):raise ValueError('Invalid export colour space')
-                if format in ('jpeg','webJpeg'):space='srgb'  # the JPEG exports are plain sRGB
+                if format in ('jpeg','webJpeg','fineColor','fineGray'):space='srgb'  # the JPEG exports are plain sRGB
                 gray=req.get('gray') is True and format=='png'  # untoned B&W -> one-channel grayscale PNG (mono.py)
                 # Every single-photo format can carry the photo's own decorative frame (Frame section) or none.
                 frame=recipe.get('frame') if req.get('frame') is True and (recipe.get('frame') or {}).get('style') in ('white','paper','instant') else None
-                extension={'compactHEIF':'heic','jpeg':'jpg','webJpeg':'jpg'}.get(format,'png')
+                extension={'compactHEIF':'heic','jpeg':'jpg','webJpeg':'jpg','fineColor':'jpg','fineGray':'jpg'}.get(format,'png')
                 # webJpeg: 3000 px on the long edge (frame included), the highest JPEG quality that fits in 4 MB.
-                size,action={'webJpeg':(3000,'jpegCapped')}.get(format,(0,{'compactHEIF':'compactHEIF','jpeg':'jpeg'}.get(format,'render')))
+                # fineColor / fineGray: full-resolution JPEG at the perceptual sweet spot (colour q92 4:4:4, B&W one grey channel q90).
+                size,action={'webJpeg':(3000,'jpegCapped'),'fineColor':(0,'jpegFine'),'fineGray':(0,'jpegFine')}.get(format,(0,{'compactHEIF':'compactHEIF','jpeg':'jpeg'}.get(format,'render')))
                 filename=req.get('filename','Turbo-photo.'+extension)
                 if not isinstance(filename,str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,150}\.'+extension,filename):
                     raise ValueError('Invalid export filename')
                 folder=Path(tempfile.mkdtemp(prefix='octane-export-'))
                 try:
                     output=folder/('photo.'+extension)
-                    result=render(p/meta['original'],recipe,output,size,action=action,background=True,space=space,gray=gray,frame=frame)
+                    result=render(p/meta['original'],recipe,output,size,action=action,background=True,space=space,gray=gray,frame=frame,fine={'fineGray':'gray','fineColor':'color'}.get(format))
                     ticket=secrets.token_urlsafe(32)
                     with LOCK:
                         expired=[key for key,item in EXPORTS.items() if item[2]<time.time()]
                         for key in expired:
                             shutil.rmtree(EXPORTS.pop(key)[1],ignore_errors=True)
                         EXPORTS[ticket]=(output,folder,time.time()+300,filename)
-                    return self.send({'url':'/api/export/'+ticket,'bytes':output.stat().st_size,'grayscale':bool(result.get('grayscale')),'quality':result.get('jpegQuality'),'width':result.get('outputWidth'),'height':result.get('outputHeight')})
+                    return self.send({'url':'/api/export/'+ticket,'bytes':output.stat().st_size,'grayscale':bool(result.get('grayscale')),'quality':result.get('jpegQuality'),'width':result.get('outputWidth'),'height':result.get('outputHeight'),'toningDropped':bool(result.get('toningDropped'))})
                 except BaseException:
                     shutil.rmtree(folder,ignore_errors=True)
                     raise

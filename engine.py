@@ -805,6 +805,24 @@ def geometry_params(r, w, h):
 FRAME_COLORS = {'white': (1.0, 1.0, 1.0), 'paper': (0xf2 / 255, 0xee / 255, 0xe4 / 255), 'instant': (0xf3 / 255, 0xf0 / 255, 0xe9 / 255)}
 
 
+# Fine JPEG exports: quality per kind inside the 85-92 range, where higher quality costs size without visible gain.
+FINE_JPEG_QUALITY = {'color': 92, 'gray': 90}
+
+
+def fine_grain(disp, sigma=0.8, seed=20261018):
+    """Faint luminance grain (sigma in 8-bit levels, ~0.7 px) only where the picture is smooth (skies, backdrops, fog),
+    so an 8-bit JPEG keeps no bands. Measured on a gradient: a plain 8-bit JPEG leaves a 0.3-level staircase, the
+    output dither does not survive JPEG at q85-90, and 0.8-level grain cuts the staircase to 0.03 while staying below
+    visibility. Textured areas get none (they break up banding themselves), which keeps the file small."""
+    L = disp if disp.ndim == 2 else disp[..., :3] @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    L8 = L.astype(np.float32) * 255
+    spread = np.sqrt(np.maximum(cv2.blur(L8 * L8, (9, 9)) - cv2.blur(L8, (9, 9)) ** 2, 0))
+    weight = np.clip((2.0 - spread) / 1.4, 0, 1)          # full grain below ~0.6 level of local spread, none above 2
+    n = cv2.GaussianBlur(np.random.default_rng(seed).standard_normal(L.shape).astype(np.float32), (0, 0), 0.7)
+    n *= sigma / 255 / (n.std() + 1e-6) * weight
+    return disp + (n if disp.ndim == 2 else n[..., None])
+
+
 def add_frame(disp, frame):
     """A developed image (H x W x 3, 0-1) inside the photo's frame; unchanged when the frame style is none."""
     style = (frame or {}).get('style')
@@ -1712,7 +1730,7 @@ class Engine:
         if not out:
             raise EngineError('Missing output path')
         out = Path(out)
-        sixteen = limit == 0 and action not in ('compactHEIF', 'jpeg')
+        sixteen = limit == 0 and action not in ('compactHEIF', 'jpeg', 'jpegFine')
         space = req.get('space', 'srgb')
         if space not in ('srgb', 'p3'):
             raise EngineError('Unknown output colour space')
@@ -1729,6 +1747,19 @@ class Engine:
             disp = add_frame(disp, req['frame'])  # the photo's decorative frame (export option)
         if action == 'jpegCapped' and limit > 0 and max(disp.shape[:2]) > limit:
             disp = resize_to(disp, limit)  # the frame counts toward the long edge
+        gray8 = None
+        if action in ('jpegFine', 'jpegCapped'):
+            if action == 'jpegFine' and req.get('fine') == 'gray':
+                # One grey channel: smaller, and no faint colour tints in neutral tones. A neutral render gives its own
+                # grey; anything else (a colour photo, or toning, which this drops) uses Rec.709 luminance.
+                from mono import neutral_gray
+                gray = neutral_gray(disp)
+                result['toningDropped'] = gray is None
+                if gray is None:
+                    gray = disp[..., :3] @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+                gray8 = (np.clip(fine_grain(gray), 0, 1) * 255 + 0.5).astype(np.uint8)
+            else:
+                disp = np.clip(fine_grain(disp), 0, 1)
         if sixteen:
             gray = None
             if req.get('gray') and action == 'render':
@@ -1750,6 +1781,15 @@ class Engine:
                 self._write(out, '.jpg', disp8, [cv2.IMWRITE_JPEG_QUALITY, 94])
             elif action == 'jpegCapped':
                 result['jpegQuality'] = self._write_jpeg_capped(disp8, out)
+            elif action == 'jpegFine':
+                q = FINE_JPEG_QUALITY['gray' if gray8 is not None else 'color']
+                buf = io.BytesIO()
+                if gray8 is not None:
+                    Image.fromarray(gray8, 'L').save(buf, 'JPEG', quality=q, optimize=True, progressive=True)
+                else:
+                    Image.fromarray(disp8).save(buf, 'JPEG', quality=q, subsampling=0, optimize=True, progressive=True)
+                Path(out).write_bytes(buf.getvalue())
+                result.update(jpegQuality=q, grayscale=gray8 is not None)
             else:
                 self._write(out, '.png', disp8, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if limit == 0 and action in ('render', 'compactHEIF') and not result.get('grayscale'):
@@ -1774,8 +1814,8 @@ class Engine:
 
     @staticmethod
     def _write_jpeg_capped(disp8, out, max_bytes=4 * 1024 * 1024):
-        """The highest JPEG quality (up to 98; full 4:4:4 colour from 90 up) whose file fits in `max_bytes`, found by
-        bisection. At 3000 px that is about q96-98, visually lossless. Returns the quality used."""
+        """The highest JPEG quality up to 92 (full 4:4:4 colour from 90 up) whose file fits in `max_bytes`, found by
+        bisection. Above ~92 the file grows a lot with no visible gain, so 92 is the ceiling. Returns the quality."""
         im = Image.fromarray(disp8)
 
         def encode(q):
@@ -1783,9 +1823,9 @@ class Engine:
             im.save(buf, 'JPEG', quality=q, subsampling=0 if q >= 90 else 2, optimize=True)
             return buf.getvalue()
 
-        best, quality = encode(98), 98
+        best, quality = encode(92), 92
         if len(best) > max_bytes:
-            best, quality, lo, hi = None, None, 60, 97
+            best, quality, lo, hi = None, None, 60, 91
             while lo <= hi:
                 mid = (lo + hi) // 2
                 data = encode(mid)

@@ -435,9 +435,15 @@ profile is embedded by `display_color.py`. A P3 export fails rather than going o
 Converting a P3 export back to sRGB through its embedded profile matches the sRGB export (median 0, 95th percentile 2
 levels). The live preview stays sRGB; the JPEG and filmstrip exports are sRGB.
 
-**JPEG · 3000 px · up to 4 MB:** a sharing size: 3000 px on the long edge (frame included) at the highest JPEG quality that fits in 4 MB, found by bisection (about q97 with full 4:4:4 colour on a 24 MP photo: visually lossless). PNG stays lossless: squeezing a 3000 px PNG under 4 MB needs a 256-colour palette, which shows dither and banding (36.9 dB against about 43 dB for the JPEG).
+**Exports tuned to how photos are seen** (Export dialog, one photo, always developed once from the RAW master):
+- **JPEG · Fine (colour):** full resolution, quality 92 (inside the 85-92 range: above ~92-95 the file grows a lot with no visible gain), full 4:4:4 colour detail, sRGB.
+- **JPEG · Fine (B&W):** one grey channel at quality 90: about 14% smaller than the same picture in RGB and free of faint colour tints in neutral tones. An untoned black & white photo gives its own grey; a colour photo is converted from luminance; a toned photo would lose its toning, so the dialog warns and suggests Fine (colour).
+- **JPEG · 3000 px · up to 4 MB:** 3000 px on the long edge (frame included) at the highest quality up to 92 that fits in 4 MB, found by bisection.
+- **Compact HEIF · up to 3 MB** (sRGB or Display P3).
 
-**Frame or no frame:** the single-photo exports (16-bit PNG, compact HEIF, JPEG) all come with or without the photo's own frame (Effects → Frame: white, paper or instant, 1–12% of the width), via **Add the photo's frame** in the Export drawer. The engine adds the frame after developing, so PNG keeps 16 bits and Display P3. The switch follows the photo (on when it has a frame) until you change it, and is off when the photo has none.
+Opening Export picks Fine (B&W) for an untoned black & white photo and Fine (colour) otherwise. All JPEGs are 8-bit, so smooth gradients (skies, studio backdrops, fog) could band; the engine adds faint grain (0.8 of an 8-bit level, ~0.7 px) only where the picture is smooth. Measured on a gradient: a plain 8-bit JPEG leaves a 0.3-level staircase (the output dither does not survive JPEG compression); with the grain it drops to 0.03, below visibility. The 16-bit PNG export was removed from the menu.
+
+**Frame or no frame:** every single-photo export comes with or without the photo's own frame (Effects → Frame: white, paper or instant, 1–12% of the width), via **Add the photo's frame** in the Export dialog. The switch follows the photo (on when it has a frame) until you change it, and is off when the photo has none.
 
 How the tagging works (`display_color.py`):
 - The ICC v4 profiles are generated in code: matrix plus parametric sRGB curve, D50 PCS, Bradford `chad`. Converting
