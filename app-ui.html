@@ -1,14 +1,62 @@
-<!-- App UI layer (Windows): native message boxes and in-page drawers instead of browser pop-ups. -->
+<!-- App UI layer (Windows): Octane-styled message dialogs and in-page drawers instead of browser pop-ups. -->
+<style id="msgDialogStyle">
+/* Message dialogs in the app's own look (Resolve-style dark panel, Bahnschrift title, orange focus, red for danger). */
+.msg-dialog{width:min(440px,calc(100vw - 32px));padding:0;border:1px solid #3c3c3c;border-radius:6px;background:#282828;color:#d4d4d4;box-shadow:0 18px 48px #000c;font:13px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;overflow:hidden}
+.msg-dialog::backdrop{background:#0008}
+.msg-dialog .msg-head{display:flex;align-items:center;gap:10px;height:38px;padding:0 6px 0 16px;background:#2f2f2f;border-bottom:1px solid #1b1b1b}
+.msg-dialog .msg-title{flex:1;min-width:0;margin:0;font:600 13px/1 "Bahnschrift","Segoe UI",sans-serif;letter-spacing:.02em;color:#ececec;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.msg-dialog .msg-body{display:flex;gap:14px;align-items:flex-start;padding:18px 18px 16px}
+.msg-dialog .msg-icon{flex:none;width:24px;height:24px;margin-top:1px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.msg-dialog .msg-icon.question,.msg-dialog .msg-icon.info{color:#e0773a}
+.msg-dialog .msg-icon.warning{color:#e3b341}
+.msg-dialog .msg-icon.error,.msg-dialog .msg-icon.danger{color:#e2453c}
+.msg-dialog .msg-text{margin:0;white-space:pre-line;overflow-wrap:anywhere;color:#dadada}
+.msg-dialog .msg-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;background:#232323;border-top:1px solid #1b1b1b}
+.msg-dialog .msg-btn{min-width:84px;height:30px;min-height:30px;padding:0 16px;border-radius:4px;border:1px solid #474747;background:#353535;color:#e2e2e2;font:500 12px "Segoe UI Variable Text","Segoe UI",sans-serif;cursor:pointer;box-shadow:none}
+.msg-dialog .msg-btn:hover{background:#3e3e3e;border-color:#555}
+.msg-dialog .msg-btn.primary{background:#e0773a;border-color:#e0773a;color:#fff}
+.msg-dialog .msg-btn.primary:hover{background:#ea8649;border-color:#ea8649}
+.msg-dialog .msg-btn.danger{background:#e2453c;border-color:#e2453c;color:#fff}
+.msg-dialog .msg-btn.danger:hover{background:#ec574e;border-color:#ec574e}
+.msg-dialog .msg-btn:focus-visible,.msg-dialog .msg-close:focus-visible{outline:2px solid #e0773a;outline-offset:2px}
+.msg-dialog .msg-close{display:inline-grid;place-items:center;flex:none;width:28px;height:28px;min-height:28px;padding:0;border:0;border-radius:4px;background:transparent;color:#a8a8a8;cursor:pointer}
+.msg-dialog .msg-close:hover{background:#ffffff14;color:#fff}
+.msg-dialog .msg-close svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round}
+</style>
 <script id="appUiScript">
 (()=>{
-// Real Windows message boxes (served by the local host), never window.confirm/alert.
-window.nativeConfirm=async(text,opts={})=>{
-  try{const r=await jsonPost('/api/ui/message',{kind:'confirm',text:String(text),title:opts.title||'Octane',danger:!!opts.danger});return !!(await r.json()).ok}
-  catch(e){return false}
-};
-window.nativeAlert=async(text,opts={})=>{
-  try{await jsonPost('/api/ui/message',{kind:'alert',text:String(text),title:opts.title||'Octane',level:opts.level||'info'})}catch(e){}
-};
+// Message dialogs drawn by the app itself (never window.confirm/alert, and no longer the light Windows message box),
+// in Octane's look. Same API as before: nativeConfirm resolves true/false, nativeAlert resolves when dismissed.
+// Enter picks the highlighted button, Esc cancels, focus stays in the dialog, and editor shortcuts stay off while
+// one is open. Dialogs queue, one at a time.
+const ICONS={question:'<circle cx="12" cy="12" r="9.5"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.6 2.3c-.8.4-1.2 1-1.2 1.9v.5"/><path d="M12 17.2h.01"/>',
+  info:'<circle cx="12" cy="12" r="9.5"/><path d="M12 11v6"/><path d="M12 7.6h.01"/>',
+  warning:'<path d="M10.3 3.9 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9.5v4.5"/><path d="M12 17.2h.01"/>',
+  error:'<circle cx="12" cy="12" r="9.5"/><path d="M9 9l6 6M15 9l-6 6"/>'};
+let queue=Promise.resolve();
+function messageDialog({kind,text,title,level,danger,okLabel,cancelLabel}){
+  const show=()=>new Promise(resolve=>{
+    const d=document.createElement('dialog'),id='msg'+Math.random().toString(36).slice(2);
+    d.className='msg-dialog';d.setAttribute('aria-labelledby',id+'t');d.setAttribute('aria-describedby',id+'d');
+    const icon=danger?'error':kind==='confirm'?'question':(ICONS[level]?level:'info');
+    d.innerHTML=`<div class="msg-head"><h2 class="msg-title" id="${id}t"></h2><button type="button" class="msg-close" aria-label="Close" title="Close (Esc)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button></div>`+
+      `<div class="msg-body"><svg class="msg-icon ${danger?'danger':icon}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[icon]}</svg><p class="msg-text" id="${id}d"></p></div><div class="msg-foot"></div>`;
+    d.querySelector('.msg-title').textContent=title||'Octane';d.querySelector('.msg-text').textContent=String(text);
+    let result=false;
+    const done=v=>{result=v;d.close()};
+    const button=(label,cls,value)=>{const b=document.createElement('button');b.type='button';b.className='msg-btn'+(cls?' '+cls:'');b.textContent=label;b.onclick=()=>done(value);d.querySelector('.msg-foot').append(b);return b};
+    const cancel=kind==='confirm'?button(cancelLabel||'No','',false):null;
+    const ok=button(okLabel||(kind==='confirm'?'Yes':'OK'),danger?'danger':'primary',true);
+    d.querySelector('.msg-close').onclick=()=>done(false);
+    d.addEventListener('cancel',e=>{e.preventDefault();done(false)});
+    d.addEventListener('keydown',e=>e.stopPropagation());  // editor shortcuts and the drawers' Esc stay out
+    d.addEventListener('close',()=>{d.remove();resolve(result)});
+    document.body.append(d);d.showModal();(danger&&cancel?cancel:ok).focus();
+  });
+  const p=queue.then(show,show);queue=p.catch(()=>{});return p;
+}
+window.nativeConfirm=(text,opts={})=>messageDialog({kind:'confirm',text,title:opts.title,danger:!!opts.danger,okLabel:opts.okLabel,cancelLabel:opts.cancelLabel});
+window.nativeAlert=(text,opts={})=>messageDialog({kind:'alert',text,title:opts.title,level:opts.level||'info',okLabel:opts.okLabel}).then(()=>{});
 // Drawers keep the dialog API the editor already uses (showModal / close / open / cancel / close events).
 const drawers=[...document.querySelectorAll('.drawer')];
 for(const d of drawers){
