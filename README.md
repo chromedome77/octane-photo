@@ -435,6 +435,8 @@ profile is embedded by `display_color.py`. A P3 export fails rather than going o
 Converting a P3 export back to sRGB through its embedded profile matches the sRGB export (median 0, 95th percentile 2
 levels). The live preview stays sRGB; the JPEG and filmstrip exports are sRGB.
 
+**JPEG · 3000 px · up to 4 MB:** a sharing size: 3000 px on the long edge (frame included) at the highest JPEG quality that fits in 4 MB, found by bisection (about q97 with full 4:4:4 colour on a 24 MP photo: visually lossless). PNG stays lossless: squeezing a 3000 px PNG under 4 MB needs a 256-colour palette, which shows dither and banding (36.9 dB against about 43 dB for the JPEG).
+
 **Frame or no frame:** the single-photo exports (16-bit PNG, compact HEIF, JPEG) all come with or without the photo's own frame (Effects → Frame: white, paper or instant, 1–12% of the width), via **Add the photo's frame** in the Export drawer. The engine adds the frame after developing, so PNG keeps 16 bits and Display P3. The switch follows the photo (on when it has a frame) until you change it, and is off when the photo has none.
 
 How the tagging works (`display_color.py`):

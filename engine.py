@@ -1727,6 +1727,8 @@ class Engine:
         del img
         if req.get('frame'):
             disp = add_frame(disp, req['frame'])  # the photo's decorative frame (export option)
+        if action == 'jpegCapped' and limit > 0 and max(disp.shape[:2]) > limit:
+            disp = resize_to(disp, limit)  # the frame counts toward the long edge
         if sixteen:
             gray = None
             if req.get('gray') and action == 'render':
@@ -1746,6 +1748,8 @@ class Engine:
                 result['compressionQuality'] = self._write_heif(disp8, out)
             elif action == 'jpeg':
                 self._write(out, '.jpg', disp8, [cv2.IMWRITE_JPEG_QUALITY, 94])
+            elif action == 'jpegCapped':
+                result['jpegQuality'] = self._write_jpeg_capped(disp8, out)
             else:
                 self._write(out, '.png', disp8, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if limit == 0 and action in ('render', 'compactHEIF') and not result.get('grayscale'):
@@ -1767,6 +1771,32 @@ class Engine:
         if not ok:
             raise EngineError('Could not encode the output image.')
         Path(path).write_bytes(buf.tobytes())
+
+    @staticmethod
+    def _write_jpeg_capped(disp8, out, max_bytes=4 * 1024 * 1024):
+        """The highest JPEG quality (up to 98; full 4:4:4 colour from 90 up) whose file fits in `max_bytes`, found by
+        bisection. At 3000 px that is about q96-98, visually lossless. Returns the quality used."""
+        im = Image.fromarray(disp8)
+
+        def encode(q):
+            buf = io.BytesIO()
+            im.save(buf, 'JPEG', quality=q, subsampling=0 if q >= 90 else 2, optimize=True)
+            return buf.getvalue()
+
+        best, quality = encode(98), 98
+        if len(best) > max_bytes:
+            best, quality, lo, hi = None, None, 60, 97
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                data = encode(mid)
+                if len(data) <= max_bytes:
+                    best, quality, lo = data, mid, mid + 1
+                else:
+                    hi = mid - 1
+            if best is None:
+                best, quality = encode(60), 60
+        Path(out).write_bytes(best)
+        return quality
 
     @staticmethod
     def _write_heif(candidate, out, target=3_000_000):

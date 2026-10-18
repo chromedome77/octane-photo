@@ -361,28 +361,30 @@ class Handler(BaseHTTPRequestHandler):
                 req=self.read_json();p=asset_path(req['id']);recipe=validate_recipe(req.get('edit',{}))
                 meta=json.loads((p/'meta.json').read_text())
                 format=req.get('format','png')
-                if format not in ('png','compactHEIF','jpeg'):raise ValueError('Invalid export format')
+                if format not in ('png','compactHEIF','jpeg','webJpeg'):raise ValueError('Invalid export format')
                 space=req.get('space','srgb')
                 if space not in ('srgb','p3'):raise ValueError('Invalid export colour space')
-                if format=='jpeg':space='srgb'  # the JPEG export is plain sRGB
+                if format in ('jpeg','webJpeg'):space='srgb'  # the JPEG exports are plain sRGB
                 gray=req.get('gray') is True and format=='png'  # untoned B&W -> one-channel grayscale PNG (mono.py)
                 # Every single-photo format can carry the photo's own decorative frame (Frame section) or none.
                 frame=recipe.get('frame') if req.get('frame') is True and (recipe.get('frame') or {}).get('style') in ('white','paper','instant') else None
-                extension={'compactHEIF':'heic','jpeg':'jpg'}.get(format,'png')
+                extension={'compactHEIF':'heic','jpeg':'jpg','webJpeg':'jpg'}.get(format,'png')
+                # webJpeg: 3000 px on the long edge (frame included), the highest JPEG quality that fits in 4 MB.
+                size,action={'webJpeg':(3000,'jpegCapped')}.get(format,(0,{'compactHEIF':'compactHEIF','jpeg':'jpeg'}.get(format,'render')))
                 filename=req.get('filename','Turbo-photo.'+extension)
                 if not isinstance(filename,str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,150}\.'+extension,filename):
                     raise ValueError('Invalid export filename')
                 folder=Path(tempfile.mkdtemp(prefix='octane-export-'))
                 try:
                     output=folder/('photo.'+extension)
-                    result=render(p/meta['original'],recipe,output,0,action={'compactHEIF':'compactHEIF','jpeg':'jpeg'}.get(format,'render'),background=True,space=space,gray=gray,frame=frame)
+                    result=render(p/meta['original'],recipe,output,size,action=action,background=True,space=space,gray=gray,frame=frame)
                     ticket=secrets.token_urlsafe(32)
                     with LOCK:
                         expired=[key for key,item in EXPORTS.items() if item[2]<time.time()]
                         for key in expired:
                             shutil.rmtree(EXPORTS.pop(key)[1],ignore_errors=True)
                         EXPORTS[ticket]=(output,folder,time.time()+300,filename)
-                    return self.send({'url':'/api/export/'+ticket,'bytes':output.stat().st_size,'grayscale':bool(result.get('grayscale'))})
+                    return self.send({'url':'/api/export/'+ticket,'bytes':output.stat().st_size,'grayscale':bool(result.get('grayscale')),'quality':result.get('jpegQuality'),'width':result.get('outputWidth'),'height':result.get('outputHeight')})
                 except BaseException:
                     shutil.rmtree(folder,ignore_errors=True)
                     raise
