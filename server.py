@@ -218,9 +218,9 @@ def make_version(p,meta,edit,label='crop'):
 INTERACTIVE_WORKER=RawWorker(2048)
 BACKGROUND_WORKER=RawWorker(512)
 
-def render(original,recipe,output,limit,action='render',background=False,space='srgb',gray=False):
+def render(original,recipe,output,limit,action='render',background=False,space='srgb',gray=False,frame=None):
     worker=BACKGROUND_WORKER if background else INTERACTIVE_WORKER
-    return worker.request(dict(input=str(original),output=str(output),recipe=recipe,limit=limit,action=action,space=space,gray=gray))
+    return worker.request(dict(input=str(original),output=str(output),recipe=recipe,limit=limit,action=action,space=space,gray=gray,frame=frame))
 
 class Handler(BaseHTTPRequestHandler):
     server_version='OctaneLocal/2'
@@ -236,7 +236,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError,ConnectionResetError):pass
     def send_file(self,path,filename):
         self.send_response(200)
-        self.send_header('Content-Type','image/heic' if path.suffix=='.heic' else 'image/png')
+        self.send_header('Content-Type',{'.heic':'image/heic','.jpg':'image/jpeg'}.get(path.suffix,'image/png'))
         self.send_header('Content-Length',str(path.stat().st_size))
         self.send_header('Content-Disposition',f'attachment; filename="{filename}"')
         self.send_header('Cache-Control','no-store')
@@ -361,18 +361,21 @@ class Handler(BaseHTTPRequestHandler):
                 req=self.read_json();p=asset_path(req['id']);recipe=validate_recipe(req.get('edit',{}))
                 meta=json.loads((p/'meta.json').read_text())
                 format=req.get('format','png')
-                if format not in ('png','compactHEIF'):raise ValueError('Invalid export format')
+                if format not in ('png','compactHEIF','jpeg'):raise ValueError('Invalid export format')
                 space=req.get('space','srgb')
                 if space not in ('srgb','p3'):raise ValueError('Invalid export colour space')
+                if format=='jpeg':space='srgb'  # the JPEG export is plain sRGB
                 gray=req.get('gray') is True and format=='png'  # untoned B&W -> one-channel grayscale PNG (mono.py)
-                extension='heic' if format=='compactHEIF' else 'png'
+                # Every single-photo format can carry the photo's own decorative frame (Frame section) or none.
+                frame=recipe.get('frame') if req.get('frame') is True and (recipe.get('frame') or {}).get('style') in ('white','paper','instant') else None
+                extension={'compactHEIF':'heic','jpeg':'jpg'}.get(format,'png')
                 filename=req.get('filename','Turbo-photo.'+extension)
                 if not isinstance(filename,str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,150}\.'+extension,filename):
                     raise ValueError('Invalid export filename')
                 folder=Path(tempfile.mkdtemp(prefix='octane-export-'))
                 try:
                     output=folder/('photo.'+extension)
-                    result=render(p/meta['original'],recipe,output,0,action='compactHEIF' if format=='compactHEIF' else 'render',background=True,space=space,gray=gray)
+                    result=render(p/meta['original'],recipe,output,0,action={'compactHEIF':'compactHEIF','jpeg':'jpeg'}.get(format,'render'),background=True,space=space,gray=gray,frame=frame)
                     ticket=secrets.token_urlsafe(32)
                     with LOCK:
                         expired=[key for key,item in EXPORTS.items() if item[2]<time.time()]

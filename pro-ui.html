@@ -107,6 +107,12 @@ body.pro .inspector>:not(.insp){display:none!important}
 .insp-tabs button svg.ico{width:18px;height:18px}
 .insp-tabs button[aria-selected=true]{color:#f0f0f0!important;border-bottom-color:var(--tab)!important}
 .insp-scroll{flex:1 1 auto;overflow-y:auto;overflow-x:hidden;min-height:0;scrollbar-width:thin;scrollbar-color:#4a4a4a transparent}
+/* Export drawer: frame switch for the single-photo formats */
+body.pro #exportDialog .export-settings label.export-frame{display:flex;align-items:center;gap:8px;margin:8px 0 4px;color:#cfcfcf;font-size:12px;cursor:pointer}
+body.pro #exportDialog .export-settings label.export-frame[hidden]{display:none}
+body.pro #exportDialog .export-frame input{appearance:auto;-webkit-appearance:checkbox;flex:none;width:14px;height:14px;margin:0;accent-color:#e0773a;border:0;background:none;box-shadow:none;transform:none}
+body.pro #exportDialog .export-frame input::after{display:none}
+body.pro #exportDialog .export-frame small{margin-left:auto;color:var(--faint);font-size:11px;text-transform:capitalize}
 /* Export drawer: photo picker for the filmstrip exports */
 body.pro .film-picker{margin:2px 0 12px}
 body.pro .film-picker-head{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px}

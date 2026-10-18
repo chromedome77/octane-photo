@@ -800,6 +800,40 @@ def geometry_params(r, w, h):
     return [*H[0], 0.0, *H[1], 0.0, *H[2], 0.0, *crop, r.distortion / 100 * 0.35 if r.distortion else 0.0, w / L, h / L, 0.0]
 
 
+# The editor's decorative frames (Frame section; framedPhotoCanvas() in Octane.html draws the same), in display-encoded
+# colours: a border of `size`% of the photo's width on every side. Paper adds faint fibres, instant a thin line.
+FRAME_COLORS = {'white': (1.0, 1.0, 1.0), 'paper': (0xf2 / 255, 0xee / 255, 0xe4 / 255), 'instant': (0xf3 / 255, 0xf0 / 255, 0xe9 / 255)}
+
+
+def add_frame(disp, frame):
+    """A developed image (H x W x 3, 0-1) inside the photo's frame; unchanged when the frame style is none."""
+    style = (frame or {}).get('style')
+    if style not in FRAME_COLORS:
+        return disp
+    h, w = disp.shape[:2]
+    size = max(1.0, min(12.0, float((frame or {}).get('size', 5) or 5)))
+    edge = max(1, round(w * size / 100))
+    H, W = h + 2 * edge, w + 2 * edge
+    out = np.empty((H, W, 3), np.float32)
+    out[:] = FRAME_COLORS[style]
+    if style == 'paper':
+        rng = np.random.default_rng(2166136261)
+        n, dot = min(1800, (W + H) // 4), max(1, round(W / 2400))
+        xs, ys = (rng.random(n) * W).astype(int), (rng.random(n) * H).astype(int)
+        for i in range(n):
+            x, y = xs[i], ys[i]
+            if edge <= x < edge + w and edge <= y < edge + h:
+                continue
+            ink, alpha = ((0x6d / 255, 0x66 / 255, 0x51 / 255), 0x11 / 255) if i % 3 else ((1.0, 1.0, 1.0), 0x50 / 255)
+            patch = out[y:y + dot, x:x + dot]
+            patch[:] = patch * (1 - alpha) + np.array(ink, np.float32) * alpha
+    if style == 'instant':
+        line = max(1, round(max(1, edge / 18) / 2))  # the half of the canvas stroke that shows outside the photo
+        out[edge - line:edge + h + line, edge - line:edge + w + line] = (0xd5 / 255, 0xd0 / 255, 0xc6 / 255)
+    out[edge:edge + h, edge:edge + w] = disp
+    return out
+
+
 def resize_to(img, limit):
     h, w = img.shape[:2]
     scale = min(1.0, limit / max(w, h))
@@ -1691,6 +1725,8 @@ class Engine:
         except GpuError as e:
             raise EngineError(str(e))
         del img
+        if req.get('frame'):
+            disp = add_frame(disp, req['frame'])  # the photo's decorative frame (export option)
         if sixteen:
             gray = None
             if req.get('gray') and action == 'render':

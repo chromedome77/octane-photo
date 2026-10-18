@@ -433,7 +433,9 @@ The Export drawer has a **Colour space** choice for the engine-rendered formats 
 display-space steps use P3 primaries (`outputSpace` in `develop.wgsl`; same sRGB transfer curve), and the matching ICC
 profile is embedded by `display_color.py`. A P3 export fails rather than going out untagged if that module is missing.
 Converting a P3 export back to sRGB through its embedded profile matches the sRGB export (median 0, 95th percentile 2
-levels). The live preview stays sRGB; framed JPEG and filmstrip exports are built in the browser and stay sRGB.
+levels). The live preview stays sRGB; the JPEG and filmstrip exports are sRGB.
+
+**Frame or no frame:** the single-photo exports (16-bit PNG, compact HEIF, JPEG) all come with or without the photo's own frame (Effects → Frame: white, paper or instant, 1–12% of the width), via **Add the photo's frame** in the Export drawer. The engine adds the frame after developing, so PNG keeps 16 bits and Display P3. The switch follows the photo (on when it has a frame) until you change it, and is off when the photo has none.
 
 How the tagging works (`display_color.py`):
 - The ICC v4 profiles are generated in code: matrix plus parametric sRGB curve, D50 PCS, Bradford `chad`. Converting
