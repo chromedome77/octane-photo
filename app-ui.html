@@ -22,6 +22,14 @@
 .msg-dialog .msg-close{display:inline-grid;place-items:center;flex:none;width:28px;height:28px;min-height:28px;padding:0;border:0;border-radius:4px;background:transparent;color:#a8a8a8;cursor:pointer}
 .msg-dialog .msg-close:hover{background:#ffffff14;color:#fff}
 .msg-dialog .msg-close svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round}
+/* Export as a centered dialog (drawers with class as-dialog) over a dimmed backdrop */
+.drawer-backdrop{position:fixed;inset:0;z-index:59;background:#0009;opacity:0;pointer-events:none;transition:opacity .14s ease}
+.drawer-backdrop.open{opacity:1;pointer-events:auto}
+body.pro .drawer.as-dialog{top:50%!important;left:50%!important;right:auto!important;bottom:auto!important;width:min(560px,calc(100vw - 32px))!important;height:auto!important;max-height:min(88vh,940px)!important;
+  border:1px solid #3c3c3c!important;border-radius:8px!important;box-shadow:0 24px 64px #000c!important;transform:translate(-50%,-50%)!important;opacity:0;transition:opacity .14s ease!important}
+body.pro .drawer.as-dialog.open{opacity:1}
+body.pro #exportDialog.as-dialog{width:min(560px,calc(100vw - 32px))!important}
+body.pro #exportDialog.as-dialog:has(#filmViewport:not([hidden])),body.pro #exportDialog.as-dialog:has(#collageTools:not([hidden])){width:min(1000px,calc(100vw - 48px))!important}
 </style>
 <script id="appUiScript">
 (()=>{
@@ -57,12 +65,18 @@ function messageDialog({kind,text,title,level,danger,okLabel,cancelLabel}){
 }
 window.nativeConfirm=(text,opts={})=>messageDialog({kind:'confirm',text,title:opts.title,danger:!!opts.danger,okLabel:opts.okLabel,cancelLabel:opts.cancelLabel});
 window.nativeAlert=(text,opts={})=>messageDialog({kind:'alert',text,title:opts.title,level:opts.level||'info',okLabel:opts.okLabel}).then(()=>{});
-// Drawers keep the dialog API the editor already uses (showModal / close / open / cancel / close events).
+// Drawers keep the dialog API the editor already uses (showModal / close / open / cancel / close events). Export is a
+// centered dialog over a dimmed backdrop (class as-dialog) rather than a full-height side panel; a click on the
+// backdrop cancels it like Esc does.
 const drawers=[...document.querySelectorAll('.drawer')];
+document.getElementById('exportDialog')?.classList.add('as-dialog');
+const backdrop=document.createElement('div');backdrop.className='drawer-backdrop';document.body.append(backdrop);
+const syncBackdrop=()=>backdrop.classList.toggle('open',drawers.some(x=>x.open&&x.classList.contains('as-dialog')));
+backdrop.addEventListener('pointerdown',()=>{const d=drawers.find(x=>x.open&&x.classList.contains('as-dialog'));if(!d)return;const ev=new Event('cancel',{cancelable:true});d.dispatchEvent(ev);if(!ev.defaultPrevented)d.close()});
 for(const d of drawers){
   Object.defineProperty(d,'open',{get:()=>d.classList.contains('open')});
-  d.showModal=d.show=()=>{for(const o of drawers)if(o!==d&&o.open)o.close();d.classList.add('open');d.scrollTop=0;d.dispatchEvent(new Event('toggle'))};
-  d.close=()=>{if(!d.classList.contains('open'))return;d.classList.remove('open');d.dispatchEvent(new Event('close'))};
+  d.showModal=d.show=()=>{for(const o of drawers)if(o!==d&&o.open)o.close();d.classList.add('open');d.scrollTop=0;syncBackdrop();d.dispatchEvent(new Event('toggle'))};
+  d.close=()=>{if(!d.classList.contains('open'))return;d.classList.remove('open');syncBackdrop();d.dispatchEvent(new Event('close'))};
 }
 document.addEventListener('keydown',e=>{
   if(e.key!=='Escape')return;
