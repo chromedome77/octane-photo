@@ -14,6 +14,8 @@ import engine, ai, camera_profiles, local_edits
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 DEFAULT_LIBRARY = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'Octane' / 'Library'
 FOLDER_CHOOSER = None  # set by the desktop shell: callable(prompt) -> str | None
+FILES_CHOOSER = None   # set by the desktop shell: callable(prompt) -> list of paths | None (Import photos…)
+PICKED = {}            # token -> path of a photo chosen in the Import dialog this session (read once by /api/import)
 RAW_EXT = {'.arw','.arq','.sr2','.srf','.dng','.nef','.nrw','.cr2','.cr3','.crw','.raf','.orf','.rw2','.pef','.rwl','.raw'}
 IDENTITY_CURVE=[0,0,1,1]  # point curve as x, y pairs
 CURVES=('curve','curveR','curveG','curveB','curveL')
@@ -325,6 +327,8 @@ class Handler(BaseHTTPRequestHandler):
         parsed=urlparse(self.path)
         try:
             if parsed.path=='/api/import':return self.import_raw(parsed)
+            if parsed.path=='/api/import/pick':return self.pick_import_files()
+            if parsed.path=='/api/reveal':return self.reveal_original()
             if parsed.path=='/api/ui/message':return self.ui_message()
             if parsed.path.startswith('/api/ai/'):return self.ai_post(parsed)
             if parsed.path.startswith('/api/profiles/'):return self.profiles_post(parsed)
@@ -696,37 +700,78 @@ class Handler(BaseHTTPRequestHandler):
                     if meta.get('sha256')==digest:
                         copied=copy_original(path,destination,digest)
                         shutil.rmtree(p)
+                        remember_source(record,meta,copied)
                         return self.send({**meta,'duplicate':True,'copiedTo':str(copied)})
             edit=initial_edit(original)
             info=render(managed,edit,p/'preview.png',1600,background=True)
             copied=copy_original(path,destination,digest)
-            meta=dict(id=ident,name=path.name,original=original,sha256=digest,created=time.time(),edit=edit,**info)
+            # source: the copy on this PC (the card is temporary), for Show original location
+            meta=dict(id=ident,name=path.name,original=original,sha256=digest,created=time.time(),edit=edit,source=str(copied),**info)
             with LOCK:atomic_json(p/'meta.json',meta)
             return self.send({**meta,'copiedTo':str(copied)})
         except BaseException:
             shutil.rmtree(p,ignore_errors=True)
             raise
+    def pick_import_files(self):
+        """Import photos… through the Windows file dialog, so each photo's own path is known (an upload from the
+        page's file input never tells the server where a file came from). Only files picked here can be read by
+        token, once, in /api/import?pick=."""
+        self.read_json()
+        chosen=(FILES_CHOOSER or choose_files_dialog)('Import photos')
+        if not chosen:return self.send({'cancelled':True})
+        files=[]
+        for item in chosen:
+            path=Path(item)
+            if not path.is_file() or path.is_symlink() or path.suffix.lower() not in RAW_EXT | {'.jpg','.jpeg','.jpe'}:continue
+            token=uuid.uuid4().hex
+            with LOCK:PICKED[token]=path.resolve()
+            files.append({'pick':token,'name':path.name,'size':path.stat().st_size})
+        return self.send({'files':files,'skipped':len(chosen)-len(files)})
+    def reveal_original(self):
+        """Show original location: Explorer with the photo's source file selected. Falls back to the original Octane
+        keeps in its library when the import recorded no source (dropped or older imports) or the file has moved."""
+        p=asset_path(self.read_json().get('id',''))
+        meta=json.loads((p/'meta.json').read_text())
+        source=meta.get('source')
+        if not source and meta.get('versionOf'):   # a version made before sources were recorded: its photo's
+            try:source=json.loads((asset_path(meta['versionOf']['id'])/'meta.json').read_text()).get('source')
+            except (ValueError,OSError,KeyError,TypeError):source=None
+        found=bool(source) and Path(source).is_file()
+        target=Path(source) if found else p/meta['original']
+        subprocess.Popen(f'explorer.exe /select,"{target}"',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        return self.send({'path':str(target),'kind':'source' if found else 'library','missing':source if source and not found else None})
     def import_raw(self,parsed):
-        name=Path(parse_qs(parsed.query).get('name',['photo.raw'])[0]).name
+        query=parse_qs(parsed.query);pick=query.get('pick',[''])[0];source=None
+        if pick:   # a file chosen in pick_import_files: read from disk and remember where it came from
+            with LOCK:path=PICKED.pop(pick,None)
+            if path is None or not path.is_file():raise ValueError('That file is no longer available. Choose it again.')
+            name,n,stream,source=path.name,path.stat().st_size,path.open('rb'),str(path)
+        else:
+            name=Path(query.get('name',['photo.raw'])[0]).name
+            n,stream=int(self.headers.get('Content-Length','0')),self.rfile
         ext=Path(name).suffix.lower()
         if ext not in RAW_EXT | {'.jpg','.jpeg','.jpe'}:raise ValueError('Choose a supported camera RAW or JPEG file.')
-        n=int(self.headers.get('Content-Length','0'))
         if not 0<n<=400*1024*1024:raise ValueError('Photo files must be between 1 byte and 400 MB')
         ident=uuid.uuid4().hex;p=LIB/ident;p.mkdir()
         try:
             original='original'+ext;digest=hashlib.sha256();remaining=n
-            with (p/original).open('wb') as file:
-                while remaining:
-                    chunk=self.rfile.read(min(1024*1024,remaining))
-                    if not chunk:raise ValueError('Incomplete import')
-                    file.write(chunk);digest.update(chunk);remaining-=len(chunk)
+            try:
+                with (p/original).open('wb') as file:
+                    while remaining:
+                        chunk=stream.read(min(1024*1024,remaining))
+                        if not chunk:raise ValueError('Incomplete import')
+                        file.write(chunk);digest.update(chunk);remaining-=len(chunk)
+            finally:
+                if source:stream.close()
             with LOCK:
                 for record in LIB.glob('*/meta.json'):
                     meta=json.loads(record.read_text())
-                    if meta.get('sha256')==digest.hexdigest():shutil.rmtree(p);return self.send({**meta,'duplicate':True})
+                    if meta.get('sha256')==digest.hexdigest():
+                        shutil.rmtree(p);remember_source(record,meta,source)
+                        return self.send({**meta,'duplicate':True})
             edit=initial_edit(original)
             info=render(p/original,edit,p/'preview.png',1600,background=True)
-            meta=dict(id=ident,name=name,original=original,sha256=digest.hexdigest(),created=time.time(),edit=edit,**info)
+            meta=dict(id=ident,name=name,original=original,sha256=digest.hexdigest(),created=time.time(),edit=edit,**info,**({'source':source} if source else {}))
             with LOCK:atomic_json(p/'meta.json',meta)
             return self.send(meta)
         except BaseException:
@@ -760,6 +805,26 @@ def choose_folder_dialog(prompt):
                           env={**os.environ,'OCTANE_PROMPT':prompt},creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if result.returncode:raise OSError('Could not open the destination chooser.')
     return result.stdout.strip() or None
+
+def choose_files_dialog(prompt):
+    """Standalone fallback (browser mode): the Windows file picker via PowerShell/WinForms, several files at once."""
+    script=("Add-Type -AssemblyName System.Windows.Forms;$d=New-Object System.Windows.Forms.OpenFileDialog;"
+            "$d.Title=$env:OCTANE_PROMPT;$d.Multiselect=$true;$d.Filter=$env:OCTANE_FILTER;"
+            "$f=New-Object System.Windows.Forms.Form;$f.TopMost=$true;"
+            "if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write(($d.FileNames -join [Environment]::NewLine))}")
+    patterns=';'.join('*'+e for e in sorted(RAW_EXT|{'.jpg','.jpeg'}))
+    result=subprocess.run(['powershell.exe','-NoProfile','-STA','-NonInteractive','-Command',script],capture_output=True,text=True,timeout=600,
+                          env={**os.environ,'OCTANE_PROMPT':prompt,'OCTANE_FILTER':f'Photos|{patterns}|All files|*.*'},
+                          creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if result.returncode:raise OSError('Could not open the file chooser.')
+    return [line for line in result.stdout.splitlines() if line.strip()] or None
+
+def remember_source(record,meta,source):
+    """Record where a photo came from when an import finds it already in the library without a source (callers
+    hold LOCK). Re-importing a photo through Import photos… or from a camera fills in Show original location."""
+    if source and not meta.get('source'):
+        meta['source']=str(source)
+        atomic_json(record,meta)
 
 def acquire_library_lock(lib):
     """Exclusive, non-blocking lock so two servers never write one library. Returns the open file or None."""

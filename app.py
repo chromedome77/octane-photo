@@ -88,7 +88,15 @@ def main():
         result = window.create_file_dialog(webview.FileDialog.FOLDER)
         return result[0] if result else None
 
+    def choose_files(prompt):
+        # Import photos…: the native dialog returns real paths, so each photo remembers its original location
+        patterns = ';'.join('*' + e for e in sorted(server.RAW_EXT | {'.jpg', '.jpeg'}))
+        result = window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True,
+                                           file_types=(f'Photos ({patterns})', 'All files (*.*)'))
+        return list(result) if result else None
+
     server.FOLDER_CHOOSER = choose_folder
+    server.FILES_CHOOSER = choose_files
     window.events.shown += lambda: style_window(window)
     try:
         webview.start(debug=args.debug, private_mode=False, storage_path=str(APP_DATA / 'webview'))
