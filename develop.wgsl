@@ -5,8 +5,14 @@
 //
 // Order: dehaze -> calibration -> white balance + exposure -> texture / clarity / midtone detail -> B&W mixer
 // -> tone zones -> contrast -> Oklab colour stage (hue bands, point colour, skin, defringe, shadows tint,
-// saturation / vibrance, grading) -> post-crop vignette -> view transform (AgX or standard) -> primaries
-// (lift / gamma / gain, contrast / pivot, colour boost) -> parametric curve -> point curves -> grain -> overlays.
+// saturation / vibrance, grading) -> post-crop vignette -> halation and glow -> view transform (AgX or standard,
+// negative film response, or an S-Log3 LUT) -> primaries (lift / gamma / gain, contrast / pivot, colour boost)
+// -> parametric curve -> point curves -> display LUT -> grain -> overlays.
+//
+// Film light (halation, glow) spreads light across the frame, so it cannot be computed per pixel: film_scene develops
+// a small copy of the whole photo (FILM_EDGE px on the long edge) to scene-referred light, film_pass blurs the light
+// sources it extracts into the film map (binding 9), and every render (preview, zoomed region, export tile) samples
+// that map at its normalised position. Both runners build the map the same way, so the glow matches.
 //
 // Local adjustments (masks): vector brush strokes, linear and radial gradients from the recipe, rasterised here
 // per pixel in the coordinates of the uncropped, unrotated photo (Frame.g0..g4 map each output pixel back through
@@ -102,7 +108,23 @@ const I_SHARP_RADIUS: u32 = 185u;  // @param sharpRadius =1
 const I_SHARP_DETAIL: u32 = 186u;  // @param sharpDetail =25
 const I_SHARP_MASK: u32 = 187u;    // @param sharpMasking
 const I_OUTPUT_SPACE: u32 = 188u;  // @param outputSpace
+const I_GRAIN_COLOR: u32 = 189u;   // @param grainColor
+const I_HAL_AMOUNT: u32 = 190u;    // @param halAmount
+const I_HAL_SIZE: u32 = 191u;      // @param halSize =30
+const I_HAL_THRESHOLD: u32 = 192u; // @param halThreshold =50
+const I_HAL_HUE: u32 = 193u;       // @param halHue =10
+const I_GLOW_AMOUNT: u32 = 194u;   // @param glowAmount
+const I_GLOW_SIZE: u32 = 195u;     // @param glowSize =40
+const I_GLOW_THRESHOLD: u32 = 196u; // @param glowThreshold =50
+const I_GLOW_WARMTH: u32 = 197u;   // @param glowWarmth
+const I_LUT_AMOUNT: u32 = 198u;    // @param lutAmount =100
+const I_LUT_MODE: u32 = 199u;      // @param lutMode
+const I_FILM_RESPONSE: u32 = 200u; // @param filmResponse
+const I_HDR_STOPS: u32 = 201u;     // @param hdrStops
 // 64 x vec4 = 256 slots; the parsers read this size from the binding declaration below.
+// lutMode (set by the runners): 0 no LUT loaded, 1 display LUT (sRGB in and out, after the curves), 2 S-Log3 /
+// S-Gamut3.Cine LUT (scene light in, Rec.709 display out, in place of the view transform). hdrStops (set by HDR
+// exports): the gain map's headroom in stops; with FLAG_HDR, main_buf writes the gain (0..1 of it) in alpha.
 
 // Frame flags (F.c.z).
 const FLAG_GAMUT: u32 = 1u;
@@ -112,6 +134,7 @@ const FLAG_SKIN_MASK: u32 = 8u;
 const FLAG_DITHER: u32 = 16u;
 const FLAG_SCOPE_SCENE: u32 = 32u;
 const FLAG_ZONES: u32 = 64u;  // preview only: Zone System map (B&W mode)
+const FLAG_HDR: u32 = 128u;   // HDR export: main_buf writes the HDR gain (hdr_gain()) in alpha
 
 struct Frame {
   a: vec4<f32>,  // full image width, height (px); tile offset x, y
@@ -137,11 +160,24 @@ struct Frame {
 @group(0) @binding(2) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> blurMap: array<vec4<f32>>;
 @group(0) @binding(4) var outTex: texture_storage_2d<rgba8unorm, write>;
+// HDR displays (main_tex_hdr): the preview canvas is rgba16float with extended tone mapping.
+@group(0) @binding(4) var outTexHdr: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(5) var<storage, read_write> outBuf: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> probeOut: array<vec4<f32>, 8>;
 @group(0) @binding(7) var<storage, read_write> scopeBins: array<atomic<u32>>;
 // Masks, packed by buildMasks() (gpu-preview.html) and pack_masks() (local_edits.py); layout above masks_local().
 @group(0) @binding(8) var<storage, read> maskData: array<vec4<f32>>;
+// Film map (halation and glow light), built by film_scene + film_pass; layout above film_light(). [0] = 0: none.
+@group(0) @binding(9) var<storage, read> filmMap: array<vec4<f32>>;
+// 3D LUT: [N, 0, 0, 0], [domain min], [domain max], then N^3 entries in .cube order (red fastest); see lut_apply().
+@group(0) @binding(10) var<storage, read> lutData: array<vec4<f32>>;
+// One film_pass step: a: source row offset, destination row offset, destination width, height; b: source width,
+// height, kind (0 blur along x, 1 blur along y, 2 2x2 downscale), blur (0 halation, 1 glow, 2 wide glow).
+struct Pass {
+  a: vec4<u32>,
+  b: vec4<u32>,
+};
+@group(0) @binding(12) var<uniform> FP: Pass;
 
 const LUM2020 = vec3<f32>(0.2627002, 0.6779981, 0.0593017);
 const LUM709 = vec3<f32>(0.2126390, 0.7151687, 0.0721923);
@@ -166,6 +202,10 @@ const WB_M1I = mat3x3<f32>(vec3<f32>(3.062703058, -0.615231922, 0.001347542), ve
 // AgX inset/outset (Troy Sobotka's AgX, Rec.709 primaries).
 const AGX_IN = mat3x3<f32>(vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051), vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336), vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104));
 const AGX_OUT = mat3x3<f32>(vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438), vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241), vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116));
+// Sony S-Gamut3.Cine from linear Rec.2020 (both D65), for LUTs built for S-Log3 footage.
+const M2020_TO_SG3C = mat3x3<f32>(vec3<f32>(1.038144062, 0.047948922, 0.030132054), vec3<f32>(-0.095452692, 0.793861849, 0.040885793), vec3<f32>(0.057308630, 0.158189229, 0.928982153));
+// Film map: long edge of the halation map (the glow maps are half that). Fixed, so preview and export build the same map.
+const FILM_EDGE: u32 = 768u;
 
 fn p(i: u32) -> f32 { return P[i >> 2u][i & 3u]; }
 // Output display primaries: sRGB / Rec.709 (preview and default exports) or Display P3 (outputSpace = 1).
@@ -193,8 +233,8 @@ fn inverse3(m: mat3x3<f32>) -> mat3x3<f32> {
   return transpose(mat3x3<f32>(r0, r1, r2)) * (1.0 / det);
 }
 
-// Oklab ab direction of a fully saturated display hue. Hue sliders are in HSV degrees (what they show).
-fn hue_dir(deg: f32) -> vec2<f32> {
+// A fully saturated display colour (encoded sRGB) of an HSV hue in degrees.
+fn hsv_full(deg: f32) -> vec3<f32> {
   let h = wrap360(deg) / 60.0;
   let x = 1.0 - abs(h % 2.0 - 1.0);
   let s = u32(floor(h)) % 6u;
@@ -204,7 +244,11 @@ fn hue_dir(deg: f32) -> vec2<f32> {
   else if (s == 3u) { rgb = vec3<f32>(0.0, x, 1.0); }
   else if (s == 4u) { rgb = vec3<f32>(x, 0.0, 1.0); }
   else if (s == 5u) { rgb = vec3<f32>(1.0, 0.0, x); }
-  let lab = to_oklab(M709_TO_2020 * dec3(rgb));
+  return rgb;
+}
+// Oklab ab direction of a fully saturated display hue. Hue sliders are in HSV degrees (what they show).
+fn hue_dir(deg: f32) -> vec2<f32> {
+  let lab = to_oklab(M709_TO_2020 * dec3(hsv_full(deg)));
   return normalize(lab.yz);
 }
 fn hue_angle(deg: f32) -> f32 { let d = hue_dir(deg); return wrap360(degrees(atan2(d.y, d.x))); }
@@ -352,6 +396,181 @@ fn value_noise(q: vec2<f32>) -> f32 {
   let c = hash2(base + vec2<f32>(0.0, 1.0));
   let d = hash2(base + vec2<f32>(1.0, 1.0));
   return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) - 0.5;
+}
+// Grain at lattice position q: luminance grain (a second, finer octave for roughness), with gc of it replaced by
+// independent grain per channel.
+fn grain_at(q: vec2<f32>, rough: f32, gc: f32) -> vec3<f32> {
+  let n = mix(value_noise(q), value_noise(q * 2.03 + vec2<f32>(17.0, 31.0)), rough);
+  if (gc <= 0.0) { return vec3<f32>(n); }
+  let c = vec3<f32>(value_noise(q + vec2<f32>(5113.0, 211.0)), value_noise(q + vec2<f32>(1291.0, 7727.0)), value_noise(q + vec2<f32>(3407.0, 4093.0)));
+  return mix(vec3<f32>(n), c, gc);
+}
+
+// ---------------------------------------------------------------- film emulation
+// Negative film printed on positive stock: per channel, scene log exposure E (log10, mid grey 0) -> negative density
+// (gamma 0.6, a toe 4.6 stops under mid grey) -> printing light -> print density (an S-curve, 3.0 density range,
+// gamma ~2.7 at mid grey) -> light off the print. Mid grey lands where AgX puts it (0.2145), contrast at mid grey is
+// slightly higher (1.12 vs 1.04), highlights roll off over a longer shoulder (+5 EV reaches 0.93 instead of AgX's
+// clip) and blacks sit on the print's Dmax (0.3 %). The slightly different layer gammas give a gentle crossover:
+// warmer highlights, cooler shadows. Runs in AgX's inset space, like AgX, so saturated colours do not skew.
+fn softplus(x: vec3<f32>) -> vec3<f32> { return max(x, vec3<f32>(0.0)) + log(vec3<f32>(1.0) + exp(-abs(x))); }
+fn film_print(ev: vec3<f32>) -> vec3<f32> {
+  let gn = vec3<f32>(0.612, 0.6, 0.588);
+  let k = 0.25;
+  let et = -4.6 * 0.30103;
+  let dn = gn * k * softplus((ev * 0.30103 - et) / k);
+  let dn0 = gn * k * softplus(vec3<f32>(-et / k));
+  let z = 3.6 * (dn0 - dn) - 1.24903;  // ln(t / (1 - t)), t = -log10(0.2145) / 3.0: mid grey's print density
+  return pow(vec3<f32>(10.0), -3.0 / (1.0 + exp(-z)));
+}
+fn view_film(lin: vec3<f32>, white_ev: f32) -> vec3<f32> {
+  var v = lin;
+  let y = dot(lum_out(), v);
+  let mn = min(v.x, min(v.y, v.z));
+  if (mn < 0.0) { v = select(vec3<f32>(0.0), y + (v - y) * (y / (y - mn)), y > 0.0); }
+  v = AGX_IN * v;
+  // The white point slider stretches the exposure scale as it does AgX's (5 EV = the curve as designed).
+  let ev = clamp(log2(max(v, vec3<f32>(1e-10)) / 0.18), vec3<f32>(-16.0), vec3<f32>(16.0)) * (5.0 / white_ev);
+  v = AGX_OUT * pow(film_print(ev), vec3<f32>(1.0 / 2.2));
+  return enc3(pow(clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2)));
+}
+
+// Sony S-Log3 (scene reflectance -> code value 0..1).
+fn slog3(x: f32) -> f32 {
+  return select((x * (171.2102946929 - 95.0) / 0.01125 + 95.0) / 1023.0, (420.0 + log2((x + 0.01) / 0.19) * 0.30103 * 261.5) / 1023.0, x >= 0.01125);
+}
+fn lut_at(n: u32, r: u32, g: u32, b: u32) -> vec3<f32> { return lutData[3u + r + n * (g + n * b)].xyz; }
+// 3D LUT lookup, tetrahedral interpolation (smoother than trilinear on steep LUTs; what Resolve uses).
+fn lut_apply(c: vec3<f32>) -> vec3<f32> {
+  let n = u32(lutData[0].x);
+  if (n < 2u) { return c; }
+  let x = clamp((c - lutData[1].xyz) / max(lutData[2].xyz - lutData[1].xyz, vec3<f32>(1e-6)), vec3<f32>(0.0), vec3<f32>(1.0)) * f32(n - 1u);
+  let i = min(vec3<u32>(floor(x)), vec3<u32>(n - 2u));
+  let f = x - vec3<f32>(i);
+  let c000 = lut_at(n, i.x, i.y, i.z);
+  let c111 = lut_at(n, i.x + 1u, i.y + 1u, i.z + 1u);
+  if (f.x > f.y) {
+    if (f.y > f.z) {
+      let c100 = lut_at(n, i.x + 1u, i.y, i.z); let c110 = lut_at(n, i.x + 1u, i.y + 1u, i.z);
+      return c000 + f.x * (c100 - c000) + f.y * (c110 - c100) + f.z * (c111 - c110);
+    }
+    if (f.x > f.z) {
+      let c100 = lut_at(n, i.x + 1u, i.y, i.z); let c101 = lut_at(n, i.x + 1u, i.y, i.z + 1u);
+      return c000 + f.x * (c100 - c000) + f.z * (c101 - c100) + f.y * (c111 - c101);
+    }
+    let c001 = lut_at(n, i.x, i.y, i.z + 1u); let c101 = lut_at(n, i.x + 1u, i.y, i.z + 1u);
+    return c000 + f.z * (c001 - c000) + f.x * (c101 - c001) + f.y * (c111 - c101);
+  }
+  if (f.z > f.y) {
+    let c001 = lut_at(n, i.x, i.y, i.z + 1u); let c011 = lut_at(n, i.x, i.y + 1u, i.z + 1u);
+    return c000 + f.z * (c001 - c000) + f.y * (c011 - c001) + f.x * (c111 - c011);
+  }
+  if (f.z > f.x) {
+    let c010 = lut_at(n, i.x, i.y + 1u, i.z); let c011 = lut_at(n, i.x, i.y + 1u, i.z + 1u);
+    return c000 + f.y * (c010 - c000) + f.z * (c011 - c010) + f.x * (c111 - c011);
+  }
+  let c010 = lut_at(n, i.x, i.y + 1u, i.z); let c110 = lut_at(n, i.x + 1u, i.y + 1u, i.z);
+  return c000 + f.y * (c010 - c000) + f.x * (c110 - c010) + f.z * (c111 - c110);
+}
+// Display LUTs take and give encoded sRGB (Rec.709); a Display P3 export goes through sRGB for the lookup.
+fn lut_display(d: vec3<f32>) -> vec3<f32> {
+  if (!out_p3()) { return lut_apply(d); }
+  let s = enc3(M2020_TO_709 * (MP3_TO_2020 * dec3(d)));
+  return enc3(M2020_TO_P3 * (M709_TO_2020 * dec3(clamp(lut_apply(s), vec3<f32>(0.0), vec3<f32>(1.0)))));
+}
+// S-Log3 LUTs: scene light in S-Gamut3.Cine / S-Log3, Rec.709 display out (taken as encoded sRGB).
+fn lut_slog3(scene: vec3<f32>) -> vec3<f32> {
+  let sg = M2020_TO_SG3C * scene;
+  let r = clamp(lut_apply(vec3<f32>(slog3(sg.x), slog3(sg.y), slog3(sg.z))), vec3<f32>(0.0), vec3<f32>(1.0));
+  if (!out_p3()) { return r; }
+  return enc3(M2020_TO_P3 * (M709_TO_2020 * dec3(r)));
+}
+
+// Film map rows: [0] halation map width, height, glow map width, height (0 = no map), then the halation map (light
+// that reaches the red layer, blurred, in .w), the glow map (light sources blurred by sigma, rgb) and a second glow map
+// three times wider, each row-major. Sampled with a cubic B-spline: smooth when a 768 px map is enlarged to 8K.
+fn film_rows() -> vec4<u32> {
+  let h = filmMap[0];
+  let hn = u32(h.x) * u32(h.y);
+  let gn = u32(h.z) * u32(h.w);
+  return vec4<u32>(1u, 1u + hn, 1u + hn + gn, 1u + hn + 2u * gn);  // halation, glow, wide glow, end
+}
+fn bspline(t: f32) -> vec4<f32> {
+  let s = 1.0 - t;
+  let t2 = t * t;
+  return vec4<f32>(s * s * s, 3.0 * t2 * t - 6.0 * t2 + 4.0, -3.0 * t2 * t + 3.0 * t2 + 3.0 * t + 1.0, t2 * t) / 6.0;
+}
+fn map_cubic(off: u32, w: u32, h: u32, uv: vec2<f32>) -> vec4<f32> {
+  let q = uv * vec2<f32>(f32(w), f32(h)) - 0.5;
+  let i = vec2<i32>(floor(q));
+  let f = q - floor(q);
+  let wx = bspline(f.x);
+  let wy = bspline(f.y);
+  var acc = vec4<f32>(0.0);
+  for (var j = 0; j < 4; j = j + 1) {
+    let row = off + u32(clamp(i.y - 1 + j, 0, i32(h) - 1)) * w;
+    var line = vec4<f32>(0.0);
+    for (var k = 0; k < 4; k = k + 1) { line = line + wx[k] * filmMap[row + u32(clamp(i.x - 1 + k, 0, i32(w) - 1))]; }
+    acc = acc + wy[j] * line;
+  }
+  return acc;
+}
+// Sigma of the halation and glow blurs, in film map pixels (sizes are fractions of the photo's long edge).
+fn hal_sigma() -> f32 { return (0.0008 + p(I_HAL_SIZE) / 100.0 * 0.0072) * f32(FILM_EDGE); }
+fn glow_sigma() -> f32 { return (0.004 + p(I_GLOW_SIZE) / 100.0 * 0.036) * f32(FILM_EDGE / 2u); }
+fn film_on() -> bool { return p(I_HAL_AMOUNT) > 0.0 || p(I_GLOW_AMOUNT) > 0.0; }
+// Light above a threshold, with a soft knee (half the threshold wide) so highlights ease into the effect.
+fn soft_excess(v: f32, t: f32) -> f32 {
+  let k = 0.5 * t;
+  if (v <= t - k) { return 0.0; }
+  if (v >= t + k) { return v - t; }
+  let e = v - t + k;
+  return e * e / (4.0 * k);
+}
+// What a scene-referred pixel contributes: glow sources (rgb, light above the glow threshold) and halation (light
+// above the halation threshold that passes the emulsion to the red-sensitive layer and reflects off the film base).
+fn film_sources(c: vec3<f32>) -> vec4<f32> {
+  let v = min(max(c, vec3<f32>(0.0)), vec3<f32>(256.0));
+  let y = dot(LUM2020, v);
+  let tg = 0.18 * exp2(mix(-1.0, 4.0, p(I_GLOW_THRESHOLD) / 100.0));
+  let glow = v * (soft_excess(y, tg) / max(y, 1e-6));
+  let th = 0.18 * exp2(mix(0.5, 4.5, p(I_HAL_THRESHOLD) / 100.0));
+  return vec4<f32>(glow, soft_excess(dot(v, vec3<f32>(0.70, 0.27, 0.03)), th));
+}
+// Halation and glow light at this pixel, added to the scene before the view transform.
+fn film_light(gpos: vec2<f32>) -> vec3<f32> {
+  let head = filmMap[0];
+  if (head.x < 1.0 || !film_on()) { return vec3<f32>(0.0); }
+  let uv = gpos / F.a.xy;
+  let rows = film_rows();
+  var add = vec3<f32>(0.0);
+  let ha = p(I_HAL_AMOUNT) / 100.0;
+  if (ha > 0.0) {
+    var tint = M709_TO_2020 * dec3(hsv_full(p(I_HAL_HUE)));
+    tint = tint / max(tint.x, max(tint.y, tint.z));
+    add = add + ha * 0.6 * max(map_cubic(rows.x, u32(head.x), u32(head.y), uv).w, 0.0) * tint;
+  }
+  let ga = p(I_GLOW_AMOUNT) / 100.0;
+  if (ga > 0.0) {
+    let gw = u32(head.z);
+    let gh = u32(head.w);
+    let g = 0.55 * map_cubic(rows.y, gw, gh, uv).xyz + 0.45 * map_cubic(rows.z, gw, gh, uv).xyz;
+    let wm = p(I_GLOW_WARMTH) / 100.0;
+    var tint = M709_TO_2020 * vec3<f32>(1.0 + 0.25 * wm, 1.0, 1.0 - 0.35 * wm);
+    tint = tint / dot(LUM2020, tint);
+    add = add + ga * 0.5 * max(g, vec3<f32>(0.0)) * tint;
+  }
+  return add;
+}
+
+// HDR exports: how far above the SDR rendition (in stops, 0..1 of hdrStops) a pixel goes. A function of the scene
+// light alone: nothing changes up to 1 EV above mid grey, highlights gain progressively, and light at the white point
+// plus the headroom reaches the full headroom. So HDR = SDR x 2^(hdrStops x gain): the mid tones and the look stay
+// those of the SDR picture, and highlights the AgX shoulder compressed get their brightness back.
+fn hdr_gain(scene: vec3<f32>) -> f32 {
+  let ev = log2(max(dot(LUM2020, scene), 1e-9) / 0.18);
+  let wp = select(5.0, p(I_WHITE_POINT), p(I_WHITE_POINT) > 0.5);
+  return ss(1.0, wp + max(p(I_HDR_STOPS), 0.5), ev);
 }
 
 // Camera calibration: move the red, green and blue primaries in hue and saturation (white stays white).
@@ -595,7 +814,8 @@ struct Dev {
   wmask: f32,        // coverage of the mask shown as an overlay
 };
 
-fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>, lc: Local) -> Dev {
+// film: add the film map's halation and glow (false while film_scene builds that map).
+fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>, lc: Local, film: bool) -> Dev {
   var o: Dev;
   let has_detail = F.e.w > 0.5;
   var c = px0.xyz;
@@ -741,14 +961,22 @@ fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>, lc: Local) -> Dev {
     if (vig < 0.0) { k = k * (1.0 - p(I_VIG_HIGHLIGHTS) / 100.0 * ss(0.4, 2.0, dot(LUM2020, c))); }
     c = c * exp2(k);
   }
+  // 9b. Film light: halation and glow, as light that reaches the film (before its tone response).
+  if (film) { c = c + film_light(gpos); }
   o.scene = c;
 
-  // 10. View transform to the display.
+  // 10. View transform to the display, blended with the negative film response; an S-Log3 LUT takes the scene light
+  //     in its place (at the LUT's intensity).
   let lin = to_out(c);
   o.gamut = select(0.0, 1.0, min(lin.x, min(lin.y, lin.z)) < -0.02 * max(dot(lum_out(), lin), 0.02));
   let view = u32(p(I_VIEW) + 0.5);
   let wp = select(5.0, p(I_WHITE_POINT), p(I_WHITE_POINT) > 0.5);
   var d = select(view_agx(lin, wp, view == 2u), view_standard(lin), view == 0u);
+  let fr = clamp(p(I_FILM_RESPONSE) / 100.0, 0.0, 1.0);
+  if (fr > 0.0) { d = mix(d, view_film(lin, wp), fr); }
+  let lut_mode = u32(p(I_LUT_MODE) + 0.5);
+  let lut_k = clamp(p(I_LUT_AMOUNT) / 100.0, 0.0, 1.0);
+  if (lut_mode == 2u && lut_k > 0.0) { d = mix(d, lut_slog3(c), lut_k); }
 
   // 11. Primaries (display-referred, like a colourist's wheels): lift / gamma / gain, contrast about a pivot,
   //     colour boost for muted colours.
@@ -778,14 +1006,29 @@ fn develop(px0: vec4<f32>, px1: vec4<f32>, gpos: vec2<f32>, lc: Local) -> Dev {
     if (ye > 1e-5) { d = d * (curve_n(I_CURVE_L, ye) / ye); }
   }
 
-  // 13. Film grain: luminance value noise sized relative to the image, strongest in the midtones.
+  // 12b. Display LUT: a creative look on the finished picture, at its intensity.
+  if (lut_mode == 1u && lut_k > 0.0) {
+    d = mix(d, clamp(lut_display(clamp(d, vec3<f32>(0.0), vec3<f32>(1.0))), vec3<f32>(0.0), vec3<f32>(1.0)), lut_k);
+  }
+
+  // 13. Film grain: value noise on a lattice sized relative to the photo (every output size gets the same grain),
+  //     strongest in the midtones, as on a print. A render whose pixels are larger than the grain (the fit-size
+  //     preview) averages the grain over each pixel, as downsizing the full-resolution export does, so the preview
+  //     shows the grain the export will have. Colour mixes in independent grain per dye layer.
   let ga = p(I_GRAIN) / 100.0;
   if (ga > 0.0) {
     let cell = (0.0006 + p(I_GRAIN_SIZE) / 100.0 * 0.0024) * F.a.x;
-    let q = gpos / cell;
-    let n = mix(value_noise(q), value_noise(q * 2.03 + vec2<f32>(17.0, 31.0)), p(I_GRAIN_ROUGH) / 100.0 * 0.6);
+    let rough = p(I_GRAIN_ROUGH) / 100.0 * 0.6;
+    let gc = clamp(p(I_GRAIN_COLOR) / 100.0, 0.0, 1.0);
+    let ns = u32(clamp(ceil(2.5 / cell), 1.0, 4.0));
+    var g = vec3<f32>(0.0);
+    for (var j = 0u; j < ns; j = j + 1u) {
+      for (var i = 0u; i < ns; i = i + 1u) {
+        g = g + grain_at((gpos + (vec2<f32>(f32(i), f32(j)) + 0.5) / f32(ns) - 0.5) / cell, rough, gc);
+      }
+    }
     let y = dot(lum_out(), d);
-    d = d + n * ga * 0.16 * (0.25 + 3.0 * y * (1.0 - y));
+    d = d + g / f32(ns * ns) * ga * 0.16 * (0.25 + 3.0 * y * (1.0 - y));
   }
   o.disp = clamp(d, vec3<f32>(0.0), vec3<f32>(1.0));
   return o;
@@ -893,7 +1136,7 @@ fn develop_at(lx: u32, ly: u32, gpos: vec2<f32>) -> Dev {
   let px0 = src[2u * i];
   let lc = masks_local(gpos, px0);
   let amount = clamp((p(I_SHARP) + lc.t3.x) / 100.0, -0.625, 2.0);
-  var dv = develop(vec4<f32>(sharpen(px0.xyz, sx, sy, amount, clamp(lc.t3.y / 100.0, 0.0, 1.0)), px0.w), src[2u * i + 1u], gpos, lc);
+  var dv = develop(vec4<f32>(sharpen(px0.xyz, sx, sy, amount, clamp(lc.t3.y / 100.0, 0.0, 1.0)), px0.w), src[2u * i + 1u], gpos, lc, true);
   dv.wmask = lc.sel;
   return dv;
 }
@@ -907,12 +1150,111 @@ fn main_tex(@builtin(global_invocation_id) id: vec3<u32>) {
   textureStore(outTex, vec2<i32>(id.xy), vec4<f32>(finish(dv, gpos), 1.0));
 }
 
+// Live preview on an HDR display: the SDR picture brightened by the HDR exports' gain (hdrStops = the headroom shown),
+// in extended sRGB (above 1 = brighter than SDR white), so the editor shows what an HDR export holds. Overlays (clipping,
+// gamut, masks, zones) stay SDR.
+fn srgb_enc_ext(x: f32) -> f32 { let v = max(x, 0.0); return select(1.055 * pow(v, 1.0 / 2.4) - 0.055, v * 12.92, v <= 0.0031308); }
+@compute @workgroup_size(16, 16)
+fn main_tex_hdr(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= F.b.x || id.y >= F.b.y) { return; }
+  let gpos = tile_pos(id.xy);
+  let dv = develop_at(id.x, id.y, gpos);
+  let o = finish(dv, gpos);
+  let overlay = (F.c.z & (FLAG_GAMUT | FLAG_CLIP | FLAG_RANGE_MASK | FLAG_SKIN_MASK | FLAG_ZONES)) != 0u || F.f.z > 0.5 || F.f.y > 0.5;
+  let k = select(exp2(p(I_HDR_STOPS) * hdr_gain(dv.scene)), 1.0, overlay || p(I_HDR_STOPS) <= 0.0);
+  let l = dec3(o) * k;
+  textureStore(outTexHdr, vec2<i32>(id.xy), vec4<f32>(srgb_enc_ext(l.x), srgb_enc_ext(l.y), srgb_enc_ext(l.z), 1.0));
+}
+
 // Render / export tiles: float output, quantised to 8 or 16 bit by the engine.
 @compute @workgroup_size(16, 16)
 fn main_buf(@builtin(global_invocation_id) id: vec3<u32>) {
   if (id.x >= F.b.x || id.y >= F.b.y) { return; }
   let gpos = tile_pos(id.xy);
-  outBuf[id.y * F.b.x + id.x] = vec4<f32>(finish(develop_at(id.x, id.y, gpos), gpos), 1.0);
+  let dv = develop_at(id.x, id.y, gpos);
+  outBuf[id.y * F.b.x + id.x] = vec4<f32>(finish(dv, gpos), select(1.0, hdr_gain(dv.scene), (F.c.z & FLAG_HDR) != 0u));
+}
+
+// Film map, step 0 (preview): the whole base (src) area-averaged to the small copy (FP.a.zw), two vec4 per pixel at
+// FP.a.y, the same exact-area average as OpenCV's INTER_AREA, which gpu_engine.py applies to the export's base.
+@compute @workgroup_size(16, 16)
+fn film_shrink(@builtin(global_invocation_id) id: vec3<u32>) {
+  let w = FP.a.z;
+  let h = FP.a.w;
+  if (id.x >= w || id.y >= h) { return; }
+  let sw = FP.b.x;
+  let sh = FP.b.y;
+  let fx = f32(sw) / f32(w);
+  let fy = f32(sh) / f32(h);
+  let x0 = f32(id.x) * fx;
+  let y0 = f32(id.y) * fy;
+  let x1 = min(f32(id.x + 1u) * fx, f32(sw));
+  let y1 = min(f32(id.y + 1u) * fy, f32(sh));
+  var a0 = vec4<f32>(0.0);
+  var a1 = vec4<f32>(0.0);
+  var wsum = 0.0;
+  for (var y = u32(floor(y0)); f32(y) < y1 && y < sh; y = y + 1u) {
+    let wy = max(min(f32(y + 1u), y1) - max(f32(y), y0), 0.0);
+    for (var x = u32(floor(x0)); f32(x) < x1 && x < sw; x = x + 1u) {
+      let wt = wy * max(min(f32(x + 1u), x1) - max(f32(x), x0), 0.0);
+      let k = 2u * (y * sw + x);
+      a0 = a0 + wt * src[k];
+      a1 = a1 + wt * src[k + 1u];
+      wsum = wsum + wt;
+    }
+  }
+  let o = FP.a.y + 2u * (id.y * w + id.x);
+  outBuf[o] = a0 / max(wsum, 1e-6);
+  outBuf[o + 1u] = a1 / max(wsum, 1e-6);
+}
+
+// Film map, step 1: develop the small copy of the photo (bound as src, with a Frame for its size) to scene light and
+// store each pixel's glow and halation sources (film_sources) at FP.a.y. Sharpening is left out: at this size it only
+// adds noise to light that is about to be blurred.
+@compute @workgroup_size(16, 16)
+fn film_scene(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x >= F.b.x || id.y >= F.b.y) { return; }
+  let gpos = tile_pos(id.xy);
+  let i = src_index(i32(id.x + F.d.z), i32(id.y + F.d.z));
+  let px0 = src[2u * i];
+  let dv = develop(px0, src[2u * i + 1u], gpos, masks_local(gpos, px0), false);
+  outBuf[FP.a.y + id.y * F.b.x + id.x] = film_sources(dv.scene);
+}
+
+// Film map, the other steps: a separable Gaussian blur along x or y (edges extended), or a 2x2 downscale, from rows at
+// FP.a.x to rows at FP.a.y of the same buffer (gpu-preview.html filmPasses() and gpu_engine.py film_steps() list them).
+@compute @workgroup_size(16, 16)
+fn film_pass(@builtin(global_invocation_id) id: vec3<u32>) {
+  let w = FP.a.z;
+  let h = FP.a.w;
+  if (id.x >= w || id.y >= h) { return; }
+  let sw = FP.b.x;
+  let sh = FP.b.y;
+  var acc = vec4<f32>(0.0);
+  if (FP.b.z == 2u) {
+    for (var j = 0u; j < 2u; j = j + 1u) {
+      for (var i = 0u; i < 2u; i = i + 1u) {
+        acc = acc + outBuf[FP.a.x + min(id.y * 2u + j, sh - 1u) * sw + min(id.x * 2u + i, sw - 1u)];
+      }
+    }
+    acc = acc * 0.25;
+  } else {
+    // The wide glow blurs the glow map again: sqrt(1 + 8) = three times the glow's sigma in all.
+    let sigma = select(select(glow_sigma() * 2.8284271, glow_sigma(), FP.b.w == 1u), hal_sigma(), FP.b.w == 0u);
+    let r = min(i32(ceil(4.0 * sigma)), 256);  // 4 sigma: a light 100x brighter than its surround leaves no step
+    let inv = -0.5 / (sigma * sigma);
+    var wsum = 0.0;
+    for (var t = -r; t <= r; t = t + 1) {
+      let wt = exp(inv * f32(t * t));
+      var x = i32(id.x);
+      var y = i32(id.y);
+      if (FP.b.z == 0u) { x = clamp(x + t, 0, i32(sw) - 1); } else { y = clamp(y + t, 0, i32(sh) - 1); }
+      acc = acc + wt * outBuf[FP.a.x + u32(y) * sw + u32(x)];
+      wsum = wsum + wt;
+    }
+    acc = acc / wsum;
+  }
+  outBuf[FP.a.y + id.y * w + id.x] = acc;
 }
 
 // Pixel readout: scene and display values for one pixel.

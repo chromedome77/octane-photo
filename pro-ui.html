@@ -557,7 +557,9 @@ function section(def){
 function setSectionOn(s,on){
   if(!current||!s.keys.length)return;
   const e=current.edit,stash={...(e.stash||{})},d=defaults();
-  if(on){if(stash[s.id]){for(const [k,v] of Object.entries(stash[s.id]))if(s.keys.includes(k))e[k]=v;delete stash[s.id]}}
+  // Grain used to belong to Effects: an Effects section switched off before grain moved to Grain and Halation still
+  // holds the grain values, and gets them back.
+  if(on){if(stash[s.id]){for(const [k,v] of Object.entries(stash[s.id]))if(s.keys.includes(k)||(s.id==='effects'&&GRAIN_KEYS.includes(k)))e[k]=v;delete stash[s.id]}}
   else{stash[s.id]=Object.fromEntries(s.keys.map(k=>[k,clone(e[k])]));for(const k of s.keys)e[k]=clone(d[k])}
   e.stash=stash;values();controls();afterEdit(true);
 }
@@ -900,14 +902,63 @@ section({id:'transform',tab:'effects',title:'Transform',keys:['tfVertical','tfHo
 // Grain in the style of classic black & white films (amount, size, roughness; approximate, by eye).
 const FILM_STOCKS=[['none','None',0,25,50],['panf','Pan F 50',10,10,20],['acros','Acros 100',14,12,25],['tmax','T-Max 100',18,14,30],
   ['fp4','FP4 125',24,20,40],['hp5','HP5 400',34,30,55],['trix','Tri-X 400',38,32,62],['delta','Delta 3200',55,48,75]];
-section({id:'effects',tab:'effects',title:'Effects',keys:['vigAmount','vigMidpoint','vigRoundness','vigFeather','vigHighlights','grainAmount','grainSize','grainRough'],build(b,s){
+section({id:'effects',tab:'effects',title:'Effects',keys:['vigAmount','vigMidpoint','vigRoundness','vigFeather','vigHighlights'],build(b){
+  b.append(sub('Post-Crop Vignetting'),sliderRow('vigAmount','Amount'),sliderRow('vigMidpoint','Midpoint'),sliderRow('vigRoundness','Roundness'),sliderRow('vigFeather','Feather'),sliderRow('vigHighlights','Highlights'));
+}});
+// ---------------------------------------------------------------- Creative: film emulation (goal.md section 7)
+// Grain, halation and glow are rendered by develop.wgsl in the live preview and in every export alike: grain is sized
+// to the photo (the fit-size preview shows it averaged as the downsized export would), halation and glow come from a
+// film map of the whole photo, so the preview, a 100% zoom and the export glow the same.
+const GRAIN_KEYS=['grainAmount','grainSize','grainRough','grainColor'];
+section({id:'grainHalation',tab:'effects',title:'Grain and Halation',keys:[...GRAIN_KEYS,'halAmount','halSize','halThreshold','halHue'],build(b,s){
   const stock=el('select',{id:'filmStock','aria-label':'Film stock grain'},...FILM_STOCKS.map(([id,name])=>el('option',{value:id,text:name})),el('option',{value:'custom',text:'Custom',disabled:true}));
-  stock.onchange=()=>{const f=FILM_STOCKS.find(x=>x[0]===stock.value);if(!current||!f)return;[current.edit.grainAmount,current.edit.grainSize,current.edit.grainRough]=f.slice(2);values();afterEdit(true)};
-  b.append(sub('Post-Crop Vignetting'),sliderRow('vigAmount','Amount'),sliderRow('vigMidpoint','Midpoint'),sliderRow('vigRoundness','Roundness'),sliderRow('vigFeather','Feather'),sliderRow('vigHighlights','Highlights'),divider(),
-    sub('Grain'),selectRow('Film Stock',stock),sliderRow('grainAmount','Amount'),sliderRow('grainSize','Size'),sliderRow('grainRough','Roughness'));
-  s.sync=e=>{const f=FILM_STOCKS.find(x=>!x[2]?!(e.grainAmount||0):e.grainAmount===x[2]&&e.grainSize===x[3]&&e.grainRough===x[4]);stock.value=f?f[0]:'custom'};
+  stock.onchange=()=>{const f=FILM_STOCKS.find(x=>x[0]===stock.value);if(!current||!f)return;[current.edit.grainAmount,current.edit.grainSize,current.edit.grainRough]=f.slice(2);current.edit.grainColor=0;values();afterEdit(true)};
+  b.append(sub('Grain'),selectRow('Film Stock',stock),sliderRow('grainAmount','Amount'),sliderRow('grainSize','Size'),sliderRow('grainRough','Roughness'),sliderRow('grainColor','Colour'),divider(),
+    sub('Halation'),sliderRow('halAmount','Amount'),sliderRow('halSize','Size'),sliderRow('halThreshold','Threshold'),sliderRow('halHue','Hue'),
+    note('Grain follows the print: strongest in the midtones, sized to the photo so every export size gets the same grain. Halation is light from bright highlights that reflects off the film base into the red layer: a warm glow hugging bright edges, from highlights above the threshold.'));
+  s.sync=e=>{const f=FILM_STOCKS.find(x=>!x[2]?!(e.grainAmount||0):e.grainAmount===x[2]&&e.grainSize===x[3]&&e.grainRough===x[4]&&!(e.grainColor||0));stock.value=f?f[0]:'custom'};
   s.controls=blocked=>{stock.disabled=blocked};
-  document.addEventListener('input',e=>{if(current&&['grainAmount','grainSize','grainRough'].includes(e.target.id))s.sync(current.edit)});
+  document.addEventListener('input',e=>{if(current&&GRAIN_KEYS.includes(e.target.id))s.sync(current.edit)});
+}});
+section({id:'glow',tab:'effects',title:'Glow',keys:['glowAmount','glowSize','glowThreshold','glowWarmth'],build(b){
+  b.append(sliderRow('glowAmount','Amount'),sliderRow('glowSize','Size'),sliderRow('glowThreshold','Threshold'),sliderRow('glowWarmth','Warmth'),
+    note('A diffusion-filter glow: light above the threshold spreads around itself (a tight core and a wide halo), added to the scene light before tone mapping, so highlights bloom the way they do through a mist filter.'));
+}});
+section({id:'lutMood',tab:'effects',title:'LUT and Mood',keys:['lut','lutSpace','lutAmount','filmResponse'],build(b,s){
+  const pick=el('select',{id:'lutPick','aria-label':'LUT'}),space=el('select',{id:'lutSpacePick','aria-label':'LUT input'},
+    el('option',{value:'display',text:'Display (sRGB / Rec.709)'}),el('option',{value:'slog3',text:'Sony S-Log3 / S-Gamut3.Cine'}));
+  const file=el('input',{type:'file',accept:'.cube',hidden:true});
+  const imp=el('button',{type:'button',text:'Import .cube…'}),del=el('button',{type:'button',text:'Remove LUT'});
+  let luts=[],blockedNow=false;
+  const fill=()=>{
+    const v=current?.edit?.lut||'';
+    pick.replaceChildren(el('option',{value:'',text:'None'}),...luts.map(l=>el('option',{value:l.id,text:l.name+' · '+l.size+'³'})));
+    if(v&&!luts.some(l=>l.id===v))pick.append(el('option',{value:v,text:'Missing LUT (removed)',disabled:true}));
+    pick.value=v;del.disabled=blockedNow||!luts.some(l=>l.id===v);
+  };
+  const load=async()=>{try{luts=await(await api('/api/luts')).json()}catch(e){luts=[]}fill()};
+  pick.onchange=()=>{if(!current)return;const l=luts.find(x=>x.id===pick.value);current.edit.lut=pick.value;if(l)current.edit.lutSpace=l.space;s.sync(current.edit);afterEdit(true)};
+  space.onchange=()=>{if(!current)return;current.edit.lutSpace=space.value;afterEdit(true)};
+  imp.onclick=()=>file.click();
+  file.onchange=async()=>{
+    const f=file.files[0];file.value='';if(!f)return;
+    try{
+      const l=await(await api('/api/luts?name='+encodeURIComponent(f.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f})).json();
+      await load();if(current){current.edit.lut=l.id;current.edit.lutSpace=l.space;s.sync(current.edit);afterEdit(true)}
+      status('LUT imported: '+l.name+(l.space==='slog3'?' (S-Log3 input)':''));
+    }catch(e){status('LUT not imported: '+e.message)}
+  };
+  del.onclick=async()=>{
+    const l=luts.find(x=>x.id===pick.value);if(!l)return;
+    if(!await nativeConfirm('Remove the LUT "'+l.name+'" from Octane? Photos that use it show without it until it is imported again.',{title:'LUT and Mood',danger:true}))return;
+    try{await api('/api/luts/'+l.id,{method:'DELETE'});G.forgetLut(l.id);if(current&&current.edit.lut===l.id){current.edit.lut='';afterEdit(true)}await load()}catch(e){status(e.message)}
+  };
+  b.append(selectRow('LUT',pick),el('div',{class:'btn-row'},imp,del),file,selectRow('Input',space),sliderRow('lutAmount','Intensity'),divider(),
+    sub('Tone Response'),sliderRow('filmResponse','Negative Film'),
+    note('Display LUTs (most creative looks) apply to the finished picture. S-Log3 LUTs, made for Sony footage, take the scene light in S-Gamut3.Cine / S-Log3 in place of AgX. Negative Film swaps AgX for a colour negative printed on film: a longer highlight shoulder, a softer toe and a slight warm-highlight / cool-shadow crossover.'));
+  s.sync=e=>{if(!e.lut||luts.some(l=>l.id===e.lut))fill();else load();space.value=e.lutSpace==='slog3'?'slog3':'display'};
+  s.controls=blocked=>{blockedNow=blocked;pick.disabled=space.disabled=imp.disabled=blocked;fill()};
+  load();
 }});
 section({id:'calibration',tab:'effects',title:'Calibration',keys:['calShadowTint','calRedHue','calRedSat','calGreenHue','calGreenSat','calBlueHue','calBlueSat','hue'],build(b){
   b.append(sliderRow('calShadowTint','Shadows Tint'),divider(),sub('Red Primary'),sliderRow('calRedHue','Hue'),sliderRow('calRedSat','Saturation'),sub('Green Primary'),sliderRow('calGreenHue','Hue'),sliderRow('calGreenSat','Saturation'),
@@ -1266,7 +1317,7 @@ const SEC_WORDS={decode:'white balance wb highlights reconstruction',profile:'co
   mixer:'hsl hue saturation luminance colour color',pointColor:'selective colour color point',grading:'colour color wheels split toning lift gamma gain',
   skin:'portrait skin tones',bw:'monochrome grayscale greyscale black white filter infrared',toning:'toner sepia selenium gold platinum palladium cyanotype split tone monochrome',
   zones:'zone system ansel adams grey gray tones exposure',transform:'perspective keystone upright geometry',
-  effects:'vignette grain dehaze texture clarity',calibration:'primaries colour color calibration',frame:'border mat',
+  effects:'vignette',grainHalation:'grain film stock halation cinestill emulation',glow:'glow bloom diffusion mist orton',lutMood:'lut cube look mood film negative print emulation',calibration:'primaries colour color calibration',frame:'border mat',
   ai:'denoise enlarge upscale super resolution remove heal',metadata:'exif iptc keywords rating',history:'undo snapshots',
   performance:'gpu speed timing',outputcheck:'gamut soft proof clipping'};
 const searchInput=el('input',{type:'search',placeholder:'Search sections',autocomplete:'off',spellcheck:'false','aria-label':'Search Inspector sections (Ctrl+F)',title:'Search sections (Ctrl+F)'});
@@ -1409,9 +1460,10 @@ document.addEventListener('keydown',e=>{
   if(run){e.preventDefault();run()}
 });
 
-// Export colour space: only the engine-rendered formats (16-bit PNG, compact HEIF) can be Display P3.
+// Export colour space: only the engine-rendered formats (16-bit PNG, compact HEIF, the Ultra HDR JPEG's SDR base) can
+// be Display P3. HDR AVIF and JPEG XL are always BT.2020 PQ.
 $('exportSpace').value=store.get('exportSpace','srgb');
-const syncSpace=()=>{const engine=['png','compactHEIF'].includes($('exportFormat').value);$('exportSpace').disabled=!engine;if(!engine)$('exportSpace').value='srgb';else $('exportSpace').value=store.get('exportSpace','srgb');$('exportSpaceNote').hidden=$('exportSpace').value!=='p3'};
+const syncSpace=()=>{const engine=['png','compactHEIF','ultraHdr'].includes($('exportFormat').value);$('exportSpace').disabled=!engine;if(!engine)$('exportSpace').value='srgb';else $('exportSpace').value=store.get('exportSpace','srgb');$('exportSpaceNote').hidden=$('exportSpace').value!=='p3'};
 $('exportSpace').addEventListener('change',()=>{store.set('exportSpace',$('exportSpace').value);syncSpace()});
 $('exportFormat').addEventListener('change',syncSpace);syncSpace();
 

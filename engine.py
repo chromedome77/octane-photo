@@ -26,6 +26,7 @@ import rawpy
 from PIL import Image, ImageOps
 
 import camera_profiles as profiles
+import film
 import heal
 import local_edits
 from gpu_engine import GPU, GpuError, needs_detail
@@ -1730,19 +1731,25 @@ class Engine:
         if not out:
             raise EngineError('Missing output path')
         out = Path(out)
-        sixteen = limit == 0 and action not in ('compactHEIF', 'jpeg', 'jpegFine')
+        sixteen = limit == 0 and action not in ('compactHEIF', 'jpeg', 'jpegFine', 'hdr')
         space = req.get('space', 'srgb')
         if space not in ('srgb', 'p3'):
             raise EngineError('Unknown output colour space')
+        # HDR exports (hdr.py): {'kind': 'ultrahdr' | 'avif' | 'jxl', 'stops': headroom}; the develop pass also gives
+        # each pixel's HDR gain.
+        hdr = req.get('hdr') if action == 'hdr' else None
         aux, air = detail_layers(img) if needs_detail(recipe) else (None, None)
         try:
             disp = GPU.develop(img, {**recipe, 'outputSpace': 1 if space == 'p3' else 0}, result.get('format'),
                                dither=not sixteen, aux=aux, airlight=air, scale=self.base_scale(img, result, r),
                                geometry=result.get('geometry'),
-                               rasters=local_edits.load_rasters(path.parent, recipe.get('masks')))
+                               rasters=local_edits.load_rasters(path.parent, recipe.get('masks')),
+                               lut=film.lut_for(recipe), hdr_stops=float(hdr['stops']) if hdr else 0.0)
         except GpuError as e:
             raise EngineError(str(e))
         del img
+        if hdr:
+            return self._write_hdr(out, disp, req, hdr, space, result, start)
         if req.get('frame'):
             disp = add_frame(disp, req['frame'])  # the photo's decorative frame (export option)
         if action == 'jpegCapped' and limit > 0 and max(disp.shape[:2]) > limit:
@@ -1803,6 +1810,28 @@ class Engine:
         result['outputHeight'] = int(disp.shape[0])
         result['cacheHit'] = hit
         result['renderMS'] = int((time.time() - start) * 1000)
+        return result
+
+    @staticmethod
+    def _write_hdr(out, developed, req, hdr, space, result, start):
+        """HDR export (hdr.py) of a develop pass that returned (SDR, gain). A decorative frame is SDR only (gain 0)."""
+        import time
+        import hdr as hdr_export
+        disp, gain = developed
+        if req.get('frame'):
+            disp = add_frame(disp, req['frame'])
+            framed = np.zeros(disp.shape[:2], np.float32)
+            e = (disp.shape[1] - gain.shape[1]) // 2
+            framed[e:e + gain.shape[0], e:e + gain.shape[1]] = gain
+            gain = framed
+        if hdr['kind'] == 'ultrahdr':
+            disp = np.clip(fine_grain(disp), 0, 1)  # the 8-bit SDR base gets the Fine JPEG's anti-banding grain
+        try:
+            result.update(hdr_export.write(out, disp, gain, hdr['kind'], hdr['stops'], space))
+        except hdr_export.HdrError as e:
+            raise EngineError(str(e))
+        result.update(colorSpace=space, outputWidth=int(disp.shape[1]), outputHeight=int(disp.shape[0]),
+                      renderMS=int((time.time() - start) * 1000))
         return result
 
     @staticmethod

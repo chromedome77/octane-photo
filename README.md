@@ -24,7 +24,7 @@ used in two places, so what you see while editing is what you export.
 | Stage | Where | What |
 |---|---|---|
 | Base | `engine.py` (CPU, cached in RAM) | LibRaw decode in white-balanced camera space (highlight mode *Ignore*, no clipping) → hue-preserving highlight reconstruction → **camera profile** (`camera_profiles.py`, see below) to **linear Rec.2020, 32-bit float, scene-referred** → baseline exposure → colour noise reduction and luminance NR detail/contrast → **healing spots** (`heal.py`, see *Masks and healing*) → chromatic aberration → lens vignetting → lens distortion → Transform (perspective, aspect, scale, offset; constrained to the frame) → rotate → crop → scale → **detail layers** (fine / medium / large log-luminance detail from edge-aware filters, dark-channel haze transmission and airlight) |
-| Develop | `develop.wgsl` on the RTX 5080 | **masks** rasterised per pixel → sharpening (+ masks' sharpness and noise) → dehaze → calibration → white balance (CAT16) and exposure → texture / clarity / midtone detail → B&W mixer → tone zones → perceptual contrast → Oklab colour stage (colour mixer, point colour, skin, defringe, saturation / vibrance, grading, masks' colour) → post-crop vignette → AgX view transform → lift / gamma / gain, contrast / pivot, colour boost → parametric curve → point curves → grain. Masks' sliders join the global ones at each stage |
+| Develop | `develop.wgsl` on the RTX 5080 | **masks** rasterised per pixel → sharpening (+ masks' sharpness and noise) → dehaze → calibration → white balance (CAT16) and exposure → texture / clarity / midtone detail → B&W mixer → tone zones → perceptual contrast → Oklab colour stage (colour mixer, point colour, skin, defringe, saturation / vibrance, grading, masks' colour) → post-crop vignette → **halation and glow** (from the film map, see *Film emulation*) → AgX view transform (blended with the **negative film response**, or an **S-Log3 LUT** in its place) → lift / gamma / gain, contrast / pivot, colour boost → parametric curve → point curves → **display LUT** → grain. Masks' sliders join the global ones at each stage |
 
 The GPU stage runs through WebGPU and wgpu (D3D12 / Vulkan compute on the RTX 5080), not CUDA: those are the APIs
 the goal names for rendering, and the same shader then serves preview and export. The base stage (LibRaw decode,
@@ -440,6 +440,8 @@ levels). The live preview stays sRGB; the JPEG and filmstrip exports are sRGB.
 - **JPEG · Fine (B&W):** one grey channel at quality 90: about 14% smaller than the same picture in RGB and free of faint colour tints in neutral tones. An untoned black & white photo gives its own grey; a colour photo is converted from luminance; a toned photo would lose its toning, so the dialog warns and suggests Fine (colour).
 - **JPEG · 3000 px · up to 4 MB:** 3000 px on the long edge (frame included) at the highest quality up to 92 that fits in 4 MB, found by bisection.
 - **Compact HEIF · up to 3 MB** (sRGB or Display P3).
+- **Ultra HDR JPEG · gain map**, **HDR AVIF · PQ, 10-bit** and **HDR JPEG XL · PQ, 16-bit**, with an **HDR headroom**
+  of 2, 3 (default) or 4 stops: see *HDR export* below.
 
 Opening Export picks Fine (B&W) for an untoned black & white photo and Fine (colour) otherwise. All JPEGs are 8-bit, so smooth gradients (skies, studio backdrops, fog) could band; the engine adds faint grain (0.8 of an 8-bit level, ~0.7 px) only where the picture is smooth. Measured on a gradient: a plain 8-bit JPEG leaves a 0.3-level staircase (the output dither does not survive JPEG compression); with the grain it drops to 0.03, below visibility. The 16-bit PNG export was removed from the menu.
 
@@ -451,6 +453,132 @@ How the tagging works (`display_color.py`):
 - PNG gets an `iCCP` chunk and JPEG an `APP2 ICC_PROFILE` segment.
 - HEIC is tagged by setting the primaries of the encoder's `nclx` colour box (12 = Display P3). That changes one byte
   and needs no re-encode.
+
+## Film emulation (Effects tab)
+
+goal.md section 7's Creative tools. They sit in the Effects tab (the Creative category) and are rendered by
+`develop.wgsl`, so the live preview, a 100% zoom and every export show the same thing.
+
+- **Grain and Halation**
+  - *Grain:* Film Stock presets, Amount, Size, Roughness and **Colour** (independent grain per dye layer). Grain is
+    strongest in the midtones, as on a print. Its lattice is sized to the photo, so every export size, full or
+    3000 px, gets the same grain. When a preview pixel is bigger than a grain (the fit-size preview), the shader averages
+    up to 4 × 4 grain samples per pixel, as downsizing the full-resolution export would. The fit preview then shows the
+    grain the export will have, not aliased noise.
+  - *Halation:* Amount, Size (0.08–0.8% of the long edge), Threshold (+0.5 to +4.5 EV above mid grey) and Hue. Light
+    above the threshold, mostly its red share, spreads into a red-orange glow around bright edges, as light reflected
+    off the film base exposes the red layer.
+- **Glow:** Amount, Size (0.4–4% of the long edge), Threshold (−1 to +4 EV) and Warmth. It works like a diffusion
+  filter: light above the threshold blooms around itself, as a tight core plus a halo three times wider.
+- **LUT and Mood**
+  - **Import .cube…** adds a 3D LUT (or a 1D LUT, turned into 33³) to the library's LUT store, `<library>\luts`.
+    Pick it, set the **Intensity**, or **Remove** it. A photo whose LUT was removed renders without it.
+  - **Input:** *Display (sRGB / Rec.709)* LUTs, the usual creative looks, apply to the finished picture after the
+    curves. A Display P3 export goes through sRGB for the lookup. *Sony S-Log3 / S-Gamut3.Cine* LUTs, film emulations
+    built for Sony footage, take the scene light (Rec.2020 → S-Gamut3.Cine → S-Log3) in place of the AgX view
+    transform. A LUT whose name or title says S-Log3 / S-Gamut3 starts on that input.
+  - Lookups are tetrahedral, in 32-bit float, from a storage buffer, so both runners give identical results.
+  - **Negative Film** (Tone Response) blends AgX into a colour negative printed on positive stock, per channel in
+    AgX's inset space. The negative has gamma 0.6 and a toe 4.6 stops under mid grey; the print is an S-curve with a
+    3.0 density range.
+    - Mid grey stays where AgX puts it (0.2145).
+    - Contrast at mid grey is 1.12, against AgX's 1.04.
+    - The highlight shoulder is longer: +5 EV reaches 0.93 instead of clipping.
+    - Blacks sit on the print's Dmax (0.3%).
+    - Slightly different layer gammas give warmer highlights and cooler shadows.
+
+**How halation and glow match between preview and export.** Spatial effects can't run per pixel or per export tile,
+because a 2048 px tile can't see a glow that reaches across the frame.
+
+1. Both runners build a **film map** first.
+   - The preview area-averages its whole base on the GPU (`film_shrink`).
+   - The export area-averages the full-resolution base with OpenCV's `INTER_AREA`, the same exact-area average.
+   - Either way the small copy is 768 px on the long edge.
+2. `film_scene` develops that copy to scene light and extracts the halation and glow sources.
+3. Seven `film_pass` steps blur them: separable Gaussians cut at 4σ, plus a 2 × 2 downscale for the glow maps.
+4. Every render samples the map at its normalised position with a cubic B-spline and adds the light before the view
+   transform.
+   - The map is a fixed size in photo-relative units, so the preview, a zoomed region and the export tiles read the
+     same map.
+   - The preview rebuilds it every frame: about 0.2 ms.
+
+**Measured** on `DSC04086.ARW` (scratch library, 6000 × 4000): the live WebGPU preview (headless Edge, 1200 × 800
+base) was compared with the full-resolution 16-bit export area-averaged to 1200 × 800.
+
+| Case | Mean difference, 8-bit levels | Effect correlation, preview vs export |
+|---|---|---|
+| Baseline (no film tools) | 0.99 | — |
+| Grain, size 25 | 1.00 | 0.991 |
+| Fine colour grain | 1.01 | 0.969 |
+| Halation | 0.99 | 0.997 |
+| Glow | 0.98 | 0.998 |
+| Display LUT | 0.94 | 0.993 |
+| S-Log3 LUT | 0.95 | 0.998 |
+| Negative Film | 0.86 | 0.997 |
+| All together | 0.90 | 0.996 |
+
+- No case adds to the baseline difference. The effect correlation compares each tool's change against the baseline,
+  in the preview and in the export.
+- At 100% zoom the detail region matches the export's pixels to 0.25 levels, with grain and film-light correlations
+  of 0.988 and 0.993.
+- A preview frame takes 1.3 ms plain and 1.5 ms with every film tool on.
+
+## HDR export
+
+The three HDR formats in the Export dialog render the scene-referred photo once. The develop pass returns the SDR
+picture (AgX and every edit, as in the Fine JPEG) and each pixel's **HDR gain** (`hdr_gain()` in `develop.wgsl`):
+
+- The gain depends only on the scene light: none up to 1 EV above mid grey, then a smooth rise to the full headroom
+  for light at the white point plus the headroom.
+- The **HDR rendition** is SDR × 2^(headroom × gain) in linear light. Mid tones and the look are the SDR picture's;
+  highlights that AgX's shoulder compressed get their brightness back.
+- On DSC04086 at +0.7 EV and 3 stops, 2.3% of the frame is boosted, peaking at 5.4 × SDR white.
+
+`hdr.py` writes the files:
+
+- **Ultra HDR JPEG** (`-hdr.jpg`, sRGB or Display P3 base):
+  - The SDR base is quality 92, 4:4:4, with its ICC profile and the Fine JPEG's anti-banding grain. Every viewer
+    shows it.
+  - The **gain map** is a full-resolution grayscale JPEG (quality 90), appended as a second image (CIPA
+    Multi-Picture Format, `MPF` APP2). Full resolution keeps halos off bright edges.
+  - The gain map is described twice. The Adobe / Google XMP (`hdrgm`, with the Ultra HDR v1 `Container:Directory`)
+    sets min 0, max = headroom, gamma 1, offsets 0, HDR capacity 0 to headroom. ISO 21496-1 APP2 metadata says the
+    same: version only in the primary, the full metadata in the gain map.
+  - HDR displays apply as much of the gain as they have headroom for.
+- **HDR AVIF** (`-hdr.avif`): the HDR rendition itself.
+  - BT.2020 primaries, SMPTE ST 2084 (PQ), SDR white at 203 nits (ITU-R BT.2408).
+  - 10-bit 4:2:0 AV1 Main profile, still picture, libaom crf 18. That is what Windows' AV1 Video Extension and
+    Chrome decode.
+- **HDR JPEG XL** (`-hdr.jxl`): the HDR rendition as 16-bit BT.2020 PQ (libjxl, distance 0.8, effort 7).
+- The AVIF and JPEG XL are developed in Display P3 on the way, so P3 colours survive into BT.2020. Their encoder is
+  **ffmpeg** (libaom-av1, libjxl), found on PATH or at `OCTANE_FFMPEG`. The WinGet ffmpeg on this machine has both;
+  no Python package was added.
+- A decorative frame is SDR only (gain 0).
+
+Verified (2026-10-19) on DSC04086.
+
+- **Ultra HDR JPEG**
+  - Pillow reads the MPF index as two images at the right offsets. Pillow itself opens Ultra HDR files as plain
+    JPEG, on purpose.
+  - Chromium (Edge 155) decodes the gain map from the XMP alone, from the ISO 21496-1 metadata alone, and from both.
+    Drawn into a float16 canvas with 3 stops of headroom (`globalHDRHeadroom`, an experimental flag), it reproduces
+    the intended HDR rendition: peak 5.148 vs 5.150 × SDR white, mean difference 0.0004 in linear light. At lower
+    headrooms it scales the gain by the spec's weighting.
+- **AVIF and JPEG XL**
+  - `ffprobe` reports BT.2020 / PQ / full range: `yuv420p10le` for the AVIF, `rgb48le` for the JPEG XL.
+  - Decoded back, both match the gain-map rendition within 1–2% (about 1,100–1,230 nits peak).
+  - Windows' imaging codecs open the AVIF and the Ultra HDR JPEG. JPEG XL needs Microsoft's free *JPEG XL Image
+    Extension* (Store), which isn't installed here.
+- This PC's LG UltraGear runs in SDR: Windows HDR is off (8 bpc, sRGB, 456 nits). The HDR rendition was checked
+  numerically, not by eye.
+- **To see it:** turn on *Settings → System → Display → Use HDR*, then open the Ultra HDR JPEG in Chrome or Windows
+  Photos. The highlights brighten; with HDR off you see the SDR base.
+
+**HDR preview.** When the display reports HDR (`(dynamic-range: high)`), the editor's preview canvas becomes
+`rgba16float` with extended tone mapping. `main_tex_hdr` shows highlights up to 2 stops above SDR white with the
+export's gain, and overlays (clipping, gamut, masks, zones) stay SDR. On an SDR display nothing changes. It was tested
+in headless Edge with a forced HDR display profile: highlights reach 3.6 × SDR white, on about the same share of the
+frame as the export.
 
 ## Output Check and AI suggestions
 
@@ -611,7 +739,8 @@ shell · `profile-ui.html` Camera Profile tool, chart grid and Output Check · `
 tagging and output check · `advisor.py` optional AI suggestions (local Ollama or Codex) · `presets.py` user presets ·
 `mono.py` grayscale export for black & white photos · `mask-ui.html` Masks tab (masks, brush, ranges, AI masks,
 healing) and its tools on the viewer · `local_edits.py` mask and spot schema, GPU packing, AI mask rasters and
-reframing · `heal.py` heal and clone ·
+reframing · `heal.py` heal and clone · `film.py` .cube LUT parser and LUT store · `hdr.py` Ultra HDR JPEG writer
+and HDR AVIF / JPEG XL encoding ·
 `tools\check_local_edits.py` checks for both · `ai-ui.html`, `app-ui.html` panels · `tools\icloud-uploader\` the
 separate iCloud Photos upload tool · `tools\instagram-carousel\` the separate Instagram carousel tool.
 

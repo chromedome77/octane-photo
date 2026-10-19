@@ -9,7 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 from camera_import import mounted_sources, photos_in, inside, sha256_file, copy_original
-import engine, ai, camera_profiles, local_edits
+import engine, ai, camera_profiles, local_edits, film, gpu_engine
+import hdr as hdr_export
 # Bundled read-only resources (Octane.html, assets) live in PyInstaller's extraction dir when frozen.
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 DEFAULT_LIBRARY = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'Octane' / 'Library'
@@ -30,13 +31,16 @@ NUMERIC=[('exposure',-3,3,0),('contrast',-50,70,0),('saturation',-100,100,0),('t
     ('caRed',-100,100,0),('caBlue',-100,100,0),('fringePurple',0,20,0),('fringeGreen',0,20,0),('lensVignette',-100,100,0),('lensVigMid',0,100,50),
     ('tfVertical',-100,100,0),('tfHorizontal',-100,100,0),('tfAspect',-100,100,0),('tfScale',50,150,100),('tfOffsetX',-100,100,0),('tfOffsetY',-100,100,0),
     ('vigAmount',-100,100,0),('vigMidpoint',0,100,50),('vigRoundness',-100,100,0),('vigFeather',0,100,50),('vigHighlights',0,100,0),
-    ('grainAmount',0,100,0),('grainSize',0,100,25),('grainRough',0,100,50),
+    ('grainAmount',0,100,0),('grainSize',0,100,25),('grainRough',0,100,50),('grainColor',0,100,0),
+    # Film emulation (Creative): halation, glow, LUT intensity, negative film response
+    ('halAmount',0,100,0),('halSize',0,100,30),('halThreshold',0,100,50),('halHue',0,360,10),
+    ('glowAmount',0,100,0),('glowSize',0,100,40),('glowThreshold',0,100,50),('glowWarmth',-100,100,0),('lutAmount',0,100,100),('filmResponse',0,100,0),
     ('calShadowTint',-100,100,0),('calRedHue',-100,100,0),('calRedSat',-100,100,0),('calGreenHue',-100,100,0),('calGreenSat',-100,100,0),('calBlueHue',-100,100,0),('calBlueSat',-100,100,0),
     ('pcHighlights',-100,100,0),('pcLights',-100,100,0),('pcDarks',-100,100,0),('pcShadows',-100,100,0),('pcSplit1',10,40,25),('pcSplit2',35,65,50),('pcSplit3',60,90,75),
     # DaVinci Resolve-style primaries
     ('lift',-0.5,0.5,0),('gamma',-0.5,0.5,0),('gain',0,2,1),('rContrast',0,2,1),('rPivot',0,1,0.435),('midDetail',-100,100,0),('colorBoost',-100,100,0)]
 DEFAULT = dict({k:d for k,_,_,d in NUMERIC},crop=None,noiseMode='manual',lensCorrection=True,bwMix=[],frame={'style':'none','size':5},
-    view='auto',colorBands=[],cameraProfile='auto',stash={},masks=[],spots=[],**{k:list(IDENTITY_CURVE) for k in CURVES})
+    view='auto',colorBands=[],cameraProfile='auto',lut='',lutSpace='display',stash={},masks=[],spots=[],**{k:list(IDENTITY_CURVE) for k in CURVES})
 # Presets carry looks, not this photo's masks and healing spots (local_edits.LOCAL_KEYS).
 PRESET_KEYS=[k for k in DEFAULT if k not in local_edits.LOCAL_KEYS]
 # Lightroom's RAW defaults: capture sharpening (Amount 40, Radius 1.0, Detail 25) and colour noise reduction 25
@@ -85,6 +89,12 @@ def validate_recipe(value):
     noise_mode=value.get('noiseMode','manual')
     if noise_mode not in ('manual','auto'):raise ValueError('Invalid noise reduction mode')
     out['noiseMode']=noise_mode
+    lut=value.get('lut','')  # LUT and mood: a LUT in the library's LUT store (film.py), or none
+    if not isinstance(lut,str) or not (lut=='' or re.fullmatch(r'[0-9a-f]{16}',lut)):raise ValueError('Invalid LUT')
+    out['lut']=lut
+    lut_space=value.get('lutSpace','display')
+    if lut_space not in film.SPACES:raise ValueError('Invalid LUT input')
+    out['lutSpace']=lut_space
     for key in CURVES:
         points=value.get(key,IDENTITY_CURVE)
         if not isinstance(points,list) or any(isinstance(v,bool) or not isinstance(v,(int,float)) or not math.isfinite(v) or not 0<=v<=1 for v in points):raise ValueError('Invalid curve')
@@ -220,9 +230,9 @@ def make_version(p,meta,edit,label='crop'):
 INTERACTIVE_WORKER=RawWorker(2048)
 BACKGROUND_WORKER=RawWorker(512)
 
-def render(original,recipe,output,limit,action='render',background=False,space='srgb',gray=False,frame=None,fine=None):
+def render(original,recipe,output,limit,action='render',background=False,space='srgb',gray=False,frame=None,fine=None,hdr=None):
     worker=BACKGROUND_WORKER if background else INTERACTIVE_WORKER
-    return worker.request(dict(input=str(original),output=str(output),recipe=recipe,limit=limit,action=action,space=space,gray=gray,frame=frame,fine=fine))
+    return worker.request(dict(input=str(original),output=str(output),recipe=recipe,limit=limit,action=action,space=space,gray=gray,frame=frame,fine=fine,hdr=hdr))
 
 class Handler(BaseHTTPRequestHandler):
     server_version='OctaneLocal/2'
@@ -238,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError,ConnectionResetError):pass
     def send_file(self,path,filename):
         self.send_response(200)
-        self.send_header('Content-Type',{'.heic':'image/heic','.jpg':'image/jpeg'}.get(path.suffix,'image/png'))
+        self.send_header('Content-Type',{'.heic':'image/heic','.jpg':'image/jpeg','.avif':'image/avif','.jxl':'image/jxl'}.get(path.suffix,'image/png'))
         self.send_header('Content-Length',str(path.stat().st_size))
         self.send_header('Content-Disposition',f'attachment; filename="{filename}"')
         self.send_header('Cache-Control','no-store')
@@ -300,6 +310,13 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/api/camera/sources':return self.send(self.camera_sources())
             if path=='/api/camera/files':return self.send(self.camera_files(parse_qs(parsed.query).get('source',[''])[0]))
             if path.startswith('/api/profiles'):return self.profiles_get(parsed)
+            if path=='/api/luts':return self.send(film.STORE.all())
+            m=re.fullmatch('/api/luts/([0-9a-f]{16})',path)
+            if m:
+                # A LUT for the GPU preview: the lutData rows of develop.wgsl (float32).
+                lut=film.STORE.read(m[1])
+                if lut is None:return self.send({'error':'LUT not found'},404)
+                return self.send(gpu_engine.pack_lut(lut).tobytes(),kind='application/octet-stream')
             if path=='/api/presets':return self.presets_get()
             if path=='/api/assets':
                 with LOCK: records=[json.loads(p.read_text()) for p in LIB.glob('*/meta.json')]
@@ -332,6 +349,7 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path=='/api/ui/message':return self.ui_message()
             if parsed.path.startswith('/api/ai/'):return self.ai_post(parsed)
             if parsed.path.startswith('/api/profiles/'):return self.profiles_post(parsed)
+            if parsed.path=='/api/luts':return self.import_lut(parsed)
             if parsed.path.startswith('/api/output/'):return self.output_post(parsed)
             if parsed.path.startswith('/api/presets/'):return self.presets_post(parsed)
             if parsed.path=='/api/camera/destination':return self.choose_camera_destination()
@@ -365,31 +383,39 @@ class Handler(BaseHTTPRequestHandler):
                 req=self.read_json();p=asset_path(req['id']);recipe=validate_recipe(req.get('edit',{}))
                 meta=json.loads((p/'meta.json').read_text())
                 format=req.get('format','png')
-                if format not in ('png','compactHEIF','jpeg','webJpeg','fineColor','fineGray'):raise ValueError('Invalid export format')
+                if format not in ('png','compactHEIF','jpeg','webJpeg','fineColor','fineGray','ultraHdr','hdrAvif','hdrJxl'):raise ValueError('Invalid export format')
                 space=req.get('space','srgb')
                 if space not in ('srgb','p3'):raise ValueError('Invalid export colour space')
                 if format in ('jpeg','webJpeg','fineColor','fineGray'):space='srgb'  # the JPEG exports are plain sRGB
                 gray=req.get('gray') is True and format=='png'  # untoned B&W -> one-channel grayscale PNG (mono.py)
+                # HDR (hdr.py): Ultra HDR JPEG (SDR base in the chosen space + gain map), or the HDR rendition in BT.2020 PQ
+                # as AVIF / JPEG XL (developed in Display P3 on the way, so P3 colours survive). headroom: stops above SDR white.
+                hdr=None
+                if format in ('ultraHdr','hdrAvif','hdrJxl'):
+                    headroom=req.get('headroom',3)
+                    if isinstance(headroom,bool) or headroom not in hdr_export.STOPS:raise ValueError('Invalid HDR headroom')
+                    hdr={'kind':{'ultraHdr':'ultrahdr','hdrAvif':'avif','hdrJxl':'jxl'}[format],'stops':float(headroom)}
+                    if format!='ultraHdr':space='p3'
                 # Every single-photo format can carry the photo's own decorative frame (Frame section) or none.
                 frame=recipe.get('frame') if req.get('frame') is True and (recipe.get('frame') or {}).get('style') in ('white','paper','instant') else None
-                extension={'compactHEIF':'heic','jpeg':'jpg','webJpeg':'jpg','fineColor':'jpg','fineGray':'jpg'}.get(format,'png')
+                extension={'compactHEIF':'heic','jpeg':'jpg','webJpeg':'jpg','fineColor':'jpg','fineGray':'jpg','ultraHdr':'jpg','hdrAvif':'avif','hdrJxl':'jxl'}.get(format,'png')
                 # webJpeg: 3000 px on the long edge (frame included), the highest JPEG quality that fits in 4 MB.
                 # fineColor / fineGray: full-resolution JPEG at the perceptual sweet spot (colour q92 4:4:4, B&W one grey channel q90).
-                size,action={'webJpeg':(3000,'jpegCapped'),'fineColor':(0,'jpegFine'),'fineGray':(0,'jpegFine')}.get(format,(0,{'compactHEIF':'compactHEIF','jpeg':'jpeg'}.get(format,'render')))
+                size,action={'webJpeg':(3000,'jpegCapped'),'fineColor':(0,'jpegFine'),'fineGray':(0,'jpegFine')}.get(format,(0,{'compactHEIF':'compactHEIF','jpeg':'jpeg'}.get(format,'hdr' if hdr else 'render')))
                 filename=req.get('filename','Turbo-photo.'+extension)
                 if not isinstance(filename,str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,150}\.'+extension,filename):
                     raise ValueError('Invalid export filename')
                 folder=Path(tempfile.mkdtemp(prefix='octane-export-'))
                 try:
                     output=folder/('photo.'+extension)
-                    result=render(p/meta['original'],recipe,output,size,action=action,background=True,space=space,gray=gray,frame=frame,fine={'fineGray':'gray','fineColor':'color'}.get(format))
+                    result=render(p/meta['original'],recipe,output,size,action=action,background=True,space=space,gray=gray,frame=frame,fine={'fineGray':'gray','fineColor':'color'}.get(format),hdr=hdr)
                     ticket=secrets.token_urlsafe(32)
                     with LOCK:
                         expired=[key for key,item in EXPORTS.items() if item[2]<time.time()]
                         for key in expired:
                             shutil.rmtree(EXPORTS.pop(key)[1],ignore_errors=True)
                         EXPORTS[ticket]=(output,folder,time.time()+300,filename)
-                    return self.send({'url':'/api/export/'+ticket,'bytes':output.stat().st_size,'grayscale':bool(result.get('grayscale')),'quality':result.get('jpegQuality'),'width':result.get('outputWidth'),'height':result.get('outputHeight'),'toningDropped':bool(result.get('toningDropped'))})
+                    return self.send({'url':'/api/export/'+ticket,'bytes':output.stat().st_size,'grayscale':bool(result.get('grayscale')),'quality':result.get('jpegQuality'),'width':result.get('outputWidth'),'height':result.get('outputHeight'),'toningDropped':bool(result.get('toningDropped')),'hdr':result.get('hdr'),'headroom':result.get('headroom')})
                 except BaseException:
                     shutil.rmtree(folder,ignore_errors=True)
                     raise
@@ -740,6 +766,13 @@ class Handler(BaseHTTPRequestHandler):
         target=Path(source) if found else p/meta['original']
         subprocess.Popen(f'explorer.exe /select,"{target}"',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         return self.send({'path':str(target),'kind':'source' if found else 'library','missing':source if source and not found else None})
+    def import_lut(self,parsed):
+        """LUT and mood: import a .cube LUT (the request body, up to 32 MB; ?name= is its file name)."""
+        n=int(self.headers.get('Content-Length','0'))
+        if n<1 or n>film.MAX_BYTES:raise ValueError('A .cube LUT must be between 1 byte and 32 MB')
+        data=self.rfile.read(n)
+        try:return self.send(film.STORE.add(data,parse_qs(parsed.query).get('name',[''])[0]))
+        except film.LutError as e:raise ValueError(str(e))
     def import_raw(self,parsed):
         query=parse_qs(parsed.query);pick=query.get('pick',[''])[0];source=None
         if pick:   # a file chosen in pick_import_files: read from disk and remember where it came from
@@ -783,6 +816,12 @@ class Handler(BaseHTTPRequestHandler):
             if profile:return self.delete_profile(profile[1])
             preset=re.fullmatch('/api/presets/([a-f0-9]{32})',urlparse(self.path).path)
             if preset:return self.delete_preset(preset[1])
+            lut=re.fullmatch('/api/luts/([0-9a-f]{16})',urlparse(self.path).path)
+            if lut:
+                # Photos that use it keep the reference and render without a LUT until it is imported again.
+                try:film.STORE.delete(lut[1])
+                except film.LutError as e:raise ValueError(str(e))
+                return self.send({'removed':True})
             match=re.fullmatch('/api/assets/([a-f0-9]{32})',urlparse(self.path).path)
             if not match:raise ValueError('Invalid photo ID')
             photo=asset_path(match[1])
@@ -878,6 +917,7 @@ def start_server(data_dir=None,port=0,camera_root=None):
             except (OSError,ValueError,KeyError):time.sleep(.25)
         raise SystemExit('Octane is already starting. Try again shortly.')
     camera_profiles.open_store(LIB/'profiles')
+    film.open_store(LIB/'luts')
     migrate_raw_defaults()
     server=ThreadingHTTPServer(('127.0.0.1',port),Handler)
     url=f'http://127.0.0.1:{server.server_port}'

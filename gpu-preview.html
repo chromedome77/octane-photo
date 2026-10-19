@@ -39,13 +39,17 @@ async function init(){
     // `// @param <key> [length] [curve] [=default]` (same parser as parse_layout() in gpu_engine.py)
     G.layout=[...code.matchAll(/const\s+I_\w+\s*:\s*u32\s*=\s*(\d+)u;[ \t]*\/\/[ \t]*@param[ \t]+(\w+)((?:[ \t]+\S+)*)/g)].map(m=>{let n=1,kind='scalar',def=0;for(const tok of m[3].trim().split(/[ \t]+/).filter(Boolean)){if(/^\d+$/.test(tok))n=+tok;else if(tok[0]==='=')def=+tok.slice(1);else kind=tok}return [+m[1],m[2],n,kind,def]});
     G.slots=+code.match(/var<uniform>\s+P\s*:\s*array<vec4<f32>,\s*(\d+)>/)[1]*4;
+    G.filmEdge=+code.match(/const\s+FILM_EDGE\s*:\s*u32\s*=\s*(\d+)u;/)[1];
     const module=device.createShaderModule({code});
     const problems=(await module.getCompilationInfo()).messages.filter(m=>m.type==='error');
     if(problems.length)throw Error('develop.wgsl: '+problems.map(m=>m.lineNum+': '+m.message).join('; '));
     const make=entryPoint=>device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint}});
-    const [tex,probe,scopes]=await Promise.all([make('main_tex'),make('probe'),make('scopes')]);
-    G.pipe={tex,probe,scopes};
+    const [tex,probe,scopes,shrink,scene,film,texHdr]=await Promise.all(['main_tex','probe','scopes','film_shrink','film_scene','film_pass','main_tex_hdr'].map(make));
+    G.pipe={tex,probe,scopes,shrink,scene,film,texHdr};
     const B=GPUBufferUsage;
+    G.noFilm=device.createBuffer({size:64,usage:B.STORAGE});  // film map header 0: no halation or glow
+    G.noLut=device.createBuffer({size:48,usage:B.STORAGE});   // LUT size 0: none
+    G.filmCur=G.noFilm;G.lutCur=G.noLut;
     G.params=device.createBuffer({size:G.slots*4,usage:B.UNIFORM|B.COPY_DST});
     G.frameBuf=device.createBuffer({size:FRAME_BYTES,usage:B.UNIFORM|B.COPY_DST});
     G.lookParams=device.createBuffer({size:G.slots*4,usage:B.UNIFORM|B.COPY_DST});
@@ -56,14 +60,15 @@ async function init(){
     G.scopeBuf=device.createBuffer({size:SCOPE_BYTES,usage:B.STORAGE|B.COPY_SRC|B.COPY_DST});
     G.scopeRead=device.createBuffer({size:SCOPE_BYTES,usage:B.MAP_READ|B.COPY_DST});
     G.canvas=document.createElement('canvas');G.canvas.width=G.canvas.height=16;
+    G.canvas.setAttribute('aria-hidden','true');G.canvas.style.cssText='position:absolute;display:none;pointer-events:none;left:0;top:0;width:100%;height:100%';
     G.ctx=G.canvas.getContext('webgpu');
-    G.ctx.configure({device,format:'rgba8unorm',usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC,alphaMode:'opaque'});
     // Zoomed-in detail region: its own WebGPU canvas over the preview (see "Zoomed in" below).
     G.dcanvas=document.createElement('canvas');G.dcanvas.id='detailRegion';G.dcanvas.setAttribute('aria-hidden','true');
     G.dcanvas.style.cssText='position:absolute;display:none;pointer-events:none;left:0;top:0;width:0;height:0';
     $('photo').after(G.dcanvas);
     G.dctx=G.dcanvas.getContext('webgpu');
-    G.dctx.configure({device,format:'rgba8unorm',usage:GPUTextureUsage.STORAGE_BINDING,alphaMode:'opaque'});
+    G.device=device;configureCanvases();
+    hdrQuery.addEventListener('change',()=>{configureCanvases();if(current&&!cropping)queueRender()});
     G.detailFrame=device.createBuffer({size:FRAME_BYTES,usage:B.UNIFORM|B.COPY_DST});
     $('photoViewport').addEventListener('scroll',()=>G.viewChanged(),{passive:true});
     window.addEventListener('resize',()=>G.viewChanged());
@@ -73,6 +78,28 @@ async function init(){
   report();
 }
 
+// HDR displays: when the display reports HDR, the preview canvas becomes rgba16float with extended tone mapping and
+// sits over the 2D photo canvas (which still gets an SDR copy for the histogram and thumbnails); main_tex_hdr shows
+// the highlights G.hdrStops above SDR white, as the HDR exports have them. On an SDR display nothing changes.
+const hdrQuery=matchMedia('(dynamic-range: high)');
+G.hdr=false;G.hdrStops=2;
+function configureCanvases(){
+  G.hdr=hdrQuery.matches;
+  const opts={device:G.device,format:G.hdr?'rgba16float':'rgba8unorm',alphaMode:'opaque',...(G.hdr?{toneMapping:{mode:'extended'},colorSpace:'srgb'}:{})};
+  G.ctx.configure({...opts,usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC});
+  G.dctx.configure({...opts,usage:GPUTextureUsage.STORAGE_BINDING});
+  if(G.hdr&&!G.canvas.isConnected){$('photo').after(G.canvas);requestAnimationFrame(hdrVisibility)}  // under the detail region
+  if(!G.hdr)G.canvas.remove();
+}
+// The HDR canvas shows only while the live GPU preview of the current photo is what the photo canvas holds (not while
+// cropping, in the catalog, or for a server-rendered full-quality view).
+function hdrVisibility(){
+  if(!G.hdr)return;
+  const show=G.live()&&!!current&&G.base?.id===current.id&&lastDisplayedId===current.id;
+  if(G.canvas.style.display!==(show?'block':'none'))G.canvas.style.display=show?'block':'none';
+  requestAnimationFrame(hdrVisibility);
+}
+
 // Recipe -> parameter slots. Mirrors build_params() in gpu_engine.py; the shader does all scaling.
 function buildParams(edit,format){
   const out=new Float32Array(G.slots);
@@ -80,6 +107,8 @@ function buildParams(edit,format){
     let v;
     if(key==='view'){const view=edit.view in VIEWS?edit.view:(format==='JPEG'?'standard':'agx');v=[VIEWS[view]]}
     else if(key==='bwOn')v=[(edit.bwMix||[]).length===8?1:0];
+    else if(key==='lutMode')v=[lutFor(edit)?(edit.lutSpace==='slog3'?2:1):0];
+    else if(key==='hdrStops')v=[G.hdr?G.hdrStops:0];
     else if(kind==='curve')v=[...curvePoints(edit[key]),...new Array(n).fill(-1)].slice(0,n);
     else if(n>1){v=edit[key]||[];if(v.length!==n)v=new Array(n).fill(0)}
     else{const x=edit[key];v=[typeof x==='number'&&isFinite(x)?x:def]}
@@ -192,6 +221,70 @@ function uploadMasks(edit){
 }
 G.uploadMasks=uploadMasks;
 
+// LUTs (LUT and mood): GET /api/luts/<id> gives the lutData rows (develop.wgsl binding 10), fetched once per LUT.
+// lutFor(edit) is the loaded LUT buffer of the edit's LUT, or null (still loading, missing, or none chosen).
+const lutCache=new Map();  // id -> GPUBuffer | 'loading' | 'missing'
+async function loadLut(id){
+  lutCache.set(id,'loading');
+  try{
+    const r=await api('/api/luts/'+id),rows=new Float32Array(await r.arrayBuffer());
+    const n=rows[0];if(!(n>=2&&rows.length===(3+n*n*n)*4))throw Error('Incomplete LUT from the photo engine');
+    const buf=G.device.createBuffer({size:rows.byteLength,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
+    G.device.queue.writeBuffer(buf,0,rows);lutCache.set(id,buf);
+  }catch(e){lutCache.set(id,'missing');console.warn('LUT '+id+':',e.message)}
+  queueRender();
+}
+function lutFor(edit){
+  const id=edit.lut;if(!id||!G.device)return null;
+  const v=lutCache.get(id);if(v===undefined){loadLut(id);return null}
+  return typeof v==='string'?null:v;
+}
+G.lutFor=lutFor;G.forgetLut=id=>{const v=lutCache.get(id);if(v&&typeof v!=='string')v.destroy();lutCache.delete(id)};
+
+// Film map (halation and glow light), recorded into a command encoder before the develop pass: film_shrink (the
+// whole source area-averaged to G.filmEdge px, once per source), film_scene, then the film_pass blurs. Mirrors
+// GpuDevelop._film_map() / film_plan() / film_steps() in gpu_engine.py, so the preview's glow is the export's.
+const filmOn=e=>(e.halAmount||0)>0||(e.glowAmount||0)>0;
+G.filmOn=filmOn;
+function filmPlan(w,h){
+  const long=Math.min(G.filmEdge,Math.max(w,h)),hw=w>=h?long:Math.max(1,Math.round(long*w/h)),hh=w>=h?Math.max(1,Math.round(long*h/w)):long;
+  const gw=(hw+1)>>1,gh=(hh+1)>>1,nh=hw*hh,ng=gw*gh,hal=1,glow=hal+nh,wide=glow+ng,scene=wide+ng,temp=scene+nh;
+  return {hw,hh,gw,gh,hal,glow,wide,scene,temp,rows:temp+nh};
+}
+const filmSteps=m=>[[m.scene,m.temp,m.hw,m.hh,m.hw,m.hh,0,0],[m.temp,m.hal,m.hw,m.hh,m.hw,m.hh,1,0],[m.scene,m.temp,m.gw,m.gh,m.hw,m.hh,2,0],
+  [m.temp,m.wide,m.gw,m.gh,m.gw,m.gh,0,1],[m.wide,m.glow,m.gw,m.gh,m.gw,m.gh,1,1],[m.glow,m.temp,m.gw,m.gh,m.gw,m.gh,0,2],[m.temp,m.wide,m.gw,m.gh,m.gw,m.gh,1,2]];
+// f: the film state of one source {} (filled here); s: {src, w, h, blur, bw, bh, air, scale, geom}. Returns the map.
+function filmMap(enc,f,params,s){
+  const d=G.device,B=GPUBufferUsage;
+  if(!f.plan){
+    const m=f.plan=filmPlan(s.w,s.h),steps=[[0,0,m.hw,m.hh,s.w,s.h,0,0],[0,m.scene,m.hw,m.hh,m.hw,m.hh,0,0],...filmSteps(m)];
+    f.small=d.createBuffer({size:m.hw*m.hh*32,usage:B.STORAGE});
+    f.buf=d.createBuffer({size:m.rows*16,usage:B.STORAGE|B.COPY_DST});d.queue.writeBuffer(f.buf,0,new Float32Array([m.hw,m.hh,m.gw,m.gh]));
+    f.frame=d.createBuffer({size:FRAME_BYTES,usage:B.UNIFORM|B.COPY_DST});
+    d.queue.writeBuffer(f.frame,0,frameData({w:m.hw,h:m.hh,bw:s.bw,bh:s.bh,air:s.air,scale:s.scale*m.hw/s.w,geom:s.geom,overlay:false}));
+    f.passes=steps.map(st=>{const b=d.createBuffer({size:32,usage:B.UNIFORM|B.COPY_DST});d.queue.writeBuffer(b,0,new Uint32Array(st));return [st,b]});
+    f.shrunk=false;
+  }
+  const m=f.plan,P=G.pipe,pass=enc.beginComputePass(),u=i=>({binding:12,resource:{buffer:f.passes[i][1]}});
+  if(!f.shrunk){
+    pass.setPipeline(P.shrink);pass.setBindGroup(0,d.createBindGroup({layout:P.shrink.getBindGroupLayout(0),entries:[{binding:2,resource:{buffer:s.src}},{binding:5,resource:{buffer:f.small}},u(0)]}));
+    pass.dispatchWorkgroups(Math.ceil(m.hw/16),Math.ceil(m.hh/16));f.shrunk=true;
+  }
+  pass.setPipeline(P.scene);
+  pass.setBindGroup(0,d.createBindGroup({layout:P.scene.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:params}},{binding:1,resource:{buffer:f.frame}},{binding:2,resource:{buffer:f.small}},
+    {binding:3,resource:{buffer:s.blur}},{binding:5,resource:{buffer:f.buf}},{binding:8,resource:{buffer:G.maskBuf}},{binding:9,resource:{buffer:G.noFilm}},{binding:10,resource:{buffer:G.lutCur}},u(1)]}));
+  pass.dispatchWorkgroups(Math.ceil(m.hw/16),Math.ceil(m.hh/16));
+  pass.setPipeline(P.film);
+  for(let i=2;i<f.passes.length;i++){
+    const st=f.passes[i][0];
+    pass.setBindGroup(0,d.createBindGroup({layout:P.film.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:params}},{binding:5,resource:{buffer:f.buf}},u(i)]}));
+    pass.dispatchWorkgroups(Math.ceil(st[2]/16),Math.ceil(st[3]/16));
+  }
+  pass.end();
+  return f.buf;
+}
+function dropFilm(f){if(f?.plan){f.small.destroy();f.buf.destroy();f.frame.destroy();for(const [,b] of f.passes)b.destroy()}}
+
 // Local Oklab means of the unedited base for skin uniformity. Same steps as oklab_blur() in gpu_engine.py.
 function oklabBlur(px,w,h){
   const s=Math.min(1,128/Math.max(w,h)),bw=Math.max(2,Math.round(w*s)),bh=Math.max(2,Math.round(h*s));
@@ -221,10 +314,12 @@ G.previewSize=()=>{if(cropping)return 1600;const s=$('photoSurface').getBounding
 
 // The base's framing (engine.geometry_params): 20 numbers, or none from an older engine.
 function geometryOf(r){const g=(r.headers.get('X-Octane-Geometry')||'').split(',').map(Number);return g.length===20&&g.every(isFinite)?g:NO_GEOMETRY}
-// Bind group for one pass over a base or region: parameters, frame, source pixels, skin blur, masks, plus extras.
+// Bind group for one pass over a base or region: parameters, frame, source pixels, skin blur, masks, the film map
+// and LUT of the frame being drawn (G.filmCur, G.lutCur), plus extras.
 function bindGroup(pipe,params,frameBuf,src,blur,extra){
   return G.device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:params}},{binding:1,resource:{buffer:frameBuf}},
-    {binding:2,resource:{buffer:src}},{binding:3,resource:{buffer:blur}},{binding:8,resource:{buffer:G.maskBuf}},...extra]});
+    {binding:2,resource:{buffer:src}},{binding:3,resource:{buffer:blur}},{binding:8,resource:{buffer:G.maskBuf}},
+    {binding:9,resource:{buffer:G.filmCur}},{binding:10,resource:{buffer:G.lutCur}},...extra]});
 }
 async function loadBase(a,key){
   const t0=performance.now(),limit=G.previewSize();
@@ -240,9 +335,9 @@ async function loadBase(a,key){
   const blur=oklabBlur(px,w,h),d=G.device,B=GPUBufferUsage;
   const src=d.createBuffer({size:px.byteLength,usage:B.STORAGE|B.COPY_DST});d.queue.writeBuffer(src,0,px);
   const blurBuf=d.createBuffer({size:blur.data.byteLength,usage:B.STORAGE|B.COPY_DST});d.queue.writeBuffer(blurBuf,0,blur.data);
-  const base={key,id:a.id,w,h,air,scale,geom,format:r.headers.get('X-Octane-Format')||'RAW',pixels:px,src,blur:blurBuf,bw:blur.bw,bh:blur.bh,
+  const base={key,id:a.id,w,h,air,scale,geom,format:r.headers.get('X-Octane-Format')||'RAW',pixels:px,src,blur:blurBuf,bw:blur.bw,bh:blur.bh,film:{},
     renderMS:+(r.headers.get('X-Octane-Render-MS')||0),cacheHit:r.headers.get('X-Octane-Cache-Hit')==='true',fetchMS:Math.round(performance.now()-t0)};
-  if(G.base&&G.base!==base){G.base.src.destroy();G.base.blur.destroy()}
+  if(G.base&&G.base!==base){G.base.src.destroy();G.base.blur.destroy();dropFilm(G.base.film);if(G.filmCur===G.base.film?.buf)G.filmCur=G.noFilm}
   G.base=base;G.canvas.width=w;G.canvas.height=h;report();
   return base;
 }
@@ -258,11 +353,14 @@ G.editFor=a=>{
 function frame(edit){
   const b=G.base,d=G.device;
   const sw=Math.min(384,b.w),sh=Math.max(1,Math.round(sw*b.h/b.w));
+  G.lutCur=lutFor(edit)||G.noLut;
   d.queue.writeBuffer(G.params,0,buildParams(edit,b.format));uploadMasks(edit);
   d.queue.writeBuffer(G.frameBuf,0,frameData({w:b.w,h:b.h,bw:b.bw,bh:b.bh,flags:G.overlay|(G.scopes.space==='scene'?FLAG.scopeScene:0),sw,sh,air:b.air,scale:b.scale,zone:G.zoneHover,geom:b.geom}));
-  const group=bindGroup(G.pipe.tex,G.params,G.frameBuf,b.src,b.blur,[{binding:4,resource:G.ctx.getCurrentTexture().createView()}]);
   const enc=d.createCommandEncoder();
-  let pass=enc.beginComputePass();pass.setPipeline(G.pipe.tex);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(b.w/16),Math.ceil(b.h/16));pass.end();
+  // Halation and glow: the film map of this edit, built from the whole base; the zoomed region reuses it.
+  G.filmCur=filmOn(edit)?filmMap(enc,b.film,G.params,b):G.noFilm;
+  const group=bindGroup(G.hdr?G.pipe.texHdr:G.pipe.tex,G.params,G.frameBuf,b.src,b.blur,[{binding:4,resource:G.ctx.getCurrentTexture().createView()}]);
+  let pass=enc.beginComputePass();pass.setPipeline(G.hdr?G.pipe.texHdr:G.pipe.tex);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(b.w/16),Math.ceil(b.h/16));pass.end();
   const scopes=G.scopes.on&&!G.scopes.busy&&performance.now()-G.scopes.last>33;
   if(scopes){enc.clearBuffer(G.scopeBuf);pass=enc.beginComputePass();pass.setPipeline(G.pipe.scopes);pass.setBindGroup(0,bindGroup(G.pipe.scopes,G.params,G.frameBuf,b.src,b.blur,[{binding:7,resource:{buffer:G.scopeBuf}}]));pass.dispatchWorkgroups(Math.ceil(sw/16),Math.ceil(sh/16));pass.end();enc.copyBufferToBuffer(G.scopeBuf,0,G.scopeRead,0,SCOPE_BYTES)}
   d.queue.submit([enc.finish()]);
@@ -380,9 +478,9 @@ function drawDetail(){
   if(!t||!b||t.id!==b.id||t.id!==current?.id||cropping)return null;
   if(t.geomKey!==geomKey(current)){hideDetail();return null}
   d.queue.writeBuffer(G.detailFrame,0,frameData({w:t.w,h:t.h,bw:b.bw,bh:b.bh,flags:G.overlay,air:t.air,scale:t.scale,fw:t.fw,fh:t.fh,ox:t.ox,oy:t.oy,margin:t.margin,srcW:t.w+2*t.margin,srcH:t.h+2*t.margin,zone:G.zoneHover,geom:t.geom}));
-  const group=bindGroup(G.pipe.tex,G.params,G.detailFrame,t.src,b.blur,[{binding:4,resource:G.dctx.getCurrentTexture().createView()}]);
+  const group=bindGroup(G.hdr?G.pipe.texHdr:G.pipe.tex,G.params,G.detailFrame,t.src,b.blur,[{binding:4,resource:G.dctx.getCurrentTexture().createView()}]);
   const enc=d.createCommandEncoder(),pass=enc.beginComputePass();
-  pass.setPipeline(G.pipe.tex);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(t.w/16),Math.ceil(t.h/16));pass.end();
+  pass.setPipeline(G.hdr?G.pipe.texHdr:G.pipe.tex);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(t.w/16),Math.ceil(t.h/16));pass.end();
   d.queue.submit([enc.finish()]);
   return t;
 }
@@ -473,13 +571,17 @@ G.looks=async function(edits,edge=240){
   const src=d.createBuffer({size:px.byteLength,usage:B.STORAGE|B.COPY_DST});d.queue.writeBuffer(src,0,px);
   const tex=d.createTexture({size:[w,h],format:'rgba8unorm',usage:GPUTextureUsage.STORAGE_BINDING|GPUTextureUsage.COPY_SRC});
   const row=Math.ceil(w*4/256)*256,read=d.createBuffer({size:row*h,usage:B.MAP_READ|B.COPY_DST});
-  const group=bindGroup(G.pipe.tex,G.lookParams,G.lookFrame,src,b.blur,[{binding:4,resource:tex.createView()}]);
   const out=document.createElement('canvas');out.width=w;out.height=h;const octx=out.getContext('2d'),image=octx.createImageData(w,h),urls=[];
   d.queue.writeBuffer(G.lookFrame,0,frameData({w,h,bw:b.bw,bh:b.bh,flags:FLAG.dither,air:b.air,scale:b.scale*w/b.w,geom:b.geom,overlay:false}));
+  const film={},keep=[G.filmCur,G.lutCur];
   try{
     for(const edit of edits){
       d.queue.writeBuffer(G.lookParams,0,buildParams(edit,b.format));
-      const enc=d.createCommandEncoder(),pass=enc.beginComputePass();
+      const enc=d.createCommandEncoder();
+      G.lutCur=lutFor(edit)||G.noLut;
+      G.filmCur=filmOn(edit)?filmMap(enc,film,G.lookParams,{src,w,h,blur:b.blur,bw:b.bw,bh:b.bh,air:b.air,scale:b.scale*w/b.w,geom:b.geom}):G.noFilm;
+      const group=bindGroup(G.pipe.tex,G.lookParams,G.lookFrame,src,b.blur,[{binding:4,resource:tex.createView()}]);
+      const pass=enc.beginComputePass();
       pass.setPipeline(G.pipe.tex);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(w/16),Math.ceil(h/16));pass.end();
       enc.copyTextureToBuffer({texture:tex},{buffer:read,bytesPerRow:row},[w,h]);d.queue.submit([enc.finish()]);
       await read.mapAsync(GPUMapMode.READ);
@@ -487,7 +589,7 @@ G.looks=async function(edits,edge=240){
       for(let y=0;y<h;y++)image.data.set(bytes.subarray(y*row,y*row+w*4),y*w*4);
       read.unmap();octx.putImageData(image,0,0);urls.push(out.toDataURL('image/jpeg',.86));
     }
-  }finally{src.destroy();tex.destroy();read.destroy()}
+  }finally{[G.filmCur,G.lutCur]=keep;src.destroy();tex.destroy();read.destroy();dropFilm(film)}
   return urls;
 };
 
