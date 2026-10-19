@@ -424,7 +424,8 @@ function detailWanted(){
   const d=G.detail,known=d&&d.id===a.id&&d.geomKey===geomKey(a);
   const nw=known?d.sourceW:(window.OctaneView?.nativeWidth()||b.w),nh=known?d.sourceH:nw*b.h/b.w;
   const shown=s.width*Math.min(3,Math.max(1,devicePixelRatio||1));
-  if(shown<=b.w*1.15||nw<=b.w*1.15)return null;
+  // Any shortfall counts: a base even a few percent under native size, enlarged on screen, looks soft.
+  if(shown<=b.w*1.02||nw<=b.w*1.02)return null;
   const x0=Math.max(0,(v.left-s.left)/s.width),x1=Math.min(1,(v.right-s.left)/s.width),y0=Math.max(0,(v.top-s.top)/s.height),y1=Math.min(1,(v.bottom-s.top)/s.height);
   if(x1-x0<1e-4||y1-y0<1e-4)return null;
   const scale=shown/nw>.97?1:shown/nw,px=(x1-x0)*nw*scale,py=(y1-y0)*nh*scale;  // near 100%: native pixels, no resampling
@@ -464,6 +465,14 @@ function detailPixels(){
   const shown=$('photoSurface').getBoundingClientRect().width*Math.min(3,Math.max(1,devicePixelRatio||1));
   G.dcanvas.style.imageRendering=shown/t.sourceW>=1.9?'pixelated':'auto';
 }
+// The same for the preview base when it already holds every pixel of the photo (small photos, such as a 1024 px
+// JPEG, never get a detail region): zoomed in, it shows its real pixels instead of a soft enlargement.
+function basePixels(){
+  const b=G.base;if(!b||!current||b.id!==current.id)return;
+  const nw=window.OctaneView?.nativeWidth()||b.w,shown=$('photoSurface').getBoundingClientRect().width*Math.min(3,Math.max(1,devicePixelRatio||1));
+  canvas.style.imageRendering=b.w>=nw*.99&&shown/b.w>=1.9?'pixelated':'auto';
+}
+G.basePixels=basePixels;
 
 function placeDetail(){
   const t=G.detail,s=G.dcanvas.style,[x0,y0,x1,y1]=t.rect;
@@ -486,8 +495,9 @@ function drawDetail(){
 }
 
 let viewTimer=0;
-G.viewChanged=()=>{clearTimeout(viewTimer);viewTimer=setTimeout(()=>G.updateDetail(),140)};
+G.viewChanged=()=>{basePixels();clearTimeout(viewTimer);viewTimer=setTimeout(()=>G.updateDetail(),140)};
 G.updateDetail=async function(){
+  basePixels();
   const want=detailWanted(),a=current;
   if(!want){hideDetail();return}
   const key=G.detailKey(a),t=G.detail;
