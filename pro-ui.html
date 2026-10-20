@@ -1032,7 +1032,9 @@ function autoWhiteBalance(){
   current.edit.temperature=Math.round(Math.max(-60,Math.min(60,t*100)));current.edit.tint=Math.round(Math.max(-100,Math.min(100,tn*100)));
   values();afterEdit(true);status('Auto white balance '+(neutral?'from neutral areas':'from the whole frame (few neutral areas)'));
 }
-$('autoBalance').onclick=()=>{autoWhiteBalance();$('autoExposure').click()};
+// A black & white photo stays black & white: no colour white balance (it would only shift the grey mix), and auto
+// exposure measures the monochrome mix (engine.analyze).
+$('autoBalance').onclick=()=>{if((current?.edit?.bwMix||[]).length===8)status('Black & white: white balance left as it is; exposure measured on the black & white mix.');else autoWhiteBalance();$('autoExposure').click()};
 
 // ---------------------------------------------------------------- hooks into the editor
 function afterEdit(settle){

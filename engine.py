@@ -256,6 +256,58 @@ def from_oklab(lab):
     return transform(lms * lms * lms, np.linalg.inv(OK_M1))
 
 
+# ---------------------------------------------------------------- auto exposure helpers (mirror develop.wgsl)
+SOS_GREY = 0.461   # sRGB code value of 18% grey: ISO 12232 standard output sensitivity (sRGB 118 of 255)
+VIEW_NAMES = ('standard', 'agx', 'agxPunchy')
+BW_CENTRES = np.array([29.234, 52.776, 109.769, 142.495, 194.769, 264.052, 293.774, 328.363, 389.234], np.float32)
+
+
+def bw_luma(img, mix):
+    """develop.wgsl step 5, the black & white mixer: Rec.2020 luminance shifted by colour per Oklab hue band."""
+    lab = to_oklab(img)
+    h = np.degrees(np.arctan2(lab[..., 2], lab[..., 1])) % 360.0
+    h = np.where(h < BW_CENTRES[0], h + 360.0, h)
+    k = np.clip(np.searchsorted(BW_CENTRES[1:], h, side='right'), 0, 7)
+    t = np.clip((h - BW_CENTRES[k]) / (BW_CENTRES[k + 1] - BW_CENTRES[k]), 0.0, 1.0)
+    t = t * t * (3.0 - 2.0 * t)
+    m = np.asarray(mix, np.float32)
+    amt = (m[k] * (1.0 - t) + m[(k + 1) % 8] * t) / 100.0
+    chroma = np.minimum(np.hypot(lab[..., 1], lab[..., 2]) / 0.15, 1.0)
+    return np.maximum(luma(img), 0.0) * np.exp2(amt * chroma * 2.0)
+
+
+def _agx_curve(x):
+    x2 = x * x
+    x4 = x2 * x2
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232
+
+
+def view_neutral(y, view, white_ev=5.0):
+    """sRGB display value (0..1) of a neutral scene luminance through develop.wgsl's view transform."""
+    if view == 'standard':
+        v = max(y, 0.0)
+        if v > 0.82:
+            v = 0.82 + 0.18 * (1.0 - math.exp(-(v - 0.82) / 0.18))
+        return float(srgb_encode(np.float32(v)))
+    lo, hi = math.log2(0.18) - white_ev * (10.0 / 6.5), math.log2(0.18) + white_ev
+    v = _agx_curve(min(1.0, max(0.0, (math.log2(max(y, 1e-10)) - lo) / (hi - lo))))
+    if view == 'agxPunchy':
+        v = max(v, 0.0) ** 1.35
+    return float(srgb_encode(np.float32(min(1.0, max(0.0, v)) ** 2.2)))
+
+
+def exposure_for(display_at, target, lo=-6.0, hi=6.0):
+    """The exposure (EV) at which display_at(ev), increasing in ev, reaches target."""
+    if display_at(lo) >= target:
+        return lo
+    if display_at(hi) <= target:
+        return hi
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if display_at(mid) < target else (lo, mid)
+    return 0.5 * (lo + hi)
+
+
 def apply_color_nr(img, amount, detail, smooth):
     """Colour noise reduction: Oklab chroma smoothed by a guided filter that follows lightness edges."""
     h, w = img.shape[:2]
@@ -1523,19 +1575,34 @@ class Engine:
         return fit
 
     # pipeline ----------------------------------------------------
-    def analyze(self, img):
-        small = resize_to(img, 192)
-        y = luma(small).ravel()
-        y = np.sort(np.maximum(y[np.isfinite(y)], 0.0))
-        if y.size == 0:
+    def analyze(self, img, recipe=None, fmt=None):
+        """Auto exposure, measured the way the photo displays: through its view transform (develop.wgsl's AgX or
+        standard curve) and, for black & white, through the monochrome mixer. The middle tone goes to the sRGB
+        reference cameras use (ISO 12232 standard output sensitivity: 18% grey at sRGB 118); highlights are protected
+        (the brightest 1.5% at most at sRGB 247, with 0.2 EV of latitude)."""
+        recipe = recipe or {}
+        small = np.ascontiguousarray(resize_to(img, 192).reshape(-1, 3))
+        small = small[np.isfinite(small).all(axis=1)]
+        if small.size == 0:
             return {'exposure': 0}
-        median = float(y[y.size // 2])
-        bright = float(y[min(y.size - 1, int(y.size * 0.985))])
-        mid_ev = math.log2(0.18 / max(0.004, median))
-        hi_ev = math.log2(0.96 / max(0.02, bright))
+        mix = recipe.get('bwMix') or []
+
+        def tones(ev):
+            """Median and 98.5th percentile luminance at exposure ev. The mixer's shift depends on chroma, which
+            grows with exposure in Oklab, so black & white is measured again at each exposure tried."""
+            y = bw_luma(small[None] * np.float32(2.0 ** ev), mix)[0] if len(mix) == 8 else luma(small) * np.float32(2.0 ** ev)
+            y = np.sort(np.maximum(y, 0.0))
+            return float(y[y.size // 2]), float(y[min(y.size - 1, int(y.size * 0.985))])
+        median, bright = tones(0.0)
+        view = recipe.get('view') if recipe.get('view') in VIEW_NAMES else ('standard' if fmt == 'JPEG' else 'agx')
+        wp = float(recipe.get('whitePoint') or 5.0)
+        mid_ev = exposure_for(lambda ev: view_neutral(max(0.004 * 2.0 ** ev, tones(ev)[0]), view, wp), SOS_GREY)
+        hi_ev = exposure_for(lambda ev: view_neutral(max(0.02 * 2.0 ** ev, tones(ev)[1]), view, wp), 0.97)
         ev = max(-2.0, min(2.0, min(mid_ev, hi_ev + 0.20)))
         return {'exposure': round(ev * 20) / 20, 'medianLuminance': median, 'highlightLuminance': bright,
-                'method': 'RAW luminance and highlight protection; EXIF exposure is context, not a brightness target.'}
+                'monochrome': len(mix) == 8, 'view': view,
+                'method': 'ISO 12232 sRGB reference (18% grey at sRGB 118) through the photo\'s view'
+                          + (' and monochrome mix' if len(mix) == 8 else '') + ', highlight protected.'}
 
     def _base(self, path, r, limit, action):
         """Base stage -> (scene-referred linear Rec.2020 float32, metadata, decode cache hit)."""
@@ -1724,7 +1791,7 @@ class Engine:
                 raw.close()
         img, result, hit = self._base(path, r, limit, action)
         if action == 'auto':
-            result.update(self.analyze(img))
+            result.update(self.analyze(img, recipe, result.get('format')))
             return result
 
         out = req.get('output')
