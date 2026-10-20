@@ -20,7 +20,10 @@ Ctrl+Z undoes too). Removed photos wait in the library's `.trash` folder until t
 
 Originals are never modified. In the Export drawer, **Save** puts the file in `Pictures\Octane_Exports` (the
 Windows Pictures folder, wherever it lives; the first Save creates the folder) and never overwrites: a second
-copy is saved as `name (2)`. **Save As…** opens the Windows Save dialog for any folder and name.
+copy is saved as `name (2)`. **Save As…** opens the Windows Save dialog for any folder and name. The top bar's
+**Save | Save as** (Ctrl+S / Ctrl+Shift+S) does the same for the current photo without opening the drawer, in the
+drawer's single-photo format (Fine colour or Fine B&W unless another one is picked there), and a slim notice says
+where it went; **Deliver** opens the drawer for filmstrips, collages and the other formats.
 
 **What it opens:** camera RAWs and JPEG, plus PNG, TIFF, GIF and PDF. These are display-referred like a JPEG
 (standard view, no RAW baseline exposure) and open at full resolution, so 100% zoom shows their own pixels: 16-bit
@@ -225,7 +228,7 @@ tungsten and under daylight and save both into one profile.
 Modelled on the DaVinci Resolve Photo page:
 
 - **Top bar:** Media Pool / Effects / Photo Album toggles, project title, undo and redo, Ctrl+K search,
-  colour-critical mode, Import, USB, AI, Quick Export, Metadata, Inspector.
+  colour-critical mode, Import, USB, AI, Save | Save as, Metadata, Inspector.
 - **Media Pool** (left): the library as a thumbnail grid. **Effects** swaps it for the Looks library, each look
   rendered on the current photo on the GPU. **Photo Album** fills the window with the grid; a click opens a photo in
   the Photo page (Ctrl/Shift-click selects).

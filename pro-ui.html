@@ -1,5 +1,5 @@
 <!-- Pro UI (Windows): a DaVinci Resolve Photo-page layout over the editor, with the Lightroom toolset.
-     Top bar (Media Pool / Effects / Photo Album, project title, Quick Export / Metadata / Inspector), Media Pool on
+     Top bar (Media Pool / Effects / Photo Album, project title, Save | Save as / Metadata / Inspector), Media Pool on
      the left, viewer with header, tool bar and EXIF strip, Inspector on the right (RAW / Photo / Effects / File tabs
      with Resolve-style sections: enable toggle, reset, labelled slider rows with value boxes), page bar at the bottom.
      Existing controls are moved into the sections (their listeners stay attached); new tools are built here. -->
@@ -28,6 +28,11 @@ body.pro .brand,body.pro .mode-tabs,body.pro #scopesToggle{display:none!importan
 .tb-btn[aria-pressed=true]{color:#fff!important}
 .tb-btn[aria-pressed=true] svg.ico{color:var(--sel)}
 .tb-sep{width:1px;height:18px;background:#333;margin:0 6px}
+/* Save | Save as: one split control, a hairline between the halves */
+.tb-split{display:inline-flex;align-items:center}
+.tb-split>.tb-btn+.tb-btn{position:relative}
+.tb-split>.tb-btn+.tb-btn::before{content:'';position:absolute;left:0;top:7px;bottom:7px;width:1px;background:#3c3c3c}
+.tb-split>.tb-btn:disabled{opacity:.45}
 .tb-title{font:600 13px var(--font-ui);color:#e6e6e6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:40vw}
 body.pro #aiBtn i{width:6px;height:6px}
 
@@ -459,7 +464,29 @@ const poolBtn=tbBtn('poolToggle','pool','Media Pool'),fxBtn=tbBtn('fxToggle','ef
 const bwBtn=tbBtn('bwModeToggle','mono','B&W','Black & white mode (V)');
 const title=el('div',{class:'tb-title',text:'Octane'});
 const metaBtn=tbBtn('metaToggle','meta','Metadata'),inspBtn=tbBtn('inspToggle','inspector','Inspector');
-const exportBtn=$('export');exportBtn.className='tb-btn';exportBtn.replaceChildren(icon('export'),document.createTextNode('Quick Export'));
+// Save | Save as (top bar, Ctrl+S / Ctrl+Shift+S): the current photo is exported at once in the Export drawer's
+// single-photo format (Fine colour or Fine B&W unless another one is picked there), without opening the drawer. Save puts
+// it in Pictures\Octane_Exports, Save as asks with the Windows Save dialog; a slim notice under the top edge says where it
+// went. The drawer itself (Deliver, or Ctrl+K → Export…) keeps filmstrips, collages and the other formats.
+const exportBtn=$('export');exportBtn.hidden=true;
+const saveBtn=tbBtn('saveExport','export','Save','Save the photo to Pictures\\Octane_Exports (Ctrl+S)');
+const saveAsBtn=el('button',{type:'button',class:'tb-btn',id:'saveAsExport',title:'Save the photo where you choose (Ctrl+Shift+S)'},'Save as');
+const saveSplit=el('div',{class:'tb-split',role:'group','aria-label':'Save the photo'},saveBtn,saveAsBtn);
+const syncSave=()=>{saveBtn.disabled=saveAsBtn.disabled=exportBtn.disabled};  // the editor keeps Export's state: a photo, nothing busy
+new MutationObserver(syncSave).observe(exportBtn,{attributes:true,attributeFilter:['disabled']});syncSave();
+async function quickSave(as){
+  if(!current||!connected||exportBusy||exportBtn.disabled)return;
+  const f=$('exportFormat');
+  if(!SINGLE_FORMATS.includes(f.value)){f.value='fineColor';f.dispatchEvent(new Event('change'))}
+  autoFineFormat();if(typeof autoInstagramFormat==='function')autoInstagramFormat();syncExportFrame();
+  const label=(as?saveAsBtn:saveBtn).lastChild,was=label.textContent;label.textContent=as?'Saving as…':'Saving…';
+  exportLastSaved=null;exportSaveAs=as;
+  try{await $('doExport').onclick()}finally{exportSaveAs=false;label.textContent=was}
+  const saved=exportLastSaved,msg=$('exportStatus').textContent.replace(/\.$/,'');
+  if(saved)OctaneUndo.show({text:'Saved',name:saved.name,after:'to '+(saved.folder.split(/[\\/]/).pop()||saved.folder),ms:4500});
+  else if(msg)OctaneUndo.show({text:/cancelled/i.test(msg)?'Save as cancelled: nothing was saved':'Not saved: '+msg,ms:6000});
+}
+saveBtn.onclick=()=>quickSave(false);saveAsBtn.onclick=()=>quickSave(true);
 for(const [id,ic] of [['undoEdit','undo'],['redoEdit','redo'],['paletteOpen','search'],['criticalToggle','critical']]){const b=$(id);b.className='tb-btn';b.replaceChildren(icon(ic))}
 const importBtn=$('import');importBtn.className='tb-btn';importBtn.replaceChildren(icon('plus'),document.createTextNode('Import'));
 const usbBtn=$('cameraImport');usbBtn.className='tb-btn';usbBtn.replaceChildren(icon('usb'),document.createTextNode('USB'));
@@ -467,7 +494,7 @@ const aiBtn=$('aiBtn');if(aiBtn)aiBtn.classList.add('tb-btn');
 header.replaceChildren(
   el('div',{class:'tb-group'},poolBtn,fxBtn,albumBtn,el('span',{class:'tb-sep'}),bwBtn),
   title,
-  el('div',{class:'tb-group right'},$('undoEdit'),$('redoEdit'),el('span',{class:'tb-sep'}),$('paletteOpen'),$('criticalToggle'),el('span',{class:'tb-sep'}),importBtn,usbBtn,aiBtn,el('span',{class:'tb-sep'}),exportBtn,metaBtn,inspBtn),
+  el('div',{class:'tb-group right'},$('undoEdit'),$('redoEdit'),el('span',{class:'tb-sep'}),$('paletteOpen'),$('criticalToggle'),el('span',{class:'tb-sep'}),importBtn,usbBtn,aiBtn,el('span',{class:'tb-sep'}),saveSplit,exportBtn,metaBtn,inspBtn),
   $('file'));
 
 const pool=el('aside',{class:'pool','aria-label':'Media Pool'});
@@ -1356,7 +1383,7 @@ $('compare').addEventListener('click',()=>setTimeout(()=>$('vtCompare').setAttri
 const palette=el('div',{id:'palette',hidden:true,role:'dialog','aria-label':'Search tools and actions'});
 const paletteInput=el('input',{type:'search',placeholder:'Search tools and actions…','aria-label':'Search tools and actions'}),paletteList=el('div',{class:'palette-list',role:'listbox'});
 palette.append(el('div',{class:'palette-box'},paletteInput,paletteList));document.body.append(palette);
-const ACTIONS=[['Import photos','',()=>$('import').click()],['Quick Export','',()=>$('export').click()],['Crop and straighten','',()=>$('cropToggle').click()],
+const ACTIONS=[['Import photos','',()=>$('import').click()],['Save photo','Ctrl+S',()=>saveBtn.click()],['Save photo as…','Ctrl+Shift+S',()=>saveAsBtn.click()],['Export…','',()=>$('export').click()],['Crop and straighten','',()=>$('cropToggle').click()],
  ['Compare with original','\\',()=>$('compare').click()],['Auto Balance','',()=>$('autoBalance').click()],['Auto exposure','',()=>$('autoExposure').click()],['Undo','Ctrl+Z',()=>step(-1)],['Redo','Ctrl+Shift+Z',()=>step(1)],
  ['Scopes','S',()=>setScopes(scopes.classList.contains('collapsed'))],['Colour-critical mode','C',()=>setCritical(!body.classList.contains('critical'))],['Full-screen viewer','F',()=>setFullscreen(!body.classList.contains('fs'))],
  ['Photo Album','G',()=>setMode('catalog')],['Photo page','E',()=>setMode('edit')],['Looks library','L',()=>setMode('looks')],['Media Pool','',()=>poolBtn.click()],['Inspector','',()=>inspBtn.click()],
@@ -1525,6 +1552,7 @@ document.addEventListener('keydown',e=>{
   if(!palette.hidden||cropping)return;
   const typing=e.target instanceof Element&&e.target.closest('input:not([type=range]):not([type=checkbox]),textarea,select,[contenteditable=true]');
   if(ctrl&&!e.altKey&&(k==='z'||k==='y')){if(typing)return;e.preventDefault();step(k==='y'||e.shiftKey?1:-1);return}
+  if(ctrl&&!e.altKey&&k==='s'){e.preventDefault();if(!e.repeat)(e.shiftKey?saveAsBtn:saveBtn).click();return}  // Save / Save as
   if(typing||ctrl||e.altKey)return;
   if(e.key==='Escape'&&body.classList.contains('fs')){e.preventDefault();setFullscreen(false);return}
   if(e.key==='Tab'&&body.classList.contains('fs')){e.preventDefault();body.classList.toggle('fs-panel');return}

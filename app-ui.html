@@ -84,22 +84,25 @@ window.nativeConfirm=(text,opts={})=>messageDialog({kind:'confirm',text,title:op
 window.nativeAlert=(text,opts={})=>messageDialog({kind:'alert',text,title:opts.title,level:opts.level||'info',okLabel:opts.okLabel}).then(()=>{});
 // Undo bar: removals happen at once, and a slim bar under the window's top edge names what went with an UNDO button
 // for a few seconds (pointer or focus on it pauses the clock; Ctrl+Z undoes too). One bar at a time: a new one settles
-// the previous. OctaneUndo.show({text, name, undo, expire, ms}): undo() if UNDO is pressed, else expire().
+// the previous. OctaneUndo.show({text, name, after, undo, expire, ms}): undo() if UNDO is pressed, else expire().
+// Without undo it is a plain notice (no UNDO button), e.g. where a saved file went.
 let undoNow=null;
-window.OctaneUndo={show({text,name,undo,expire,ms=8000}){
+window.OctaneUndo={show({text,name,after,undo,expire,ms=8000}){
   if(undoNow)undoNow.settle(false);
   const bar=document.createElement('div');bar.className='undo-bar';bar.setAttribute('role','status');bar.setAttribute('aria-live','polite');
   bar.innerHTML='<span class="undo-text"></span><button type="button" class="undo-btn">UNDO</button><button type="button" class="undo-close" aria-label="Dismiss" title="Dismiss"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button><i class="undo-timer"></i>';
   const label=bar.querySelector('.undo-text');label.append(text);
   if(name){const b=document.createElement('b');b.textContent=name;label.append(' ',b)}
+  if(after)label.append(' '+after);
+  if(!undo)bar.querySelector('.undo-btn').remove();
   label.title=label.textContent;bar.querySelector('.undo-timer').style.animationDuration=ms+'ms';
   let done=false;
-  const entry={settle(undone){
+  const entry={undoable:!!undo,settle(undone){
     if(done)return;done=true;clearTimeout(timer);if(undoNow===entry)undoNow=null;
     bar.classList.remove('show');setTimeout(()=>bar.remove(),220);
     try{const r=(undone?undo:expire)?.();if(r&&r.catch)r.catch(e=>console.warn(e))}catch(e){console.warn(e)}
   }};
-  bar.querySelector('.undo-btn').onclick=()=>entry.settle(true);
+  const undoBtn=bar.querySelector('.undo-btn');if(undoBtn)undoBtn.onclick=()=>entry.settle(true);
   bar.querySelector('.undo-close').onclick=()=>entry.settle(false);
   // the clock: a timer (it keeps running in a hidden window), paused while the pointer or focus is on the bar
   let left=ms,since=0,timer=null;
@@ -111,7 +114,7 @@ window.OctaneUndo={show({text,name,undo,expire,ms=8000}){
   undoNow=entry;return entry;
 }};
 document.addEventListener('keydown',e=>{
-  if(!undoNow||!(e.ctrlKey||e.metaKey)||e.shiftKey||e.altKey||e.key.toLowerCase()!=='z')return;
+  if(!undoNow?.undoable||!(e.ctrlKey||e.metaKey)||e.shiftKey||e.altKey||e.key.toLowerCase()!=='z')return;
   if(e.target instanceof Element&&e.target.closest('input,textarea,select,[contenteditable=true]'))return;
   e.preventDefault();e.stopImmediatePropagation();undoNow.settle(true);
 },true);

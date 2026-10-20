@@ -434,13 +434,13 @@ $('import').onclick=pickAndImport;$('emptyImport').onclick=pickAndImport;
 // When that folder is missing, Octane asks where to save once and remembers the answer for the next export.
 // Export drawer: Save puts the file in Pictures\Octane_Exports (the first Save creates it); Save As… runs the same
 // export and lets the Windows Save dialog pick the folder and name.
-let exportSaveAs=false;
+let exportSaveAs=false,exportLastSaved=null;  // the last file saved: {path, folder, name} (the top bar's Save reads it)
 async function saveExport(what,name){
  const ticket=typeof what==='string',q=(ticket?'ticket='+encodeURIComponent(what.split('/').pop()):'name='+encodeURIComponent(name))+(exportSaveAs?'&saveAs=1':'');
  if(exportSaveAs)$('exportStatus').textContent='Choose where to save…';
  const r=await(await api('/api/export/save?'+q,ticket?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:what})).json();
  if(r.cancelled)throw Error('Save As cancelled: nothing was saved.');
- return r;
+ exportLastSaved=r;return r;
 }
 (()=>{const save=$('doExport');if(!save)return;save.textContent='Save';const as=document.createElement('button');as.type='button';as.id='exportSaveAs';as.textContent='Save As…';
  as.title='Choose the folder and file name';save.before(as);
