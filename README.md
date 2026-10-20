@@ -237,8 +237,8 @@ Modelled on the DaVinci Resolve Photo page:
   fetches a new region once the view settles (wheel ticks are coalesced). On a 24 MP A7C file: first zoom ~1.5 s
   (~3.3 s if the RAW has not been decoded at full size yet), then ~0.2 s per pan, ~4 ms per slider redraw. The
   full-resolution RAW decode is cached as well, so exports and the CPU fallback re-use it.
-- **Crop ratios** (Source Cropping and the crop bar): Free, Original; **Instagram** square 1:1, portrait 4:5, profile
-  grid 3:4, landscape 1.91:1, Story / Reel 9:16 (with the 1080 px target size and a warning when the crop is smaller);
+- **Crop ratios** (Source Cropping and the crop bar): Free, Original; **Instagram** square 1:1, portrait 4:5 and
+  landscape 16:9, the only shapes Instagram offers (with the 1080 px target size and a warning when the crop is smaller);
   **photo / print** 3:2, 4:3, 5:4, 7:5, 14:11, 16:10, 16:9, Letter, A-series √2; **panorama / cinema** 2:1, 2.39:1,
   65:24 (XPan), 3:1. Print and panorama ratios follow the photo's orientation; ⇄ (or X while cropping) swaps.
   Dragging a corner, an edge or a new box in the viewer holds the ratio; switching ratio keeps the crop's centre and size.
@@ -729,11 +729,10 @@ exports into an Instagram carousel ready to post. Run `Instagram Carousel.bat` a
 its window, in carousel order.
 
 What it makes:
-- Up to 20 slides in one shape, because Instagram crops every slide to the first one's shape:
-  - **4:5** (1080 × 1350), the default; it works everywhere;
-  - **3:4** (1080 × 1440), which matches the profile grid;
+- Up to 20 slides in one shape, because Instagram crops every slide to the first one's shape. Instagram offers three:
+  - **4:5** (1080 × 1350), the default; it fills the most screen;
   - **1:1** (1080 × 1080);
-  - **1.91:1** (1080 × 566).
+  - **16:9** (1080 × 608).
 - **Fit:** *Fill* crops to the shape from the centre. *White border* or *Black border* keeps the whole photo, with an
   optional 3% or 6% margin.
 - **Panorama:** one wide photo is split seamlessly across 2–20 slides.

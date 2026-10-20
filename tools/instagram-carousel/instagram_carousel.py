@@ -366,7 +366,7 @@ class App:
         shape_row = tk.Frame(opts, bg=PANEL)
         shape_row.grid(row=0, column=1, sticky="w")
         self._segmented(shape_row, self.shape, [(k, k) for k in cr.SHAPES]).pack(side="left")
-        tk.Label(shape_row, text="4:5 suits most feeds · 3:4 matches the profile grid", font=self.f_small, fg=FAINT,
+        tk.Label(shape_row, text="Instagram offers 4:5, 1:1 and 16:9 · 4:5 fills the most screen", font=self.f_small, fg=FAINT,
                  bg=PANEL).pack(side="left", padx=(px(12), 0))
         label(1, "Fit")
         fit_row = tk.Frame(opts, bg=PANEL)

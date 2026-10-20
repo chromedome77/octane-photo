@@ -31,7 +31,7 @@ except ImportError:  # HEIC then reads as "can't open"
     pillow_heif = None
 
 INSTAGRAM_URL = "https://www.instagram.com/"
-SHAPES = {"4:5": (1080, 1350), "3:4": (1080, 1440), "1:1": (1080, 1080), "1.91:1": (1080, 566)}
+SHAPES = {"4:5": (1080, 1350), "1:1": (1080, 1080), "16:9": (1080, 608)}  # the only shapes Instagram offers
 FITS = {"crop": None, "white": (255, 255, 255), "black": (0, 0, 0)}  # border colour per fit mode
 MAX_SLIDES = 20
 KINDS = {".heic": "HEIF", ".heif": "HEIF", ".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG"}

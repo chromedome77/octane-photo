@@ -17,7 +17,7 @@ instagram.com so you can post it yourself.
 
   | Option | What it does |
   | --- | --- |
-  | `--aspect 4:5\|3:4\|1:1\|1.91:1` | Slide shape. The default is 4:5. |
+  | `--aspect 4:5\|1:1\|16:9` | Slide shape, one of the three Instagram offers. The default is 4:5. |
   | `--fit crop\|white\|black` | Fill and crop, or keep the whole photo inside a white or black border. |
   | `--margin PERCENT` | With a border: space around the photo, in percent of the slide width. |
   | `--panorama [N]` | Split one wide photo across N slides. Without N, the tool picks the number from the photo's width. |
@@ -39,10 +39,9 @@ instagram.com so you can post it yourself.
 
   | Shape | Size | Notes |
   | --- | --- | --- |
-  | 4:5 | 1080 × 1350 | The default; works everywhere. |
-  | 3:4 | 1080 × 1440 | Matches the profile grid. |
+  | 4:5 | 1080 × 1350 | The default; fills the most screen. |
   | 1:1 | 1080 × 1080 | |
-  | 1.91:1 | 1080 × 566 | |
+  | 16:9 | 1080 × 608 | |
 
   A carousel holds up to 20 photos. If you add more, only the first 20 are used, and the tool says so.
 - **Fit:**
