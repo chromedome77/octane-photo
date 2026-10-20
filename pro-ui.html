@@ -5,7 +5,7 @@
      Existing controls are moved into the sections (their listeners stay attached); new tools are built here. -->
 <style id="proStyle">
 :root{--bg:#1c1c1c;--bar:#1f1f1f;--panel:#282828;--line:#151515;--sep:#3a3a3a;--text:#d4d4d4;--dim:#9c9c9c;--faint:#6f6f6f;
-  --accent:#e2453c;--tab:#e2453c;--sel:#e0773a;--knob:#8f8f8f;--track:#4a4a4a;--box:#1a1a1a;--box-line:#3c3c3c;--viewer:#1b1b1b;
+  --accent:#ff7a2c;--tab:#ff7a2c;--sel:#ff7a2c;--knob:#8f8f8f;--track:#4a4a4a;--box:#1a1a1a;--box-line:#3c3c3c;--viewer:#1b1b1b;
   --font-ui:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;--font-display:"Bahnschrift","Segoe UI",sans-serif;
   --acrylic:rgba(36,36,38,.78);--acrylic-blur:blur(24px) saturate(140%)}
 body.pro{margin:0;height:100dvh;overflow:hidden;display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:12px/1.35 var(--font-ui);-webkit-font-smoothing:antialiased}
@@ -110,7 +110,7 @@ body.pro .inspector>:not(.insp){display:none!important}
 /* Export drawer: frame switch for the single-photo formats */
 body.pro #exportDialog .export-settings label.export-frame{display:flex;align-items:center;gap:8px;margin:8px 0 4px;color:#cfcfcf;font-size:12px;cursor:pointer}
 body.pro #exportDialog .export-settings label.export-frame[hidden]{display:none}
-body.pro #exportDialog .export-frame input{appearance:auto;-webkit-appearance:checkbox;flex:none;width:14px;height:14px;margin:0;accent-color:#e0773a;border:0;background:none;box-shadow:none;transform:none}
+body.pro #exportDialog .export-frame input{appearance:auto;-webkit-appearance:checkbox;flex:none;width:14px;height:14px;margin:0;accent-color:var(--sel);border:0;background:none;box-shadow:none;transform:none}
 body.pro #exportDialog .export-frame input::after{display:none}
 body.pro #exportDialog .export-frame small{margin-left:auto;color:var(--faint);font-size:11px;text-transform:capitalize}
 /* Export drawer: photo picker for the filmstrip exports */
@@ -334,7 +334,13 @@ body.pro #exportDialog .dialog-head h2{font-size:16px;margin:2px 0 0}
 body.pro #exportDialog .export-settings label{display:grid;gap:5px;font-size:12px;color:#c9c9c9;margin:0 0 12px}
 body.pro #exportDialog .export-settings select{width:100%}
 body.pro #exportDialog .dialog-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px}
-body.pro #exportDialog #doExport{min-height:28px;padding:0 16px;background:#3b3b3b;color:#fff}
+body.pro #exportDialog #doExport{min-height:28px;padding:0 16px;background:var(--sel);border-color:var(--sel);color:#000;font-weight:600}
+body.pro #exportDialog #doExport:hover:not(:disabled){background:#ff8f4a;border-color:#ff8f4a;color:#000}
+body.pro #exportDialog #doExport:active:not(:disabled){background:#e9671e;border-color:#e9671e}
+body.pro #exportDialog #doExport:disabled{background:var(--sel);color:#000;opacity:.45}
+body.pro #exportDialog .export-dest{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;font-size:12px;color:var(--faint)}
+body.pro #exportDialog .export-dest b{color:var(--text);font-weight:600}
+body.pro #exportDialog .export-dest button{min-height:22px;padding:0 10px;font-size:12px}
 body.pro #exportDialog .space-note{font-size:11px;color:var(--faint);line-height:1.45;margin:-6px 0 12px}
 body.pro .context-menu{background:var(--acrylic)!important;backdrop-filter:var(--acrylic-blur);border-color:#ffffff1c!important}
 
@@ -1414,7 +1420,7 @@ function drawZoneHistogram(x,bins,W,H,top){
     x.fillStyle=z%2?'#181818':'#121212';x.fillRect(l,top-22,r-l,y0-top+22);
     x.fillStyle=`rgb(${g},${g},${g})`;x.fillRect(l,y0+3,r-l,12);
     x.fillStyle=z===5?'#e0b030':'#9a9a9a';x.fillText(ROMAN[z],(l+r)/2,H-4);
-    if(G.zoneHover===z+1){x.fillStyle='#e2453c40';x.fillRect(l,top-22,r-l,y0-top+22)}
+    if(G.zoneHover===z+1){x.fillStyle='#ff7a2c40';x.fillRect(l,top-22,r-l,y0-top+22)}
   }
   x.fillStyle='#dcdcdc99';x.beginPath();x.moveTo(8,y0);for(let i=0;i<256;i++)x.lineTo(xx(i),y0-Math.min(1,lum[i]/max)*(y0-top));x.lineTo(W-8,y0);x.fill();
   x.strokeStyle='#f2f2f2';x.lineWidth=1.4;x.beginPath();for(let i=0;i<256;i++)i?x.lineTo(xx(i),y0-Math.min(1,lum[i]/max)*(y0-top)):x.moveTo(xx(i),y0-Math.min(1,lum[i]/max)*(y0-top));x.stroke();x.lineWidth=1;

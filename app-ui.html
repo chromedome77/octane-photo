@@ -7,18 +7,18 @@
 .msg-dialog .msg-title{flex:1;min-width:0;margin:0;font:600 13px/1 "Bahnschrift","Segoe UI",sans-serif;letter-spacing:.02em;color:#ececec;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .msg-dialog .msg-body{display:flex;gap:14px;align-items:flex-start;padding:18px 18px 16px}
 .msg-dialog .msg-icon{flex:none;width:24px;height:24px;margin-top:1px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-.msg-dialog .msg-icon.question,.msg-dialog .msg-icon.info{color:#e0773a}
+.msg-dialog .msg-icon.question,.msg-dialog .msg-icon.info{color:var(--sel,#ff7a2c)}
 .msg-dialog .msg-icon.warning{color:#e3b341}
 .msg-dialog .msg-icon.error,.msg-dialog .msg-icon.danger{color:#e2453c}
 .msg-dialog .msg-text{margin:0;white-space:pre-line;overflow-wrap:anywhere;color:#dadada}
 .msg-dialog .msg-foot{display:flex;justify-content:flex-end;gap:8px;padding:12px 16px;background:#232323;border-top:1px solid #1b1b1b}
 .msg-dialog .msg-btn{min-width:84px;height:30px;min-height:30px;padding:0 16px;border-radius:4px;border:1px solid #474747;background:#353535;color:#e2e2e2;font:500 12px "Segoe UI Variable Text","Segoe UI",sans-serif;cursor:pointer;box-shadow:none}
 .msg-dialog .msg-btn:hover{background:#3e3e3e;border-color:#555}
-.msg-dialog .msg-btn.primary{background:#e0773a;border-color:#e0773a;color:#fff}
-.msg-dialog .msg-btn.primary:hover{background:#ea8649;border-color:#ea8649}
+.msg-dialog .msg-btn.primary{background:var(--sel,#ff7a2c);border-color:var(--sel,#ff7a2c);color:#000;font-weight:600}
+.msg-dialog .msg-btn.primary:hover{background:#ff8f4a;border-color:#ff8f4a}
 .msg-dialog .msg-btn.danger{background:#e2453c;border-color:#e2453c;color:#fff}
 .msg-dialog .msg-btn.danger:hover{background:#ec574e;border-color:#ec574e}
-.msg-dialog .msg-btn:focus-visible,.msg-dialog .msg-close:focus-visible{outline:2px solid #e0773a;outline-offset:2px}
+.msg-dialog .msg-btn:focus-visible,.msg-dialog .msg-close:focus-visible{outline:2px solid var(--sel,#ff7a2c);outline-offset:2px}
 .msg-dialog .msg-close{display:inline-grid;place-items:center;flex:none;width:28px;height:28px;min-height:28px;padding:0;border:0;border-radius:4px;background:transparent;color:#a8a8a8;cursor:pointer}
 .msg-dialog .msg-close:hover{background:#ffffff14;color:#fff}
 .msg-dialog .msg-close svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round}

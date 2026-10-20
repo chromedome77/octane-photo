@@ -346,6 +346,8 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path=='/api/import':return self.import_raw(parsed)
             if parsed.path=='/api/import/pick':return self.pick_import_files()
             if parsed.path=='/api/reveal':return self.reveal_original()
+            if parsed.path=='/api/export/folder':return self.export_folder_post()
+            if parsed.path=='/api/export/save':return self.save_export(parsed)
             if parsed.path=='/api/ui/message':return self.ui_message()
             if parsed.path.startswith('/api/ai/'):return self.ai_post(parsed)
             if parsed.path.startswith('/api/profiles/'):return self.profiles_post(parsed)
@@ -773,6 +775,48 @@ class Handler(BaseHTTPRequestHandler):
         data=self.rfile.read(n)
         try:return self.send(film.STORE.add(data,parse_qs(parsed.query).get('name',[''])[0]))
         except film.LutError as e:raise ValueError(str(e))
+    def export_folder_post(self):
+        """The folder exports are saved to ({choose: true} asks with the folder dialog and remembers the answer)."""
+        if self.read_json().get('choose'):
+            chosen=(FOLDER_CHOOSER or choose_folder_dialog)('Choose where Octane saves exports')
+            if not chosen:return self.send({'cancelled':True})
+            path=Path(chosen).expanduser().resolve()
+            if not path.is_dir() or not os.access(path,os.W_OK):raise ValueError('Choose a folder Octane can write to.')
+            if inside(path,LIB) or inside(LIB,path):raise ValueError('Choose a folder outside the Octane working library.')
+            EXPORT_SETTINGS.parent.mkdir(parents=True,exist_ok=True);atomic_json(EXPORT_SETTINGS,{'folder':str(path)})
+        folder=export_folder()
+        return self.send({'folder':str(folder),'name':folder.name or str(folder),'exists':folder.is_dir()})
+    def save_export(self,parsed):
+        """Export without a save dialog: the prepared file (ticket) or the posted bytes (filmstrips, collages) go
+        straight into the export folder under a free name. A missing folder is reported, not created, so the page
+        can ask where to save; the prepared file then waits for the retry."""
+        query=parse_qs(parsed.query);ticket=query.get('ticket',[''])[0];folder=export_folder()
+        if ticket:
+            with LOCK:item=EXPORTS.get(ticket)
+            if not item or item[2]<time.time():raise ValueError('Export expired. Please try again.')
+            filename=item[3]
+        else:
+            filename=query.get('name',['export'])[0];n=int(self.headers.get('Content-Length','0'))
+            if not 0<n<=600*1024*1024:raise ValueError('Nothing to save.')
+        if not folder.is_dir() or not os.access(folder,os.W_OK):
+            if not ticket:self.rfile.read(n)
+            return self.send({'needFolder':True,'folder':str(folder)})
+        name=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',Path(filename).name).strip(' .') or 'export'
+        stem,ext=os.path.splitext(name);target=folder/name;k=2
+        while target.exists():target=folder/f'{stem} ({k}){ext}';k+=1
+        if ticket:
+            with LOCK:item=EXPORTS.pop(ticket,None)
+            if not item:raise ValueError('Export expired. Please try again.')
+            try:shutil.move(str(item[0]),str(target))
+            finally:shutil.rmtree(item[1],ignore_errors=True)
+        else:
+            with target.open('xb') as out:
+                remaining=n
+                while remaining:
+                    chunk=self.rfile.read(min(1024*1024,remaining))
+                    if not chunk:raise ValueError('Incomplete export')
+                    out.write(chunk);remaining-=len(chunk)
+        return self.send({'path':str(target),'folder':str(folder),'name':target.name})
     def import_raw(self,parsed):
         query=parse_qs(parsed.query);pick=query.get('pick',[''])[0];source=None
         if pick:   # a file chosen in pick_import_files: read from disk and remember where it came from
@@ -857,6 +901,16 @@ def choose_files_dialog(prompt):
                           creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     if result.returncode:raise OSError('Could not open the file chooser.')
     return [line for line in result.stdout.splitlines() if line.strip()] or None
+
+EXPORT_SETTINGS = Path(os.environ.get('OCTANE_HOME') or Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'Octane') / 'export.json'
+
+def export_folder():
+    """Where exports are saved: the folder chosen last time, else ~/Pictures."""
+    try:
+        saved=json.loads(EXPORT_SETTINGS.read_text()).get('folder')
+        if saved:return Path(saved)
+    except (OSError,ValueError):pass
+    return Path.home()/'Pictures'
 
 def remember_source(record,meta,source):
     """Record where a photo came from when an import finds it already in the library without a source (callers
