@@ -1012,6 +1012,28 @@ def icc_transform(icc):
     return 'converted', curves, None if np.abs(m - np.eye(3)).max() < 1e-6 else m.astype(np.float32)
 
 
+# Adobe RGB (1998) by its specification (primaries, D65 white, gamma 563/256), for camera JPEGs that carry no profile.
+_ADOBE_XY = np.array([[0.64, 0.33], [0.21, 0.71], [0.15, 0.06]])
+_ADOBE_XYZ = np.stack([_ADOBE_XY[:, 0] / _ADOBE_XY[:, 1], np.ones(3), (1 - _ADOBE_XY.sum(axis=1)) / _ADOBE_XY[:, 1]])
+_ADOBE_XYZ = _ADOBE_XYZ * np.linalg.solve(_ADOBE_XYZ, SRGB_TO_XYZ.sum(axis=1))  # scaled so white is sRGB's D65
+ADOBE_RGB = ([lambda x: np.power(np.maximum(x, 0), 563 / 256).astype(np.float32)] * 3,
+             (np.linalg.inv(SRGB_TO_XYZ) @ _ADOBE_XYZ).astype(np.float32))
+
+
+def exif_adobe_rgb(im):
+    """True when a JPEG's EXIF marks it Adobe RGB the DCF 2.0 way, as cameras in Adobe RGB mode do instead of embedding
+    a profile: ColorSpace 0xFFFF (Uncalibrated) and InteropIndex 'R03' (an option file, usually named _DSC....JPG)."""
+    try:
+        ex = im.getexif()
+        exif = ex.get_ifd(0x8769)
+        if exif.get(0xA001) != 0xFFFF or 0xA005 not in exif:
+            return False
+        index = ex.get_ifd(0xA005).get(0x0001)
+        return (index.decode('latin-1') if isinstance(index, bytes) else str(index)).strip('\x00 ') == 'R03'
+    except Exception:
+        return False
+
+
 def orient(arr, o):
     """EXIF orientation 1-8 applied to an H x W (x C) array, as ImageOps.exif_transpose does."""
     arr = {2: lambda a: a[:, ::-1], 3: lambda a: a[::-1, ::-1], 4: lambda a: a[::-1], 5: lambda a: a.swapaxes(0, 1),
@@ -1542,6 +1564,8 @@ class Engine:
             # The embedded profile (Pillow joins a multi-segment APP2), used only when it describes the decoded colours.
             icc = im.info.get('icc_profile') or None
             space = {'L': b'GRAY', 'RGB': b'RGB ', 'CMYK': b'CMYK'}.get(im.mode)
+            # No profile, but the camera's EXIF says Adobe RGB (DCF option file).
+            adobe = not icc and space == b'RGB ' and exif_adobe_rgb(im)
             im = ImageOps.exif_transpose(im)
             if im.mode == 'CMYK' and icc and icc[16:20] == space:
                 try:
@@ -1559,16 +1583,19 @@ class Engine:
         # Adobe RGB, Display P3, ProPhoto...: converted exactly like a PNG / TIFF. sRGB, untagged and unread profiles
         # keep the plain sRGB decode.
         state, curves, matrix = icc_transform(icc) if icc and icc[16:20] == space else ('unread' if icc else 'none', None, None)
+        if adobe:
+            state, curves, matrix = 'exif', *ADOBE_RGB
         name = (icc_name(icc) if icc else None) or 'Embedded ICC profile'
         meta = {'width': im.size[0], 'height': im.size[1], 'camera': exif.pop('camera', None) or 'JPEG image',
                 'decoder': 'Pillow JPEG', 'format': 'JPEG', 'lensCorrectionSupported': False,
                 'lensCorrectionDefault': False, 'raw9Available': False, 'rawNoiseSupported': False,
                 'lens': exif.pop('lens', None) or 'Lens not recorded', 'workingSpace': WORKING_SPACE,
-                'colorProfile': {'converted': name + ' (embedded, converted)', 'unread': name + ' (embedded, read as sRGB)'}.get(
+                'colorProfile': {'converted': name + ' (embedded, converted)', 'unread': name + ' (embedded, read as sRGB)',
+                                 'exif': 'Adobe RGB (1998) (EXIF colour space, converted)'}.get(
                     state, 'sRGB (display-referred source)')}
         meta.update(exif)
         self._tidy(meta)
-        if state == 'converted':
+        if state in ('converted', 'exif'):
             return Raster(np.asarray(im, dtype=np.uint8), curves, matrix), meta
         return im, meta
 

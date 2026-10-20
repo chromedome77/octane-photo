@@ -22,9 +22,11 @@ copy is saved as `name (2)`. **Save As…** opens the Windows Save dialog for an
 (standard view, no RAW baseline exposure) and open at full resolution, so 100% zoom shows their own pixels: 16-bit
 PNG and TIFF keep 16 bits, a 32-bit float TIFF is read as linear light, and transparent areas show on white. An
 embedded matrix ICC profile (Adobe RGB, ProPhoto, Display P3, grey gamma) is converted in every format, JPEG
-included (within one 8-bit level of LittleCMS), and a CMYK JPEG or TIFF with a profile goes through LittleCMS. sRGB
-and untagged files are read as sRGB, as before; the File panel's Profile line names the embedded profile. A GIF
-opens its first frame.
+included (within one 8-bit level of LittleCMS), and a CMYK JPEG or TIFF with a profile goes through LittleCMS. A
+camera JPEG shot in Adobe RGB mode usually has no profile, only EXIF ColorSpace Uncalibrated (0xFFFF) with
+InteropIndex R03 (a DCF option file, `_DSC` names): that exact pair is read as Adobe RGB (1998), also within one
+level of LittleCMS. Other sRGB and untagged files are read as sRGB, as before; the File panel's Profile line names
+the embedded profile, or says the colour space came from EXIF. A GIF opens its first frame.
 A PDF opens its first page, drawn once by Windows' own PDF engine at 300 dpi, or at the resolution of its largest
 picture when that is higher (a photo saved as a PDF keeps every pixel); the drawing is kept beside the original
 as `pdf_page.png`.
