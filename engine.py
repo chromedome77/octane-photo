@@ -1539,18 +1539,37 @@ class Engine:
             if w < 1 or w * h > MAX_PIXELS:
                 raise EngineError('Unsupported JPEG dimensions')
             exif = self._exif(path)
-            im = ImageOps.exif_transpose(im).convert('RGB')
+            # The embedded profile (Pillow joins a multi-segment APP2), used only when it describes the decoded colours.
+            icc = im.info.get('icc_profile') or None
+            space = {'L': b'GRAY', 'RGB': b'RGB ', 'CMYK': b'CMYK'}.get(im.mode)
+            im = ImageOps.exif_transpose(im)
+            if im.mode == 'CMYK' and icc and icc[16:20] == space:
+                try:
+                    from PIL import ImageCms
+                    im = ImageCms.profileToProfile(im, ImageCms.ImageCmsProfile(io.BytesIO(icc)),
+                                                   ImageCms.createProfile('sRGB'), outputMode='RGB')
+                    icc = space = None
+                except Exception:
+                    pass
+            im = im.convert('RGB')
         except EngineError:
             raise
         except Exception:
             raise EngineError('This file is not a valid JPEG.')
+        # Adobe RGB, Display P3, ProPhoto...: converted exactly like a PNG / TIFF. sRGB, untagged and unread profiles
+        # keep the plain sRGB decode.
+        state, curves, matrix = icc_transform(icc) if icc and icc[16:20] == space else ('unread' if icc else 'none', None, None)
+        name = (icc_name(icc) if icc else None) or 'Embedded ICC profile'
         meta = {'width': im.size[0], 'height': im.size[1], 'camera': exif.pop('camera', None) or 'JPEG image',
                 'decoder': 'Pillow JPEG', 'format': 'JPEG', 'lensCorrectionSupported': False,
                 'lensCorrectionDefault': False, 'raw9Available': False, 'rawNoiseSupported': False,
                 'lens': exif.pop('lens', None) or 'Lens not recorded', 'workingSpace': WORKING_SPACE,
-                'colorProfile': 'sRGB (display-referred source)'}
+                'colorProfile': {'converted': name + ' (embedded, converted)', 'unread': name + ' (embedded, read as sRGB)'}.get(
+                    state, 'sRGB (display-referred source)')}
         meta.update(exif)
         self._tidy(meta)
+        if state == 'converted':
+            return Raster(np.asarray(im, dtype=np.uint8), curves, matrix), meta
         return im, meta
 
     def _decode_image(self, path, r, limit):
