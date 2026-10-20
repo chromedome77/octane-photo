@@ -237,9 +237,9 @@ Modelled on the DaVinci Resolve Photo page:
   fetches a new region once the view settles (wheel ticks are coalesced). On a 24 MP A7C file: first zoom ~1.5 s
   (~3.3 s if the RAW has not been decoded at full size yet), then ~0.2 s per pan, ~4 ms per slider redraw. The
   full-resolution RAW decode is cached as well, so exports and the CPU fallback re-use it.
-- **Crop ratios** (Source Cropping and the crop bar): **Custom** and Instagram's **1:1**, **4:5** and **16:9** (the
-  only shapes Instagram offers, with the 1080 px target size and a warning when the crop is smaller) are buttons up
-  front; **More** opens a curtain with Original (As Shot), **photo / print** 3:2, 4:3, 5:4, 7:5, 14:11, 16:10, 16:9, Letter, A-series √2; **panorama / cinema** 2:1, 2.39:1,
+- **Crop ratios** (Source Cropping and the crop bar): **Custom** and Instagram's **Original** (the photo's own shape,
+  held between 4:5 and 1.91:1), **1:1**, **4:5** and **16:9** (with the 1080 px target size and a warning when the crop
+  is smaller) are buttons up front; **More ratios** opens a curtain with As shot (exact shape), **photo / print** 3:2, 4:3, 5:4, 7:5, 14:11, 16:10, 16:9, Letter, A-series √2; **panorama / cinema** 2:1, 2.39:1,
   65:24 (XPan), 3:1. Print and panorama ratios follow the photo's orientation; ⇄ (or X while cropping) swaps.
   Dragging a corner, an edge or a new box in the viewer holds the ratio; switching ratio keeps the crop's centre and size.
 - **Inspector** (right): **RAW / Photo / Effects / File** tabs with the scopes on top. A **search box** (Ctrl+F)

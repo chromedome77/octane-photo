@@ -206,12 +206,18 @@ body.pro .ratio-curtain.open{grid-template-rows:1fr}
 body.pro .ratio-curtain>div{min-height:0;overflow:hidden}
 body.pro .ratio-curtain .ratio-group{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:6px 0 2px}
 body.pro .ratio-curtain .ratio-group>span{flex:0 0 100%;color:var(--faint,#8a8a8a);font-size:11px;letter-spacing:.02em}
-body.pro .insp .ratio-curtain{grid-column:1/-1;margin:-2px 0 4px 30%}
+body.pro .insp .ratio-curtain{grid-column:2/-1;margin:0 0 4px}
 body.pro .ratio-curtain.floating{position:absolute;left:0;bottom:calc(100% + 16px);z-index:30;width:300px;padding:0 10px;background:#262626;border:1px solid #3c3c3c;border-radius:6px;box-shadow:0 14px 36px #000b}
 body.pro .ratio-curtain.floating.open{padding:4px 10px 8px}
 body.pro #cropActions .ratio-picker{flex:0 1 auto}
 body.pro #cropActions .ratio-chip{height:30px;min-height:30px;padding:0 10px;font-size:12px}
 body.pro #cropActions .ratio-more{max-width:120px}
+body.pro .ratio-more-link{grid-column:2/-1;justify-self:start;display:inline-flex;align-items:center;gap:5px;height:20px;min-height:20px;margin-top:-3px;padding:0 2px;border:0;background:transparent;color:var(--faint,#8a8a8a);font-size:11px;box-shadow:none;cursor:pointer}
+body.pro .ratio-more-link:hover{color:#fff}
+body.pro .ratio-more-link[aria-pressed=true]{color:var(--sel)}
+body.pro .ratio-more-link::after{content:'';width:4px;height:4px;margin-top:-3px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);transition:transform .15s ease}
+body.pro .ratio-more-link[aria-expanded=true]::after{margin-top:2px;transform:rotate(-135deg)}
+body.pro .insp .ratio-chip{padding:0 5px}
 body.pro #cropActions .ratio-flip{width:30px;min-width:30px;padding:0}
 body.pro #cropActions .crop-keep{display:inline-flex;align-items:center;gap:6px;padding:0 4px;color:#cfcfcf;font-size:12px;white-space:nowrap;cursor:pointer}
 body.pro #cropActions .crop-keep input{appearance:auto;-webkit-appearance:checkbox;width:13px;height:13px;margin:0;accent-color:#bbb;border:0;background:none;box-shadow:none;transform:none}
@@ -631,12 +637,13 @@ section({id:'lens',tab:'raw',title:'Lens Corrections',keys:['distortion','lensVi
 }});
 
 // ---------------------------------------------------------------- Photo tab
-// Crop ratios: Instagram (posts are 1080 px wide, and its crop offers only 1:1, 4:5 and 16:9), photo and
-// print, panorama and cinema. `r` is width / height as named. Print and panorama ratios follow the photo's
+// Crop ratios: Instagram (posts are 1080 px wide; its crop offers Original, which keeps the photo's shape between 4:5
+// and 1.91:1, and 1:1, 4:5, 16:9), photo and print, panorama and cinema. `r` is width / height as named, `range`
+// the [tallest, widest] a photo's own shape may be. Print and panorama ratios follow the photo's
 // orientation, Instagram ones keep theirs; the swap button (X while cropping) turns any of them round.
 const CROP_RATIOS=[
-  ['',[{id:'free',label:'Custom'},{id:'shot',label:'Original (As Shot)',shot:true}]],
-  ['Instagram',[{id:'ig-1x1',label:'Square 1:1',r:1,px:[1080,1080]},{id:'ig-4x5',label:'Portrait 4:5',r:4/5,px:[1080,1350]},
+  ['',[{id:'free',label:'Custom'},{id:'shot',label:'As shot',shot:true}]],
+  ['Instagram',[{id:'ig-orig',label:'Original',range:[4/5,1.91]},{id:'ig-1x1',label:'Square 1:1',r:1,px:[1080,1080]},{id:'ig-4x5',label:'Portrait 4:5',r:4/5,px:[1080,1350]},
     {id:'ig-16x9',label:'Landscape 16:9',r:16/9,px:[1080,608]}]],
   ['Photo / print',[{id:'3x2',label:'3:2 (4×6)',r:3/2},{id:'4x3',label:'4:3',r:4/3},{id:'5x4',label:'5:4 (8×10)',r:5/4},{id:'7x5',label:'7:5 (5×7)',r:7/5},
     {id:'14x11',label:'14:11 (11×14)',r:14/11},{id:'16x10',label:'16:10',r:16/10},{id:'16x9',label:'16:9',r:16/9},
@@ -648,12 +655,14 @@ let cropRatio={id:RATIO_BY_ID[store.get('cropRatio','free')]?store.get('cropRati
 function cropAspect(){
   const d=RATIO_BY_ID[cropRatio.id];if(!d||d.id==='free'||!current)return 0;
   const W=current.width||1,H=current.height||1;
-  let r=d.shot?W/H:d.r;
-  if(!d.shot&&!d.px&&H>W)r=1/r;
-  return cropRatio.flip?1/r:r;
+  let r=d.shot||d.range?W/H:d.r;
+  if(!d.shot&&!d.range&&!d.px&&H>W)r=1/r;
+  if(cropRatio.flip)r=1/r;
+  return d.range?Math.min(d.range[1],Math.max(d.range[0],r)):r;  // Instagram Original: the photo's shape, inside Instagram's range
 }
 // Instagram target size (always 1080 px wide), or null.
-function cropTarget(){const d=RATIO_BY_ID[cropRatio.id];if(!d?.px)return null;return cropRatio.flip?[d.px[0],Math.round(d.px[0]/cropAspect())]:d.px}
+function cropTarget(){const d=RATIO_BY_ID[cropRatio.id];if(!d?.px&&!d?.range)return null;if(!d.range&&!cropRatio.flip)return d.px;
+  const h=Math.round(1080/cropAspect());return [1080,Math.abs(h-566)<=1?566:h]}  // 1.91:1 is 1080 x 566 on Instagram
 // The box of aspect r (pixels) with about the same area and centre as crop c, inside the photo.
 function fitAspect(c,r){
   const W=current.width||1,H=current.height||1;c=c||{x:0,y:0,w:1,h:1};
@@ -684,24 +693,25 @@ window.OctaneCrop={constrain:constrainCrop,note:cropNote};
 // Crop ratio picker: Custom (free) and Instagram's three shapes are buttons up front; every other ratio waits behind
 // More, a curtain that opens inline in Source Cropping and as a panel over the viewer in the crop bar. With one of
 // those picked, More shows its name, so the current ratio is always in view.
-const QUICK_RATIOS={free:'Custom','ig-1x1':'1:1','ig-4x5':'4:5','ig-16x9':'16:9'};
-const shortRatio=d=>d.label.split(' ')[0];
+const QUICK_RATIOS={free:'Custom','ig-orig':'Original','ig-1x1':'1:1','ig-4x5':'4:5','ig-16x9':'16:9'};
+const shortRatio=d=>d.shot?'As shot':d.label.split(' ')[0];
 function ratioPicker(floating){
   const quick=Object.entries(QUICK_RATIOS).map(([id,text])=>{const d=RATIO_BY_ID[id];
-    return el('button',{type:'button',class:'ratio-chip','data-ratio':id,text,title:id==='free'?'Custom: any shape':d.label+' · Instagram '+d.px.join(' × ')+' px',onclick:()=>setCropRatio(id,false)})});
-  const more=el('button',{type:'button',class:'ratio-chip ratio-more','aria-expanded':'false','aria-haspopup':'true',title:'More crop ratios: original, photo and print, panorama'});
-  const groups=CROP_RATIOS.map(([group,list])=>[group||'Original',list.filter(d=>!QUICK_RATIOS[d.id])]).filter(([,list])=>list.length);
+    return el('button',{type:'button',class:'ratio-chip','data-ratio':id,text,title:id==='free'?'Custom: any shape':d.range?'Instagram Original: the photo\'s own shape, held between 4:5 and 1.91:1, 1080 px wide':d.label+' · Instagram '+d.px.join(' × ')+' px',onclick:()=>setCropRatio(id,false)})});
+  // More: a button in the crop bar, a "More ratios" link under the buttons in Source Cropping (picker.more)
+  const more=el('button',{type:'button',class:floating?'ratio-chip ratio-more':'ratio-more-link','aria-expanded':'false','aria-haspopup':'true',title:'More crop ratios: as shot, photo and print, panorama'});
+  const groups=CROP_RATIOS.map(([group,list])=>[group||'Exact shape',list.filter(d=>!QUICK_RATIOS[d.id])]).filter(([,list])=>list.length);
   const curtain=el('div',{class:'ratio-curtain'+(floating?' floating':'')},el('div',{},...groups.map(([group,list])=>el('div',{class:'ratio-group'},el('span',{text:group}),
     ...list.map(d=>el('button',{type:'button',class:'ratio-chip','data-ratio':d.id,text:d.label,onclick:()=>{setCropRatio(d.id,false);if(floating)open(false)}}))))));
   const open=v=>{curtain.classList.toggle('open',v);more.setAttribute('aria-expanded',String(v));if(!floating)store.set('ratioMore',v)};
   more.onclick=e=>{e.stopPropagation();open(!curtain.classList.contains('open'))};
-  const picker=el('div',{class:'ratio-picker',role:'group','aria-label':'Crop ratio'},...quick,more);
+  const picker=el('div',{class:'ratio-picker',role:'group','aria-label':'Crop ratio'},...quick,floating?more:null);
   picker.sync=()=>{
     for(const b of [...quick,...curtain.querySelectorAll('[data-ratio]')])b.setAttribute('aria-pressed',String(b.dataset.ratio===cropRatio.id));
     const hidden=!QUICK_RATIOS[cropRatio.id]&&RATIO_BY_ID[cropRatio.id];
-    more.textContent=hidden?shortRatio(hidden):'More';more.setAttribute('aria-pressed',String(!!hidden));
+    more.textContent=floating?(hidden?shortRatio(hidden):'More'):'More ratios'+(hidden?' · '+shortRatio(hidden):'');more.setAttribute('aria-pressed',String(!!hidden));
   };
-  picker.curtain=curtain;picker.sync();
+  picker.curtain=curtain;picker.more=more;picker.sync();
   if(floating){picker.append(curtain);document.addEventListener('pointerdown',e=>{if(!picker.contains(e.target))open(false)});
     picker.addEventListener('keydown',e=>{if(e.key==='Escape'&&curtain.classList.contains('open')){e.stopPropagation();open(false)}})}
   else open(!!store.get('ratioMore',false));
@@ -733,7 +743,7 @@ function syncCropTarget(){
 }
 section({id:'cropping',tab:'photo',title:'Source Cropping',keys:['crop','rotation'],build(b){
   const ratio=ratioPicker(false);ratio.id='cropRatio';
-  const ratioRow=el('div',{class:'row wide ratio-row'},el('span',{class:'row-label',text:'Ratio'}),ratio,flipButton(),ratio.curtain);
+  const ratioRow=el('div',{class:'row wide ratio-row'},el('span',{class:'row-label',text:'Ratio'}),ratio,flipButton(),ratio.more,ratio.curtain);
   const lock=el('input',{type:'checkbox',id:'cropLock',checked:true});
   const sides=['Left','Right','Top','Bottom'].map(side=>{const input=el('input',{type:'range',min:'0',max:'1000',step:'1',value:'0'}),box=el('input',{class:'vbox',type:'text'}),reset=el('button',{type:'button',class:'reset-btn',title:'Reset crop '+side},icon('reset'));
     return {side,k:side[0].toLowerCase(),input,box,reset,row:el('div',{class:'row'},el('span',{class:'row-label',text:'Crop '+side}),input,box,reset)}});
