@@ -16,6 +16,14 @@ is in [update_plans/goal.md](update_plans/goal.md).
 The library (imported working copies, edits, previews) is stored in `%LOCALAPPDATA%\Octane\Library`.
 Originals are never modified. Exports go wherever you choose in the Save dialog.
 
+**What it opens:** camera RAWs and JPEG, plus PNG, TIFF, GIF and PDF. These are display-referred like a JPEG
+(standard view, no RAW baseline exposure) and open at full resolution, so 100% zoom shows their own pixels: 16-bit
+PNG and TIFF keep 16 bits, a 32-bit float TIFF is read as linear light, an embedded matrix ICC profile (Adobe RGB,
+ProPhoto, Display P3, grey gamma) is converted, and transparent areas show on white. A GIF opens its first frame.
+A PDF opens its first page, drawn once by Windows' own PDF engine at 300 dpi, or at the resolution of its largest
+picture when that is higher (a photo saved as a PDF keeps every pixel); the drawing is kept beside the original
+as `pdf_page.png`.
+
 ## How it works
 
 The editor UI runs in WebView2. RAW processing has two stages, and the colour stage is a single GPU shader

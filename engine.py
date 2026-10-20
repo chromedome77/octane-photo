@@ -13,9 +13,13 @@ import io
 import json
 import math
 import mmap
+import os
+import re
 import struct
+import subprocess
 import sys
 import threading
+import uuid
 import zlib
 from collections import OrderedDict, deque
 from pathlib import Path
@@ -29,12 +33,16 @@ import camera_profiles as profiles
 import film
 import heal
 import local_edits
-from gpu_engine import GPU, GpuError, needs_detail
+from gpu_engine import DISPLAY_FORMATS, GPU, GpuError, needs_detail
 
 cv2.setNumThreads(0)  # let OpenCV pick; avoids oversubscription with the server's worker threads
 
 RAW_EXT = {'arw', 'arq', 'sr2', 'srf', 'dng', 'nef', 'nrw', 'cr2', 'cr3', 'crw', 'raf', 'orf', 'rw2', 'pef', 'rwl', 'raw'}
 JPEG_EXT = {'jpg', 'jpeg', 'jpe'}
+# Display-referred like JPEG: PNG, TIFF, GIF (first frame) and PDF (first page, drawn by Windows' PDF engine).
+RASTER_FORMATS = {'png': 'PNG', 'tif': 'TIFF', 'tiff': 'TIFF', 'gif': 'GIF', 'pdf': 'PDF'}
+IMAGE_EXT = JPEG_EXT | set(RASTER_FORMATS)
+PDF_PAGE = 'pdf_page.png'  # a PDF's first page, drawn once and kept beside the original
 MAX_PIXELS = 160_000_000
 LUM2020 = np.array([0.2627002, 0.6779981, 0.0593017], np.float32)
 # LibRaw output is normalised to the largest white-balance multiplier, which leaves mid grey dark; +1.75 EV puts
@@ -913,6 +921,168 @@ def resize_to(img, limit):
     return cv2.resize(img, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
 
 
+# ---------------------------------------------------------------- PNG, TIFF, GIF and PDF sources
+# Display-referred like JPEG (standard view, no baseline exposure) and decoded at full resolution, so the zoomed editor
+# shows their own pixels. 16-bit PNG and TIFF keep 16 bits (OpenCV; Pillow would cut them to 8), a 32-bit float TIFF
+# is read as linear light, an embedded matrix/TRC ICC profile (Adobe RGB, ProPhoto, Display P3, a grey gamma) is
+# converted exactly, and transparent areas are shown on white.
+BRADFORD = np.array([[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]])
+D50_WHITE = np.array([0.9642, 1.0, 0.8249])  # the ICC profile connection space white
+
+
+def _icc_tags(icc):
+    count = struct.unpack('>I', icc[128:132])[0]
+    tags = {}
+    for i in range(min(count, 256)):
+        sig, off, size = struct.unpack('>4sII', icc[132 + 12 * i:144 + 12 * i])
+        tags[sig] = icc[off:off + size]
+    return tags
+
+
+def icc_name(icc):
+    """An ICC profile's description ('Adobe RGB (1998)'), or None."""
+    try:
+        d = _icc_tags(icc).get(b'desc', b'')
+        if d[:4] == b'desc':
+            n = struct.unpack('>I', d[8:12])[0]
+            text = d[12:12 + n].split(b'\0')[0].decode('latin-1')
+        elif d[:4] == b'mluc':
+            n, off = struct.unpack('>II', d[20:28])
+            text = d[off:off + n].decode('utf-16-be')
+        else:
+            return None
+        return text.strip('\x00 ').strip() or None
+    except (struct.error, UnicodeDecodeError):
+        return None
+
+
+def _icc_curve(d):
+    """An ICC curv / para tag -> transfer function from code values to linear light on [0, 1], or None."""
+    if d[:4] == b'curv':
+        n = struct.unpack('>I', d[8:12])[0]
+        if n == 0:
+            return lambda x: np.asarray(x, np.float32)
+        if n == 1:
+            g = struct.unpack('>H', d[12:14])[0] / 256
+            return lambda x: np.power(np.maximum(x, 0), g).astype(np.float32)
+        table = np.frombuffer(d[12:12 + 2 * n], '>u2').astype(np.float32) / 65535
+        grid = np.linspace(0, 1, n, dtype=np.float32)
+        return lambda x: np.interp(x, grid, table).astype(np.float32)
+    if d[:4] == b'para':
+        kind = struct.unpack('>H', d[8:10])[0]
+        n = {0: 1, 1: 3, 2: 4, 3: 5, 4: 7}.get(kind)
+        if n is None:
+            return None
+        p = [struct.unpack('>i', d[12 + 4 * k:16 + 4 * k])[0] / 65536 for k in range(n)] + [0.0] * (7 - n)
+        g, a, b = p[0], (p[1] if n > 1 else 1.0), p[2]
+        zero = -b / a if a else -np.inf
+        # ICC parametric curves 0-4: (a x + b)^g + e from the break on, c x + f below it
+        c, brk, e, f = {0: (0, -np.inf, 0, 0), 1: (0, zero, 0, 0), 2: (0, zero, p[3], p[3]),
+                        3: (p[3], p[4], 0, 0), 4: (p[3], p[4], p[5], p[6])}[kind]
+        return lambda x: np.where(x >= brk, np.power(np.maximum(a * x + b, 0), g) + e, c * x + f).astype(np.float32)
+    return None
+
+
+def icc_transform(icc):
+    """An embedded ICC profile -> (state, curves, matrix). 'converted': a matrix/TRC profile, with per-channel
+    transfer functions to linear light and the 3 x 3 from its primaries to linear sRGB primaries (D50 connection
+    space adapted to D65 by Bradford; None when they are sRGB's). 'srgb': sRGB itself, read exactly like a JPEG.
+    'unread': a profile this reader does not follow (LUT-based), read as sRGB."""
+    try:
+        tags = _icc_tags(icc)
+        if icc[16:20] == b'GRAY':
+            curves, m = [_icc_curve(tags[b'kTRC'])] * 3, np.eye(3)
+        elif icc[16:20] == b'RGB ':
+            if any(tags[t][:4] != b'XYZ ' for t in (b'rXYZ', b'gXYZ', b'bXYZ')):
+                return 'unread', None, None
+            primaries = np.array([struct.unpack('>3i', tags[t][8:20]) for t in (b'rXYZ', b'gXYZ', b'bXYZ')], np.float64).T / 65536
+            curves = [_icc_curve(tags[t]) for t in (b'rTRC', b'gTRC', b'bTRC')]
+            d65 = SRGB_TO_XYZ.sum(axis=1)
+            adapt = np.linalg.inv(BRADFORD) @ np.diag((BRADFORD @ d65) / (BRADFORD @ D50_WHITE)) @ BRADFORD
+            m = np.linalg.inv(SRGB_TO_XYZ) @ adapt @ primaries
+        else:
+            return 'unread', None, None
+    except (KeyError, struct.error, ValueError, np.linalg.LinAlgError):
+        return 'unread', None, None
+    if any(c is None for c in curves):
+        return 'unread', None, None
+    x = np.linspace(0, 1, 65, dtype=np.float32)
+    if np.abs(m - np.eye(3)).max() < 0.01 and all(np.abs(c(x) - srgb_decode(x)).max() < 0.004 for c in curves):
+        return 'srgb', None, None
+    return 'converted', curves, None if np.abs(m - np.eye(3)).max() < 1e-6 else m.astype(np.float32)
+
+
+def orient(arr, o):
+    """EXIF orientation 1-8 applied to an H x W (x C) array, as ImageOps.exif_transpose does."""
+    arr = {2: lambda a: a[:, ::-1], 3: lambda a: a[::-1, ::-1], 4: lambda a: a[::-1], 5: lambda a: a.swapaxes(0, 1),
+           6: lambda a: np.rot90(a, -1), 7: lambda a: a.swapaxes(0, 1)[::-1, ::-1], 8: lambda a: np.rot90(a, 1)}.get(o, lambda a: a)(arr)
+    return np.ascontiguousarray(arr)
+
+
+class Raster:
+    """Decoded PNG / TIFF / GIF / PDF pixels at full resolution: H x W x 3 code values (uint8 or uint16), or float32
+    linear light (32-bit TIFF), with the embedded profile's transfer curves and matrix (None = sRGB)."""
+
+    def __init__(self, pixels, curves=None, matrix=None):
+        self.pixels, self.curves, self.matrix = pixels, curves, matrix
+
+    def linear(self, arr):
+        """`arr` (these pixels, possibly resized) -> linear sRGB-primaries float32."""
+        if arr.dtype == np.float32:
+            out = arr if self.curves is None else np.stack([c(np.maximum(arr[..., i], 0)) for i, c in enumerate(self.curves)], -1)
+        else:
+            top = 65535 if arr.dtype == np.uint16 else 255
+            grid = np.arange(top + 1, dtype=np.float32) / np.float32(top)
+            if self.curves is None:
+                out = srgb_decode(grid)[arr]
+            else:
+                out = np.stack([c(grid)[arr[..., i]] for i, c in enumerate(self.curves)], -1)
+        out = np.ascontiguousarray(out, np.float32)
+        return out if self.matrix is None else transform(out, self.matrix)
+
+
+# A PDF's first page drawn by Windows' own PDF engine (Windows.Data.Pdf, part of Windows 10 / 11) into a PNG: at
+# OCTANE_DPI, or at OCTANE_IMAGE px on the long edge when that is more, within OCTANE_EDGE px and OCTANE_PIXELS.
+_PDF_SCRIPT = r"""$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null=[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
+$null=[Windows.Data.Pdf.PdfDocument,Windows.Data.Pdf,ContentType=WindowsRuntime]
+$null=[Windows.Graphics.Imaging.BitmapEncoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+$tasks=[System.WindowsRuntimeSystemExtensions].GetMethods()|Where-Object{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1}
+$asOp=$tasks|Where-Object{$_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'}|Select-Object -First 1
+$asAction=$tasks|Where-Object{$_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'}|Select-Object -First 1
+function Wait($x,[Type]$t){$k=$asOp.MakeGenericMethod($t).Invoke($null,@($x));$k.Wait()|Out-Null;$k.Result}
+$file=Wait ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:OCTANE_PDF)) ([Windows.Storage.StorageFile])
+$doc=Wait ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+$page=$doc.GetPage(0);$s=$page.Size;$long=[Math]::Max($s.Width,$s.Height)
+$scale=[Math]::Max([double]$env:OCTANE_DPI/96,[double]$env:OCTANE_IMAGE/$long)
+$scale=[Math]::Min($scale,[Math]::Min([double]$env:OCTANE_EDGE/$long,[Math]::Sqrt([double]$env:OCTANE_PIXELS/($s.Width*$s.Height))))
+$opts=New-Object Windows.Data.Pdf.PdfPageRenderOptions
+$opts.DestinationWidth=[uint32][Math]::Max(1,[Math]::Round($s.Width*$scale))
+$opts.DestinationHeight=[uint32][Math]::Max(1,[Math]::Round($s.Height*$scale))
+$opts.BitmapEncoderId=[Windows.Graphics.Imaging.BitmapEncoder]::PngEncoderId
+$folder=Wait ([Windows.Storage.StorageFolder]::GetFolderFromPathAsync($env:OCTANE_DIR)) ([Windows.Storage.StorageFolder])
+$out=Wait ($folder.CreateFileAsync($env:OCTANE_NAME,[Windows.Storage.CreationCollisionOption]::ReplaceExisting)) ([Windows.Storage.StorageFile])
+$stream=Wait ($out.OpenAsync([Windows.Storage.FileAccessMode]::ReadWrite)) ([Windows.Storage.Streams.IRandomAccessStream])
+try{$k=$asAction.Invoke($null,@($page.RenderToStreamAsync($stream,$opts)));$k.Wait()|Out-Null}finally{$stream.Dispose()}
+[Console]::Out.Write((@{pages=$doc.PageCount;width=$opts.DestinationWidth;height=$opts.DestinationHeight;pageWidth=$s.Width;pageHeight=$s.Height}|ConvertTo-Json -Compress))
+"""
+
+
+def pdf_largest_picture(data):
+    """Long edge in pixels of the largest picture (image XObject) in a PDF, 0 for none. Image dictionaries belong to
+    streams, which are never inside compressed object streams, so scanning the file finds them."""
+    best = 0
+    for m in re.finditer(rb'/Subtype\s*/Image\b', data):
+        start, end = data.rfind(b' obj', 0, m.start()), data.find(b'stream', m.end())
+        part = data[max(0, start):end if end > 0 else m.end() + 4096]
+        w = re.search(rb'/Width\s+(\d+)(?!\d)(?!\s+\d+\s+R)', part)
+        h = re.search(rb'/Height\s+(\d+)(?!\d)(?!\s+\d+\s+R)', part)
+        if w and h:
+            best = max(best, int(w[1]), int(h[1]))
+    return best
+
+
 _TIFF_TYPES = {1: ('B', 1), 2: ('s', 1), 3: ('H', 2), 4: ('I', 4), 5: ('R', 8), 7: ('B', 1), 8: ('h', 2), 9: ('i', 4), 10: ('r', 8), 11: ('f', 4), 12: ('d', 8)}
 
 
@@ -1244,7 +1414,7 @@ class Engine:
         and other containers fall back to the embedded preview's EXIF (metadata only, never pixels)."""
         tags = {}
         try:
-            if Path(path).suffix.lower() in ('.jpg', '.jpeg', '.jpe'):
+            if Path(path).suffix.lower() in ('.jpg', '.jpeg', '.jpe', '.png'):
                 with Image.open(path) as im:
                     ex = im.getexif()
                     tags.update(dict(ex))
@@ -1383,13 +1553,151 @@ class Engine:
         self._tidy(meta)
         return im, meta
 
+    def _decode_image(self, path, r, limit):
+        """JPEG, PNG, TIFF, GIF or PDF -> (pixels for _jpeg_to_linear, metadata)."""
+        if path.suffix.lower().lstrip('.') in JPEG_EXT:
+            return self._decode_jpeg(path, r, limit)
+        return self._decode_raster(path)
+
+    def _decode_raster(self, path):
+        """PNG, TIFF, GIF (first frame) or PDF (first page) -> (Raster at full resolution, metadata)."""
+        kind = RASTER_FORMATS[path.suffix.lower().lstrip('.')]
+        source, pdf = self._pdf_page(path) if kind == 'PDF' else (path, None)
+        bad = EngineError('This file is not a valid %s.' % kind)
+        try:
+            im = Image.open(source)
+        except Exception:
+            if kind != 'TIFF':
+                raise bad
+            im = None  # a 32-bit float TIFF: Pillow cannot open it, OpenCV can
+        pixels, frames, orientation, icc, reader = None, 1, 1, None, 'OpenCV'
+        try:
+            if im is not None:
+                if im.format != ('PNG' if pdf else kind):
+                    raise bad
+                if im.size[0] < 1 or im.size[0] * im.size[1] > MAX_PIXELS:
+                    raise EngineError('Unsupported %s dimensions' % kind)
+                frames = getattr(im, 'n_frames', 1)
+                orientation = im.getexif().get(0x0112, 1) if kind in ('PNG', 'TIFF') else 1
+                icc = im.info.get('icc_profile')
+            # OpenCV for PNG (any depth) and for 16-bit / float colour TIFF, which Pillow would cut to 8 bits. Pillow
+            # for the rest: palette images, GIF, and 8-bit or grey TIFF, where OpenCV premultiplies alpha and turns grey
+            # pictures the wrong way. OpenCV turns a TIFF upright itself but never a PNG; exif_transpose never twice.
+            deep = im is None or kind == 'TIFF' and im.mode in ('RGB', 'RGBA', 'RGBX') and max(im.tag_v2.get(258, (8,))) > 8
+            if deep or kind in ('PNG', 'PDF') and im.mode not in ('P', 'PA'):
+                a = cv2.imdecode(np.fromfile(str(source), np.uint8), cv2.IMREAD_UNCHANGED)
+                if a is not None and a.dtype in (np.uint8, np.uint16, np.float32) and (a.ndim == 2 or a.shape[2] in (3, 4)):
+                    pixels = a if a.ndim == 2 else cv2.cvtColor(a, cv2.COLOR_BGRA2RGBA if a.shape[2] == 4 else cv2.COLOR_BGR2RGB)
+            if pixels is None:
+                if im is None:
+                    raise bad
+                reader = 'Pillow'
+                im.seek(0)
+                frame = ImageOps.exif_transpose(im) if kind in ('PNG', 'TIFF') else im
+                if frame.mode in ('I;16', 'I;16B', 'I;16L', 'I;16N', 'I', 'F'):  # 16-bit / float grey keeps its depth
+                    g = np.asarray(frame)
+                    pixels = g.astype(np.float32) if frame.mode == 'F' else np.clip(g, 0, 65535).astype(np.uint16)
+                elif frame.mode == 'CMYK' and icc:
+                    try:
+                        from PIL import ImageCms
+                        frame = ImageCms.profileToProfile(frame, ImageCms.ImageCmsProfile(io.BytesIO(icc)),
+                                                          ImageCms.createProfile('sRGB'), outputMode='RGB')
+                        icc = None
+                    except Exception:
+                        pass
+                if pixels is None:
+                    pixels = np.asarray(frame.convert('RGBA'))
+        except EngineError:
+            raise
+        except Exception:
+            raise bad
+        finally:
+            if im is not None:
+                im.close()
+        if pixels.ndim == 2:
+            pixels = np.repeat(pixels[..., None], 3, axis=2)
+        transparent = False
+        if pixels.shape[2] == 4:
+            top = np.float32(1.0 if pixels.dtype == np.float32 else np.iinfo(pixels.dtype).max)
+            if pixels[..., 3].min() < top:  # shown on white, as image viewers do
+                transparent = True
+                a = pixels[..., 3:].astype(np.float32) / top
+                rgb = pixels[..., :3].astype(np.float32) * a + top * (1 - a)
+                pixels = rgb if pixels.dtype == np.float32 else np.rint(rgb).astype(pixels.dtype)
+            else:
+                pixels = pixels[..., :3]
+        if reader == 'OpenCV' and kind == 'PNG':
+            pixels = orient(pixels, orientation)
+        h, w = pixels.shape[:2]
+        if w * h > MAX_PIXELS:
+            raise EngineError('Unsupported %s dimensions' % kind)
+        state, curves, matrix = icc_transform(icc) if icc else ('none', None, None)
+        name = (icc_name(icc) if icc else None) or 'Embedded ICC profile'
+        depth = pixels.dtype.itemsize * 8
+        if pdf:
+            decoder = 'Windows PDF engine, page 1 of %d at %d dpi' % (pdf.get('pages', 1), round(w * 96 / max(1e-6, pdf.get('pageWidth', w))))
+        else:
+            decoder = '%s %s %d-bit' % (reader, kind, depth) + (', %s 1 of %d' % ('frame' if kind == 'GIF' else 'page', frames) if frames > 1 else '')
+        exif = self._exif(path) if kind in ('PNG', 'TIFF') else {}
+        meta = {'width': w, 'height': h, 'camera': exif.pop('camera', None) or ('PDF document' if pdf else kind + ' image'),
+                'decoder': decoder + (', transparency on white' if transparent else ''), 'format': kind, 'bitDepth': depth,
+                'lensCorrectionSupported': False, 'lensCorrectionDefault': False, 'raw9Available': False,
+                'rawNoiseSupported': False, 'lens': exif.pop('lens', None) or 'Lens not recorded', 'workingSpace': WORKING_SPACE,
+                'colorProfile': {'converted': name + ' (embedded, converted)', 'unread': name + ' (embedded, read as sRGB)'}.get(
+                    state, 'sRGB (display-referred source)')}
+        if (pdf or {}).get('pages', frames) > 1:
+            meta['pages'] = (pdf or {}).get('pages', frames)
+        meta.update(exif)
+        self._tidy(meta)
+        return Raster(pixels, curves, matrix), meta
+
+    def _pdf_page(self, path):
+        """A PDF's first page as a PNG beside the original, drawn once by Windows' own PDF engine (no extra libraries):
+        at 300 dpi, or at the resolution of its largest picture when that is more (a photo saved as a PDF keeps all its
+        pixels), within 10000 px on the long edge and 100 MP. -> (PNG path, {pages, width, height, pageWidth,
+        pageHeight}, page sizes in 1/96 inch)."""
+        png, note = path.parent / PDF_PAGE, path.parent / (Path(PDF_PAGE).stem + '.json')
+        st = path.stat()
+        stamp = [st.st_size, st.st_mtime_ns]
+        try:
+            info = json.loads(note.read_text())
+            if info.get('source') == stamp and png.is_file():
+                return png, info
+        except (OSError, ValueError):
+            pass
+        data = path.read_bytes()
+        if b'%PDF-' not in data[:1024]:
+            raise EngineError('This file is not a valid PDF.')
+        tmp = path.parent / ('pdf_page-%s.tmp' % uuid.uuid4().hex)
+        env = {**os.environ, 'OCTANE_PDF': str(path.resolve()), 'OCTANE_DIR': str(path.parent.resolve()), 'OCTANE_NAME': tmp.name,
+               'OCTANE_DPI': '300', 'OCTANE_IMAGE': str(pdf_largest_picture(data)), 'OCTANE_EDGE': '10000', 'OCTANE_PIXELS': '100000000'}
+        del data
+        try:
+            run = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', _PDF_SCRIPT], capture_output=True,
+                                 text=True, timeout=180, env=env, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            info = json.loads(run.stdout) if run.returncode == 0 and tmp.is_file() else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            info = None
+        if not info:
+            tmp.unlink(missing_ok=True)
+            raise EngineError('Windows could not draw this PDF. It may be password-protected or damaged.')
+        info['source'] = stamp
+        os.replace(tmp, png)
+        part = note.with_name('%s-%s.tmp' % (note.stem, uuid.uuid4().hex))
+        part.write_text(json.dumps(info))
+        os.replace(part, note)
+        return png, info
+
     def _jpeg_to_linear(self, im, r, limit):
         fraction = max(0.05, min(r.crop[2], r.crop[3]) if r.crop else 1.0)
-        size = min(max(im.size), math.ceil(limit / fraction)) if limit > 0 else max(im.size)
-        arr = np.asarray(im, dtype=np.uint8)
-        if size < max(im.size):
-            scale = size / max(im.size)
-            arr = cv2.resize(arr, (max(1, round(im.size[0] * scale)), max(1, round(im.size[1] * scale))), interpolation=cv2.INTER_AREA)
+        arr = im.pixels if isinstance(im, Raster) else np.asarray(im, dtype=np.uint8)
+        h, w = arr.shape[:2]
+        size = min(max(w, h), math.ceil(limit / fraction)) if limit > 0 else max(w, h)
+        if size < max(w, h):
+            scale = size / max(w, h)
+            arr = cv2.resize(arr, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
+        if isinstance(im, Raster):
+            return im.linear(arr)
         return srgb_decode(arr.astype(np.float32) / 255.0)
 
     # AI base layer -------------------------------------------------
@@ -1432,8 +1740,8 @@ class Engine:
         through the photo's camera profile, which the AI layer then keeps."""
         path = Path(path)
         ext = path.suffix.lower().lstrip('.')
-        if ext in JPEG_EXT:
-            im, _ = self._decode_jpeg(path, Recipe(), 0)
+        if ext in IMAGE_EXT:
+            im, _ = self._decode_image(path, Recipe(), 0)
             return self._jpeg_to_linear(im, Recipe(), 0)
         if ext not in RAW_EXT:
             raise EngineError('Unsupported file type.')
@@ -1594,7 +1902,7 @@ class Engine:
             y = np.sort(np.maximum(y, 0.0))
             return float(y[y.size // 2]), float(y[min(y.size - 1, int(y.size * 0.985))])
         median, bright = tones(0.0)
-        view = recipe.get('view') if recipe.get('view') in VIEW_NAMES else ('standard' if fmt == 'JPEG' else 'agx')
+        view = recipe.get('view') if recipe.get('view') in VIEW_NAMES else ('standard' if fmt in DISPLAY_FORMATS else 'agx')
         wp = float(recipe.get('whitePoint') or 5.0)
         mid_ev = exposure_for(lambda ev: view_neutral(max(0.004 * 2.0 ** ev, tones(ev)[0]), view, wp), SOS_GREY)
         hi_ev = exposure_for(lambda ev: view_neutral(max(0.02 * 2.0 ** ev, tones(ev)[1]), view, wp), 0.97)
@@ -1611,8 +1919,8 @@ class Engine:
         ai_base = path.parent / AI_BASE
         use_ai = ai_base.is_file()
         decode_at = 384 if action == 'auto' else limit
-        if ext in JPEG_EXT:
-            im, result = self._decode_jpeg(path, r, limit)
+        if ext in IMAGE_EXT:
+            im, result = self._decode_image(path, r, limit)
             if use_ai:
                 img, hit = self._load_base(ai_base, r, decode_at)
             else:
@@ -1633,14 +1941,14 @@ class Engine:
                 raw.close()
             raw_source = not use_ai
         if not raw_source:
-            # Display-range sources (JPEG, AI layer) are linear sRGB primaries here.
+            # Display-range sources (JPEG, PNG, TIFF, GIF, PDF, AI layer) are linear sRGB primaries here.
             if action != 'auto' and (r.noise > 0 or r.noiseMode == 'auto'):
                 strength = r.noise
                 if r.noiseMode == 'auto':
                     strength = min(65.0, max(15.0, 15 + math.log2(max(100.0, result.get('iso', 400)) / 400) * 12))
                 img = apply_noise_fallback(img, strength)
             img = transform(img, M709_TO_2020)
-        if result.get('format') != 'JPEG':
+        if result.get('format') not in DISPLAY_FORMATS:
             img = img * np.float32(2.0 ** BASELINE_EV)
         scale = img.shape[1] / max(1, result.get('width') or img.shape[1])  # decode size vs. full resolution
         if action != 'auto':
@@ -1780,8 +2088,8 @@ class Engine:
         action = req.get('action', 'render')
         if action == 'inspect':
             ext = path.suffix.lower().lstrip('.')
-            if ext in JPEG_EXT:
-                return self._decode_jpeg(path, r, limit)[1]
+            if ext in IMAGE_EXT:
+                return self._decode_image(path, r, limit)[1]
             if ext not in RAW_EXT:
                 raise EngineError('This is not a camera RAW file. Renamed raster files are not supported.')
             raw = self._open_raw(path)

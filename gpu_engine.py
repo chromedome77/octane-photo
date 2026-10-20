@@ -22,6 +22,7 @@ PARAM_RE = re.compile(r'const\s+I_\w+\s*:\s*u32\s*=\s*(\d+)u;[ \t]*//[ \t]*@para
 SLOTS_RE = re.compile(r'var<uniform>\s+P\s*:\s*array<vec4<f32>,\s*(\d+)>')
 FILM_EDGE_RE = re.compile(r'const\s+FILM_EDGE\s*:\s*u32\s*=\s*(\d+)u;')
 VIEWS = {'standard': 0, 'agx': 1, 'agxPunchy': 2}
+DISPLAY_FORMATS = {'JPEG', 'PNG', 'TIFF', 'GIF', 'PDF'}  # display-referred sources: standard view, no baseline exposure
 DETAIL_KEYS = ('texture', 'clarity', 'midDetail', 'dehaze', 'fringePurple', 'fringeGreen')
 FLAG_DITHER = 16
 FLAG_HDR = 128
@@ -47,7 +48,7 @@ class GpuError(Exception):
 def resolve_view(recipe, fmt):
     view = recipe.get('view', 'auto')
     if view not in VIEWS:
-        view = 'standard' if fmt == 'JPEG' else 'agx'
+        view = 'standard' if fmt in DISPLAY_FORMATS else 'agx'
     return view
 
 

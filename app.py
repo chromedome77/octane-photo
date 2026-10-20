@@ -90,7 +90,7 @@ def main():
 
     def choose_files(prompt):
         # Import photos…: the native dialog returns real paths, so each photo remembers its original location
-        patterns = ';'.join('*' + e for e in sorted(server.RAW_EXT | {'.jpg', '.jpeg'}))
+        patterns = ';'.join('*' + e for e in sorted(server.RAW_EXT | server.IMAGE_EXT))
         result = window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=True,
                                            file_types=(f'Photos ({patterns})', 'All files (*.*)'))
         return list(result) if result else None

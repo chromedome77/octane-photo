@@ -105,7 +105,7 @@ function buildParams(edit,format){
   const out=new Float32Array(G.slots);
   for(const [i,key,n,kind,def] of G.layout){
     let v;
-    if(key==='view'){const view=edit.view in VIEWS?edit.view:(format==='JPEG'?'standard':'agx');v=[VIEWS[view]]}
+    if(key==='view'){const view=edit.view in VIEWS?edit.view:(format!=='RAW'?'standard':'agx');v=[VIEWS[view]]}
     else if(key==='bwOn')v=[(edit.bwMix||[]).length===8?1:0];
     else if(key==='lutMode')v=[lutFor(edit)?(edit.lutSpace==='slog3'?2:1):0];
     else if(key==='hdrStops')v=[G.hdr?G.hdrStops:0];

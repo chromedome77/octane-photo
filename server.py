@@ -18,6 +18,7 @@ FOLDER_CHOOSER = None  # set by the desktop shell: callable(prompt) -> str | Non
 FILES_CHOOSER = None   # set by the desktop shell: callable(prompt) -> list of paths | None (Import photos…)
 PICKED = {}            # token -> path of a photo chosen in the Import dialog this session (read once by /api/import)
 RAW_EXT = {'.arw','.arq','.sr2','.srf','.dng','.nef','.nrw','.cr2','.cr3','.crw','.raf','.orf','.rw2','.pef','.rwl','.raw'}
+IMAGE_EXT = {'.jpg','.jpeg','.jpe','.png','.tif','.tiff','.gif','.pdf'}  # JPEG, PNG, TIFF, GIF (first frame), PDF (first page)
 IDENTITY_CURVE=[0,0,1,1]  # point curve as x, y pairs
 CURVES=('curve','curveR','curveG','curveB','curveL')
 # Numeric recipe fields: (key, low, high, default).
@@ -480,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(profile)
         if parsed.path!='/api/profiles':return self.send({'error':'Not found'},404)
         query=parse_qs(parsed.query);p=asset_path(query.get('photo',[''])[0]);meta=json.loads((p/'meta.json').read_text())
-        info={'camera':meta.get('camera'),'raw':meta.get('format')!='JPEG','ai':bool(meta.get('ai'))}
+        info={'camera':meta.get('camera'),'raw':meta.get('format','RAW')=='RAW','ai':bool(meta.get('ai'))}
         choice=validate_recipe({'cameraProfile':query.get('choice',[meta['edit'].get('cameraProfile','auto')])[0]})['cameraProfile']  # the editor's unsaved choice
         if info['raw']:  # metadata only (own LibRaw handle, no decode cache), so it never waits for a preview decode
             try:info.update(INTERACTIVE_WORKER.engine.profile_info(p/meta['original'],choice))
@@ -750,7 +751,7 @@ class Handler(BaseHTTPRequestHandler):
         files=[]
         for item in chosen:
             path=Path(item)
-            if not path.is_file() or path.is_symlink() or path.suffix.lower() not in RAW_EXT | {'.jpg','.jpeg','.jpe'}:continue
+            if not path.is_file() or path.is_symlink() or path.suffix.lower() not in RAW_EXT|IMAGE_EXT:continue
             token=uuid.uuid4().hex
             with LOCK:PICKED[token]=path.resolve()
             files.append({'pick':token,'name':path.name,'size':path.stat().st_size})
@@ -827,7 +828,7 @@ class Handler(BaseHTTPRequestHandler):
             name=Path(query.get('name',['photo.raw'])[0]).name
             n,stream=int(self.headers.get('Content-Length','0')),self.rfile
         ext=Path(name).suffix.lower()
-        if ext not in RAW_EXT | {'.jpg','.jpeg','.jpe'}:raise ValueError('Choose a supported camera RAW or JPEG file.')
+        if ext not in RAW_EXT|IMAGE_EXT:raise ValueError('Choose a camera RAW, JPEG, PNG, TIFF, GIF or PDF file.')
         if not 0<n<=400*1024*1024:raise ValueError('Photo files must be between 1 byte and 400 MB')
         ident=uuid.uuid4().hex;p=LIB/ident;p.mkdir()
         try:
@@ -895,7 +896,7 @@ def choose_files_dialog(prompt):
             "$d.Title=$env:OCTANE_PROMPT;$d.Multiselect=$true;$d.Filter=$env:OCTANE_FILTER;"
             "$f=New-Object System.Windows.Forms.Form;$f.TopMost=$true;"
             "if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write(($d.FileNames -join [Environment]::NewLine))}")
-    patterns=';'.join('*'+e for e in sorted(RAW_EXT|{'.jpg','.jpeg'}))
+    patterns=';'.join('*'+e for e in sorted(RAW_EXT|IMAGE_EXT))
     result=subprocess.run(['powershell.exe','-NoProfile','-STA','-NonInteractive','-Command',script],capture_output=True,text=True,timeout=600,
                           env={**os.environ,'OCTANE_PROMPT':prompt,'OCTANE_FILTER':f'Photos|{patterns}|All files|*.*'},
                           creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
