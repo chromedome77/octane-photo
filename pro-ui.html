@@ -1036,7 +1036,11 @@ function autoWhiteBalance(){
   for(let i=0;i<n;i+=stride){const o=i*8,r=px[o],g=px[o+1],bl=px[o+2],y=0.2627*r+0.678*g+0.0593*bl;if(!(y>0.01&&y<2.5))continue;
     all[0]+=r;all[1]+=g;all[2]+=bl;allN++;const lab=G.oklab([r,g,bl]);if(Math.hypot(lab[1],lab[2])<0.035){grey[0]+=r;grey[1]+=g;grey[2]+=bl;greyN++}}
   if(!allN)return;
-  const neutral=greyN>allN*0.01,lms=G.mul(CAT16,neutral?grey:all),k=neutral?1:0.5;
+  // A picture with almost no colour (a black & white original) has no cast to correct: white balance goes to as shot.
+  if(greyN>allN*0.98){current.edit.temperature=0;current.edit.tint=0;values();afterEdit(true);status('Auto white balance: no colour cast (black & white photo)');return}
+  // Rec.2020 white is not equal in CAT16 cone space (0.976, 1.017, 1.085), so the ratios are taken against white;
+  // without this a neutral grey read as bluish and got a warm-pink cast (+17 temperature, -6 tint).
+  const white=G.mul(CAT16,[1,1,1]),neutral=greyN>allN*0.01,lms=G.mul(CAT16,neutral?grey:all).map((v,i)=>v/white[i]),k=neutral?1:0.5;
   const t=Math.log2(lms[2]/lms[0])/0.9*k,tn=-Math.log2(lms[0]*2**(0.45*t)/lms[1])/0.28*k;
   current.edit.temperature=Math.round(Math.max(-60,Math.min(60,t*100)));current.edit.tint=Math.round(Math.max(-100,Math.min(100,tn*100)));
   values();afterEdit(true);status('Auto white balance '+(neutral?'from neutral areas':'from the whole frame (few neutral areas)'));
