@@ -1,8 +1,7 @@
 """Core of the Instagram carousel tool: read photos, make same-shape sRGB slides, save them, hand off to instagram.com.
 
-Nothing here talks to Instagram. Instagram's publishing API only takes photos from a public web server and needs a
-developer app and a professional account, so the slides are made locally and the user posts them on instagram.com,
-signed in by themselves. No password or token is asked for, stored or typed, and the website is not automated.
+Nothing here talks to Instagram: the user posts the slides on instagram.com, signed in by themselves, and the website
+is not automated. Publishing directly through Meta's official API is the separate, opt-in instagram_api.py.
 Source files are only read; slides go into a new folder and never overwrite anything.
 """
 from __future__ import annotations
@@ -315,6 +314,13 @@ def render(sources: list[Source], settings: Settings, size: tuple[int, int] | No
 
 
 # ---------------------------------------------------------------- saving and handing off
+
+def data_dir() -> Path:
+    """The tool's own folder: remembered settings, the encrypted API token, the publish log and cloudflared.
+    OCTANE_IG_HOME overrides it (tests)."""
+    return Path(os.environ.get("OCTANE_IG_HOME") or os.path.join(
+        os.environ.get("LOCALAPPDATA") or str(Path.home()), "Octane Instagram Carousel"))
+
 
 def default_base() -> Path:
     """Pictures\\Instagram carousels (Pictures as Windows has it, which may be redirected)."""
