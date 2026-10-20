@@ -251,7 +251,8 @@ Modelled on the DaVinci Resolve Photo page:
   (chevron, click the header bar), has a red **enable switch** (switching off stashes its values in the recipe and
   restores them when switched back on) and a **reset**. Rows are Resolve-style: right-aligned label, slider, value
   box (type a value, or drag on it to scrub; Shift for fine) and a per-row reset.
-- **Scopes:** histogram as stacked RGB lanes on a 0–1023 scale, waveform, RGB parade and an Oklab vectorscope with a
+- **Scopes:** a Lightroom-style histogram (red, green and blue overlaid additively, smoothed, with shadow and
+  highlight clipping triangles), waveform, RGB parade and an Oklab vectorscope with a
   skin-tone line, in display or scene (log, −8…+4 EV) space; gamut and clipping overlays; a readout of scene-linear,
   EV, display and OkLCh values under the cursor. All computed on the GPU.
 - **Page bar:** Media (import), Photo Album, Photo, Deliver (export).

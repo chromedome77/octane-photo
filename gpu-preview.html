@@ -352,7 +352,7 @@ G.editFor=a=>{
 // Develop one frame on the GPU and mirror it into the editor canvas.
 function frame(edit){
   const b=G.base,d=G.device;
-  const sw=Math.min(384,b.w),sh=Math.max(1,Math.round(sw*b.h/b.w));
+  const sw=Math.min(768,b.w),sh=Math.max(1,Math.round(sw*b.h/b.w));  // scope samples: ~400k on a 3:2 photo
   G.lutCur=lutFor(edit)||G.noLut;
   d.queue.writeBuffer(G.params,0,buildParams(edit,b.format));uploadMasks(edit);
   d.queue.writeBuffer(G.frameBuf,0,frameData({w:b.w,h:b.h,bw:b.bw,bh:b.bh,flags:G.overlay|(G.scopes.space==='scene'?FLAG.scopeScene:0),sw,sh,air:b.air,scale:b.scale,zone:G.zoneHover,geom:b.geom}));

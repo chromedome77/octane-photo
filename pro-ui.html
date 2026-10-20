@@ -1305,24 +1305,46 @@ const overlayToggle=(id,flag)=>$(id).addEventListener('change',()=>{G.overlay=$(
 overlayToggle('gamutWarn',G.FLAG.gamut);overlayToggle('clipWarn',G.FLAG.clip);
 function setScopes(on){scopes.classList.toggle('collapsed',!on);scopeHead.setAttribute('aria-expanded',String(on));G.scopes.on=on;store.set('scopes',on);if(on)queueRender()}
 collapsible(scopeHead,scopes,open=>{G.scopes.on=open;store.set('scopes',open);if(open)queueRender()});
+// Histogram in one plot, as Lightroom draws it: red, green and blue primaries added together, so where they overlap
+// it reads yellow, cyan, magenta and, where all three do, a soft grey. Each channel is smoothed over ~1.5 levels (tone
+// curves that skip levels then show no comb), scaled to the 99.5th percentile of its inner levels so a single spike
+// cannot flatten the rest, and the end levels (clipped pixels) stay as they are. The corner triangles light when
+// more than 0.05% of the photo clips in the shadows (left) or highlights (right), in the colour of what clips.
+function drawHistogram(x,bins,W,H,scene){
+  const left=10,right=W-10,top=10,bottom=H-(scene?30:10),plotH=bottom-top,K=[.03,.1,.22,.3,.22,.1,.03];
+  const chans=[0,1,2].map(ch=>{const raw=bins.subarray(ch*256,ch*256+256),out=new Float32Array(256);
+    for(let i=1;i<255;i++){let s=0,w=0;for(let k=-3;k<=3;k++){const j=i+k;if(j<1||j>254)continue;s+=raw[j]*K[k+3];w+=K[k+3]}out[i]=s/w}
+    out[0]=raw[0];out[255]=raw[255];return out});
+  const inner=chans.flatMap(c=>Array.from(c.subarray(2,254))).sort((a,b)=>a-b),peak=Math.max(1,inner[Math.floor(inner.length*.995)]*1.08);
+  const X=i=>left+i/255*(right-left),Y=v=>bottom-Math.min(1,v/peak)*plotH;
+  x.strokeStyle='#ffffff10';x.lineWidth=1.5;x.beginPath();
+  for(const f of scene?[2/12,4/12,6/12,10/12]:[.25,.5,.75]){const gx=Math.round(left+f*(right-left))+.5;x.moveTo(gx,top);x.lineTo(gx,bottom)}x.stroke();
+  if(scene){const gx=Math.round(left+8/12*(right-left))+.5;x.strokeStyle='#ffd27a40';x.beginPath();x.moveTo(gx,top);x.lineTo(gx,bottom);x.stroke()}
+  x.save();x.globalCompositeOperation='lighter';
+  for(const [ch,fill] of [[0,'rgb(152,0,0)'],[1,'rgb(0,142,0)'],[2,'rgb(0,30,186)']]){const v=chans[ch];
+    x.fillStyle=fill;x.beginPath();x.moveTo(X(0),bottom);for(let i=0;i<256;i++)x.lineTo(X(i),Y(v[i]));x.lineTo(X(255),bottom);x.closePath();x.fill()}
+  x.restore();
+  x.strokeStyle='#ffffff2a';x.lineWidth=1.5;x.beginPath();x.moveTo(left,bottom+.75);x.lineTo(right,bottom+.75);x.stroke();
+  const total=Math.max(1,chans[0].reduce((a,b)=>a+b,0)),tri=(end,x0,dir)=>{
+    const clip=[0,1,2].map(ch=>bins[ch*256+end]/total>5e-4),lit=clip.some(Boolean),s=13;
+    x.fillStyle=lit?`rgb(${clip[0]?255:70},${clip[1]?255:70},${clip[2]?255:70})`:'#ffffff1c';
+    x.beginPath();x.moveTo(x0,top);x.lineTo(x0+dir*s,top);x.lineTo(x0,top+s);x.closePath();x.fill()};
+  tri(0,left+2,1);tri(255,right-2,-1);
+  if(scene){x.fillStyle='#ffffff70';x.font='18px "Segoe UI",sans-serif';x.textAlign='center';
+    for(const [ev,f] of [[-8,0],[-4,4/12],[0,8/12],[4,1]])x.fillText((ev>0?'+':ev<0?'−':'')+Math.abs(ev)+' EV',Math.min(right-26,Math.max(left+26,left+f*(right-left))),H-8)}
+}
 G.scopes.draw=(bins,samples)=>{
   const c=$('scopeCanvas'),x=c.getContext('2d'),W=c.width,H=c.height,scene=G.scopes.space==='scene',top=30;
   x.fillStyle='#111';x.fillRect(0,0,W,H);
   const density=(count,ref)=>count?Math.min(1,Math.log1p(count)/Math.log1p(ref)):0;
   const zoned=bwMode&&!scene;zonePercents(zoned?bins:null);
   if(scopeMode==='histogram'&&zoned){drawZoneHistogram(x,bins,W,H,top);return}
+  if(scopeMode==='histogram'){drawHistogram(x,bins,W,H,scene);return}
   if(scopeMode!=='vector'){
     x.font='22px "Segoe UI",sans-serif';x.textAlign='center';
     for(let i=0;i<=8;i++){const gx=8+i/8*(W-16);x.fillStyle='#d9a400';x.fillText(String(Math.round(i*1023/8)),Math.min(W-24,Math.max(24,gx)),22);x.strokeStyle='#e0b03050';x.beginPath();x.moveTo(gx,top);x.lineTo(gx,H);x.stroke()}
   }
-  if(scopeMode==='histogram'){
-    const lane=(H-top-6)/3,max=Math.max(1,...[0,1,2].flatMap(ch=>[...bins.subarray(ch*256+2,ch*256+254)]));
-    [[0,'#c83a3a','#ff5c5c'],[1,'#2f9a3a','#5cff6a'],[2,'#2f56b8','#5c8bff']].forEach(([ch,fill,line],k)=>{
-      const y0=top+k*lane+lane-2,yy=i=>y0-Math.min(1,bins[ch*256+i]/max)*(lane-6),xx=i=>8+i/255*(W-16);
-      x.fillStyle=fill+'99';x.beginPath();x.moveTo(8,y0);for(let i=0;i<256;i++)x.lineTo(xx(i),yy(i));x.lineTo(W-8,y0);x.fill();
-      x.strokeStyle=line;x.lineWidth=1.4;x.beginPath();for(let i=0;i<256;i++)i?x.lineTo(xx(i),yy(i)):x.moveTo(xx(i),yy(i));x.stroke();x.lineWidth=1;
-    });
-  }else if(scopeMode==='vector'){
+  if(scopeMode==='vector'){
     const vec=bins.subarray(263168,263168+65536),ref=Math.max(4,Math.max(...vec)*.25),img=x.createImageData(256,256);
     for(let i=0;i<65536;i++){const v=density(vec[i],ref);if(!v)continue;const px=i&255,py=i>>8,a=(px-128)/127.5*.32,b=(128-py)/127.5*.32,hue=Math.atan2(b,a);
       img.data[i*4]=180+75*Math.cos(hue);img.data[i*4+1]=180+75*Math.cos(hue-2.1);img.data[i*4+2]=180+75*Math.cos(hue+2.1);img.data[i*4+3]=Math.round(255*(.25+.75*v))}
