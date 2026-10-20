@@ -432,22 +432,20 @@ async function revealOriginal(photo){if(!photo||!connected)return;try{const r=aw
 $('import').onclick=pickAndImport;$('emptyImport').onclick=pickAndImport;
 // Exports are saved straight into the export folder (~/Pictures unless another was chosen), with no save dialog.
 // When that folder is missing, Octane asks where to save once and remembers the answer for the next export.
-async function exportFolder(choose){return (await jsonPost('/api/export/folder',{choose:!!choose})).json()}
-function showExportFolder(folder){const el=$('exportFolderName');if(el&&folder){el.textContent=folder.split(/[\\/]/).filter(Boolean).pop()||folder;el.title=folder}}
+// Export drawer: Save puts the file in Pictures\Octane_Exports (the first Save creates it); Save As… runs the same
+// export and lets the Windows Save dialog pick the folder and name.
+let exportSaveAs=false;
 async function saveExport(what,name){
- for(let attempt=0;attempt<2;attempt++){
-  const ticket=typeof what==='string',q=ticket?'ticket='+encodeURIComponent(what.split('/').pop()):'name='+encodeURIComponent(name);
-  const r=await(await api('/api/export/save?'+q,ticket?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:what})).json();
-  if(!r.needFolder){showExportFolder(r.folder);return r}
-  $('exportStatus').textContent=`${r.folder} does not exist. Choose where to save exports…`;
-  const f=await exportFolder(true);if(f.cancelled)throw Error('Export not saved: no folder chosen.');showExportFolder(f.folder);
- }
- throw Error('Could not save the export.');
+ const ticket=typeof what==='string',q=(ticket?'ticket='+encodeURIComponent(what.split('/').pop()):'name='+encodeURIComponent(name))+(exportSaveAs?'&saveAs=1':'');
+ if(exportSaveAs)$('exportStatus').textContent='Choose where to save…';
+ const r=await(await api('/api/export/save?'+q,ticket?{method:'POST'}:{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:what})).json();
+ if(r.cancelled)throw Error('Save As cancelled: nothing was saved.');
+ return r;
 }
-(()=>{const foot=document.querySelector('#exportDialog .dialog-foot');if(!foot)return;const row=document.createElement('div');row.className='export-dest';
- row.innerHTML='<span>Save to <b id="exportFolderName">Pictures</b></span><button type="button" id="exportFolderChange">Change…</button>';foot.before(row);
- $('exportFolderChange').onclick=async()=>{try{const f=await exportFolder(true);if(!f.cancelled){showExportFolder(f.folder);$('exportStatus').textContent='Exports will be saved to '+f.folder+'.'}}catch(e){$('exportStatus').textContent=e.message}};
- $('export').addEventListener('click',()=>{if(connected)exportFolder(false).then(f=>showExportFolder(f.folder)).catch(()=>{})});})();$('file').onchange=()=>{const files=Array.from($('file').files);$('file').value='';importFiles(files)};
+(()=>{const save=$('doExport');if(!save)return;save.textContent='Save';const as=document.createElement('button');as.type='button';as.id='exportSaveAs';as.textContent='Save As…';
+ as.title='Choose the folder and file name';save.before(as);
+ const where=()=>{if(connected)jsonPost('/api/export/folder',{}).then(r=>r.json()).then(f=>{save.title='Save to '+f.folder}).catch(()=>{})};where();$('export').addEventListener('click',where);
+ as.onclick=async()=>{if(exportBusy)return;exportSaveAs=true;as.disabled=true;try{await save.onclick()}finally{exportSaveAs=false;as.disabled=false}};})();$('file').onchange=()=>{const files=Array.from($('file').files);$('file').value='';importFiles(files)};
 let cameraFiles=[],cameraDestination=null,cameraMode='preferred',cameraBusy=false,lastCameraSource='';
 function selectedCameraFiles(){const rawKeys=new Set(cameraFiles.filter(file=>file.format==='RAW').map(file=>photoPairKey(file.relative||file.name)));return cameraFiles.filter(file=>file.format==='RAW'||(cameraMode==='all'||(cameraMode==='preferred'&&!rawKeys.has(photoPairKey(file.relative||file.name))))).sort((a,b)=>Number(a.format==='JPEG')-Number(b.format==='JPEG'))}
 function cameraSelectionUI(){const raw=cameraFiles.filter(file=>file.format==='RAW').length,jpeg=cameraFiles.length-raw,selected=selectedCameraFiles();$('cameraCount').textContent=!$('cameraSource').value?'No mounted camera or card found. Try Mass Storage mode, then refresh.':cameraFiles.length?`${raw} RAW · ${jpeg} JPEG found in DCIM${selected.length?' · '+selected.length+' ready to import':''}`:'No supported photos found in DCIM.';for(const [id,mode] of [['cameraPreferred','preferred'],['cameraRaw','raw'],['cameraAll','all']]){$(id).classList.toggle('active',cameraMode===mode);$(id).setAttribute('aria-pressed',String(cameraMode===mode))}$('doCameraImport').disabled=cameraBusy||!cameraDestination||!selected.length;$('doCameraImport').textContent=selected.length?`Import ${selected.length} photo${selected.length===1?'':'s'}`:'Import photos'}

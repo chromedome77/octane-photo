@@ -16,6 +16,7 @@ ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 DEFAULT_LIBRARY = Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'Octane' / 'Library'
 FOLDER_CHOOSER = None  # set by the desktop shell: callable(prompt) -> str | None
 FILES_CHOOSER = None   # set by the desktop shell: callable(prompt) -> list of paths | None (Import photos…)
+SAVE_CHOOSER = None    # set by the desktop shell: callable(filename, folder) -> path | None (Export → Save As…)
 PICKED = {}            # token -> path of a photo chosen in the Import dialog this session (read once by /api/import)
 RAW_EXT = {'.arw','.arq','.sr2','.srf','.dng','.nef','.nrw','.cr2','.cr3','.crw','.raf','.orf','.rw2','.pef','.rwl','.raw'}
 IMAGE_EXT = {'.jpg','.jpeg','.jpe','.png','.tif','.tiff','.gif','.pdf'}  # JPEG, PNG, TIFF, GIF (first frame), PDF (first page)
@@ -777,47 +778,55 @@ class Handler(BaseHTTPRequestHandler):
         try:return self.send(film.STORE.add(data,parse_qs(parsed.query).get('name',[''])[0]))
         except film.LutError as e:raise ValueError(str(e))
     def export_folder_post(self):
-        """The folder exports are saved to ({choose: true} asks with the folder dialog and remembers the answer)."""
-        if self.read_json().get('choose'):
-            chosen=(FOLDER_CHOOSER or choose_folder_dialog)('Choose where Octane saves exports')
-            if not chosen:return self.send({'cancelled':True})
-            path=Path(chosen).expanduser().resolve()
-            if not path.is_dir() or not os.access(path,os.W_OK):raise ValueError('Choose a folder Octane can write to.')
-            if inside(path,LIB) or inside(LIB,path):raise ValueError('Choose a folder outside the Octane working library.')
-            EXPORT_SETTINGS.parent.mkdir(parents=True,exist_ok=True);atomic_json(EXPORT_SETTINGS,{'folder':str(path)})
-        folder=export_folder()
-        return self.send({'folder':str(folder),'name':folder.name or str(folder),'exists':folder.is_dir()})
+        """Where Save puts exports: Pictures\\Octane_Exports (created by the first Save when missing)."""
+        self.read_json();folder=export_folder()
+        return self.send({'folder':str(folder),'name':folder.name,'exists':folder.is_dir()})
     def save_export(self,parsed):
-        """Export without a save dialog: the prepared file (ticket) or the posted bytes (filmstrips, collages) go
-        straight into the export folder under a free name. A missing folder is reported, not created, so the page
-        can ask where to save; the prepared file then waits for the retry."""
-        query=parse_qs(parsed.query);ticket=query.get('ticket',[''])[0];folder=export_folder()
-        if ticket:
-            with LOCK:item=EXPORTS.get(ticket)
-            if not item or item[2]<time.time():raise ValueError('Export expired. Please try again.')
-            filename=item[3]
-        else:
-            filename=query.get('name',['export'])[0];n=int(self.headers.get('Content-Length','0'))
-            if not 0<n<=600*1024*1024:raise ValueError('Nothing to save.')
-        if not folder.is_dir() or not os.access(folder,os.W_OK):
-            if not ticket:self.rfile.read(n)
-            return self.send({'needFolder':True,'folder':str(folder)})
-        name=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',Path(filename).name).strip(' .') or 'export'
-        stem,ext=os.path.splitext(name);target=folder/name;k=2
-        while target.exists():target=folder/f'{stem} ({k}){ext}';k+=1
+        """Save: the prepared file (ticket) or the posted bytes (filmstrips, collages) go straight into
+        Pictures\\Octane_Exports, created when missing, under a free name. Save As (saveAs=1): the Windows Save dialog
+        picks the folder and name, starting where the last Save As went; Cancel saves nothing."""
+        query=parse_qs(parsed.query);ticket=query.get('ticket',[''])[0];save_as=query.get('saveAs',[''])[0]=='1'
         if ticket:
             with LOCK:item=EXPORTS.pop(ticket,None)
-            if not item:raise ValueError('Export expired. Please try again.')
-            try:shutil.move(str(item[0]),str(target))
-            finally:shutil.rmtree(item[1],ignore_errors=True)
-        else:
-            with target.open('xb') as out:
-                remaining=n
-                while remaining:
-                    chunk=self.rfile.read(min(1024*1024,remaining))
-                    if not chunk:raise ValueError('Incomplete export')
-                    out.write(chunk);remaining-=len(chunk)
-        return self.send({'path':str(target),'folder':str(folder),'name':target.name})
+            if not item or item[2]<time.time():
+                if item:shutil.rmtree(item[1],ignore_errors=True)
+                raise ValueError('Export expired. Please try again.')
+            source,temp,filename=Path(item[0]),item[1],item[3]
+        else:   # the posted file goes to a temporary file first, so Save and Save As then work alike
+            filename=query.get('name',['export'])[0];n=int(self.headers.get('Content-Length','0'))
+            if not 0<n<=600*1024*1024:raise ValueError('Nothing to save.')
+            temp=tempfile.mkdtemp(prefix='octane-save-');source=Path(temp)/'export';remaining=n
+            try:
+                with source.open('wb') as out:
+                    while remaining:
+                        chunk=self.rfile.read(min(1024*1024,remaining))
+                        if not chunk:raise ValueError('Incomplete export')
+                        out.write(chunk);remaining-=len(chunk)
+            except BaseException:
+                shutil.rmtree(temp,ignore_errors=True);raise
+        try:
+            name=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',Path(filename).name).strip(' .') or 'export'
+            stem,ext=os.path.splitext(name)
+            if save_as:
+                settings=export_settings()
+                chosen=(SAVE_CHOOSER or choose_save_dialog)(name,settings.get('saveAsFolder') or str(export_folder()))
+                if not chosen:return self.send({'cancelled':True})
+                target=Path(chosen).expanduser().resolve()
+                if target.suffix.lower()!=ext.lower():target=target.with_name(target.name+ext)  # keep the real file type
+                if inside(target,LIB):raise ValueError('Choose a folder outside the Octane working library.')
+                if not target.parent.is_dir():raise ValueError(f'{target.parent} does not exist.')
+                EXPORT_SETTINGS.parent.mkdir(parents=True,exist_ok=True);atomic_json(EXPORT_SETTINGS,{**settings,'saveAsFolder':str(target.parent)})
+                if target.exists():target.unlink()  # the Save dialog asked before replacing it
+            else:
+                folder=export_folder()
+                try:folder.mkdir(parents=True,exist_ok=True)
+                except OSError as e:raise ValueError(f'Could not create {folder}: {e.strerror or e}')
+                target=folder/name;k=2
+                while target.exists():target=folder/f'{stem} ({k}){ext}';k+=1
+            shutil.move(str(source),str(target))
+        finally:
+            shutil.rmtree(temp,ignore_errors=True)
+        return self.send({'path':str(target),'folder':str(target.parent),'name':target.name})
     def import_raw(self,parsed):
         query=parse_qs(parsed.query);pick=query.get('pick',[''])[0];source=None
         if pick:   # a file chosen in pick_import_files: read from disk and remember where it came from
@@ -905,13 +914,40 @@ def choose_files_dialog(prompt):
 
 EXPORT_SETTINGS = Path(os.environ.get('OCTANE_HOME') or Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData' / 'Local')) / 'Octane') / 'export.json'
 
-def export_folder():
-    """Where exports are saved: the folder chosen last time, else ~/Pictures."""
+def pictures_folder():
+    """The user's Pictures folder: the Windows known folder, so a Pictures library moved to OneDrive or another drive
+    is found; ~/Pictures when that cannot be read."""
     try:
-        saved=json.loads(EXPORT_SETTINGS.read_text()).get('folder')
-        if saved:return Path(saved)
-    except (OSError,ValueError):pass
+        class GUID(ctypes.Structure):
+            _fields_=[('Data1',ctypes.c_uint32),('Data2',ctypes.c_uint16),('Data3',ctypes.c_uint16),('Data4',ctypes.c_ubyte*8)]
+        folder_id=GUID.from_buffer_copy(uuid.UUID('33E28130-4E1E-4676-835A-98395C3BC3BB').bytes_le)  # FOLDERID_Pictures
+        found=ctypes.c_wchar_p()
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(folder_id),0,None,ctypes.byref(found))==0:
+            try:return Path(found.value)
+            finally:ctypes.windll.ole32.CoTaskMemFree(found)
+    except (OSError,AttributeError,ValueError):pass
     return Path.home()/'Pictures'
+
+def export_folder():
+    """Where Save puts exports: Pictures\\Octane_Exports (the first Save creates it)."""
+    return pictures_folder()/'Octane_Exports'
+
+def export_settings():
+    try:return json.loads(EXPORT_SETTINGS.read_text())
+    except (OSError,ValueError):return {}
+
+def choose_save_dialog(filename,folder):
+    """Standalone fallback (browser mode): the Windows Save dialog via PowerShell/WinForms."""
+    ext=os.path.splitext(filename)[1]
+    script=("Add-Type -AssemblyName System.Windows.Forms;$d=New-Object System.Windows.Forms.SaveFileDialog;"
+            "$d.FileName=$env:OCTANE_NAME;$d.InitialDirectory=$env:OCTANE_FOLDER;$d.Filter=$env:OCTANE_FILTER;$d.OverwritePrompt=$true;"
+            "$f=New-Object System.Windows.Forms.Form;$f.TopMost=$true;"
+            "if($d.ShowDialog($f) -eq 'OK'){[Console]::Out.Write($d.FileName)}")
+    result=subprocess.run(['powershell.exe','-NoProfile','-STA','-NonInteractive','-Command',script],capture_output=True,text=True,timeout=600,
+                          env={**os.environ,'OCTANE_NAME':filename,'OCTANE_FOLDER':folder,'OCTANE_FILTER':f'{ext[1:].upper() or "File"} (*{ext or ".*"})|*{ext or ".*"}|All files|*.*'},
+                          creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+    if result.returncode:raise OSError('Could not open the Save dialog.')
+    return result.stdout.strip() or None
 
 def remember_source(record,meta,source):
     """Record where a photo came from when an import finds it already in the library without a source (callers

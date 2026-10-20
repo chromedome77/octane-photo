@@ -95,8 +95,16 @@ def main():
                                            file_types=(f'Photos ({patterns})', 'All files (*.*)'))
         return list(result) if result else None
 
+    def choose_save(filename, folder):
+        # Export → Save As…: the Windows Save dialog (it asks before replacing a file)
+        ext = os.path.splitext(filename)[1] or '.*'
+        result = window.create_file_dialog(webview.FileDialog.SAVE, directory=folder, save_filename=filename,
+                                           file_types=(f'{ext[1:].upper()} file (*{ext})', 'All files (*.*)'))
+        return (result if isinstance(result, str) else result[0]) if result else None
+
     server.FOLDER_CHOOSER = choose_folder
     server.FILES_CHOOSER = choose_files
+    server.SAVE_CHOOSER = choose_save
     window.events.shown += lambda: style_window(window)
     try:
         webview.start(debug=args.debug, private_mode=False, storage_path=str(APP_DATA / 'webview'))

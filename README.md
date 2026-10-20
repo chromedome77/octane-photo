@@ -14,7 +14,9 @@ is in [update_plans/goal.md](update_plans/goal.md).
 - Options: `--data-dir <folder>` (library location), `--browser` (use the default browser instead of the window), `--debug`.
 
 The library (imported working copies, edits, previews) is stored in `%LOCALAPPDATA%\Octane\Library`.
-Originals are never modified. Exports go wherever you choose in the Save dialog.
+Originals are never modified. In the Export drawer, **Save** puts the file in `Pictures\Octane_Exports` (the
+Windows Pictures folder, wherever it lives; the first Save creates the folder) and never overwrites: a second
+copy is saved as `name (2)`. **Save As…** opens the Windows Save dialog for any folder and name.
 
 **What it opens:** camera RAWs and JPEG, plus PNG, TIFF, GIF and PDF. These are display-referred like a JPEG
 (standard view, no RAW baseline exposure) and open at full resolution, so 100% zoom shows their own pixels: 16-bit
