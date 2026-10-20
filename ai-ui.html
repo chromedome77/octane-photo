@@ -86,6 +86,13 @@ for(const d of document.querySelectorAll('#aiTools details.ai-tool'))d.addEventL
 const mask=document.createElement('canvas');mask.id='aiMask';$$('photoSurface').appendChild(mask);
 const mctx=mask.getContext('2d');
 
+// Removing a model or GPU engine offers Undo: the row shows REMOVING, and the files go when the undo bar closes.
+const removing=new Set();
+function removeLater(id,name,title){
+  removing.add(id);render();
+  OctaneUndo.show({text:'Removed',name,undo:()=>{removing.delete(id);render()},
+    expire:async()=>{try{await jsonPost('/api/ai/remove-model',{model:id})}catch(e){nativeAlert(e.message,{level:'error',title})}removing.delete(id);refresh()}});
+}
 // ---- status / setup dialog
 async function refresh(){
   try{ai=await(await api('/api/ai/status')).json()}catch(e){ai=null}
@@ -108,9 +115,9 @@ function render(){
       row.querySelector('strong').textContent=m.title+' · '+m.name;
       row.querySelector('.about').textContent=m.about;
       row.querySelector('.meta').textContent=(m.optional?'Optional · ':'')+fmtMB(m.bytes)+' · '+m.license+(id==='inpaint'?' · runs on CPU':'');
-      const chip=row.querySelector('.ai-chip');chip.textContent=m.installed?'INSTALLED':'NOT INSTALLED';chip.classList.toggle('on',m.installed);
-      const b=row.querySelector('button');b.textContent=m.installed?'Remove':'Install';b.disabled=busy;
-      b.onclick=m.installed?async()=>{if(!await nativeConfirm('Remove '+m.name+'? You can install it again later.',{title:'AI models'}))return;try{await jsonPost('/api/ai/remove-model',{model:id});}catch(e){nativeAlert(e.message,{level:'error',title:'AI models'})}refresh()}:()=>install([id]);
+      const chip=row.querySelector('.ai-chip');chip.textContent=removing.has(id)?'REMOVING':m.installed?'INSTALLED':'NOT INSTALLED';chip.classList.toggle('on',m.installed&&!removing.has(id));
+      const b=row.querySelector('button');b.textContent=m.installed?'Remove':'Install';b.disabled=busy||removing.has(id);
+      b.onclick=m.installed?()=>removeLater(id,m.name,'AI models'):()=>install([id]);
       box.append(row);
     }
     // optional GPU engines (NVIDIA TensorRT for RTX): listed only on PCs with a matching GPU, or once installed
@@ -122,9 +129,9 @@ function render(){
       row.querySelector('strong').textContent=r.title+' · '+r.name;
       row.querySelector('.about').textContent=r.about;
       row.querySelector('.meta').textContent=fmtMB(r.bytes)+' download · '+r.license;
-      const chip=row.querySelector('.ai-chip');chip.textContent=r.removing?'REMOVED AT RESTART':r.installed?'INSTALLED':'NOT INSTALLED';chip.classList.toggle('on',r.installed);
-      const b=row.querySelector('button');b.textContent=r.installed?'Remove':'Install';b.disabled=busy||r.removing;
-      b.onclick=r.installed?async()=>{if(!await nativeConfirm('Remove '+r.title+'? AI enlarge and subject masks go back to DirectML. If it was used since Octane started, its files are deleted the next time Octane starts.',{title:'GPU acceleration'}))return;try{await jsonPost('/api/ai/remove-model',{model:id})}catch(e){nativeAlert(e.message,{level:'error',title:'GPU acceleration'})}refresh()}:()=>installRuntime(id,r);
+      const chip=row.querySelector('.ai-chip');chip.textContent=removing.has(id)?'REMOVING':r.removing?'REMOVED AT RESTART':r.installed?'INSTALLED':'NOT INSTALLED';chip.classList.toggle('on',r.installed&&!removing.has(id));
+      const b=row.querySelector('button');b.textContent=r.installed?'Remove':'Install';b.disabled=busy||r.removing||removing.has(id);
+      b.onclick=r.installed?()=>removeLater(id,r.title+' · '+r.name,'GPU acceleration'):()=>installRuntime(id,r);
       rl.append(row);
     }
     const standard=Object.values(ai.models).filter(m=>!m.optional),missing=standard.filter(m=>!m.installed);  // optional models have their own Install
@@ -235,9 +242,15 @@ $$('aiScale').onchange=gate;
 function lsGet(k){try{return localStorage.getItem(k)||''}catch{return ''}}
 $$('aiEnlargeModel').onchange=e=>{try{localStorage.setItem('octaneAiEnlargeModel',e.target.value)}catch{}gate()};
 for(const [s,o] of [['aiDehaze','aiDehazeV'],['aiSharpen','aiSharpenV'],['aiDeblur','aiDeblurV'],['aiDetail','aiDetailV'],['aiEnlargeTex','aiEnlargeTexV'],['aiDenoise','aiDenoiseV'],['aiBrush','aiBrushV']])$$(s).oninput=e=>{$$(o).textContent=e.target.value};
+// Revert AI edits at once; UNDO on the bar puts the AI layer back (the server keeps it in the library's trash until then).
 $$('aiRevert').onclick=async()=>{
-  if(!current||!await nativeConfirm('Remove all AI edits from this photo and return to the original RAW decode?',{title:'Revert AI edits'}))return;
-  try{const meta=await(await jsonPost('/api/ai/revert',{id:current.id})).json();current.width=meta.width;current.height=meta.height;delete current.ai;gate();queueRender();status('AI edits reverted')}catch(e){nativeAlert(e.message,{level:'error',title:'Revert AI edits'})}
+  if(!current)return;const photo=current;
+  try{
+    const meta=await(await jsonPost('/api/ai/revert',{id:photo.id})).json();photo.width=meta.width;photo.height=meta.height;delete photo.ai;gate();queueRender();
+    OctaneUndo.show({text:'AI edits reverted on',name:photo.name,
+      undo:async()=>{try{const back=await(await jsonPost('/api/ai/unrevert',{id:photo.id,undo:meta.undo})).json();photo.width=back.width;photo.height=back.height;if(back.ai)photo.ai=back.ai;if(photo===current){gate();queueRender()}status('AI edits restored')}catch(e){nativeAlert(e.message,{level:'error',title:'Revert AI edits'})}},
+      expire:()=>jsonPost('/api/trash/empty',{items:['revert-'+photo.id+'-'+meta.undo]})});
+  }catch(e){nativeAlert(e.message,{level:'error',title:'Revert AI edits'})}
 };
 
 // ---- area-removal brush

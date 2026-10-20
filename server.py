@@ -131,6 +131,10 @@ def geometry_header(info):
     """engine.geometry_params() for the GPU preview: how output pixels map back to the unframed photo (masks)."""
     return ','.join('%.9g'%v for v in info.get('geometry') or ())
 
+def trash_dir():
+    """Removed photos and reverted AI layers wait here while the page offers Undo; emptied at every start."""
+    return LIB/'.trash'
+
 def asset_path(ident):
     if not re.fullmatch('[a-f0-9]{32}',ident): raise ValueError('Invalid photo ID')
     p=LIB/ident
@@ -351,6 +355,9 @@ class Handler(BaseHTTPRequestHandler):
             if parsed.path=='/api/export/folder':return self.export_folder_post()
             if parsed.path=='/api/export/save':return self.save_export(parsed)
             if parsed.path=='/api/ui/message':return self.ui_message()
+            restore=re.fullmatch('/api/assets/([a-f0-9]{32})/restore',parsed.path)
+            if restore:return self.restore_photo(restore[1])
+            if parsed.path=='/api/trash/empty':return self.empty_trash()
             if parsed.path.startswith('/api/ai/'):return self.ai_post(parsed)
             if parsed.path.startswith('/api/profiles/'):return self.profiles_post(parsed)
             if parsed.path=='/api/luts':return self.import_lut(parsed)
@@ -630,21 +637,46 @@ class Handler(BaseHTTPRequestHandler):
             if action=='revert':
                 p=asset_path(self.read_json()['id'])
                 meta=json.loads((p/'meta.json').read_text())
-                if meta.get('cropOf'):
-                    # A photo made from a crop keeps its crop: rebuild that base from the original decode.
-                    crop=meta['cropOf']
-                    w,h=engine.write_base(p,BACKGROUND_WORKER.bake(p/meta['original'],{**meta['edit'],**crop['framing']},use_ai=False))
+                # Undo: the AI layer and the photo's size wait in the library's trash; /api/ai/unrevert puts them back.
+                token=uuid.uuid4().hex;stash=trash_dir()/f'revert-{p.name}-{token}';stash.mkdir(parents=True)
+                with LOCK:
+                    for name in (engine.AI_BASE,engine.AI_PROXY):
+                        if (p/name).exists():os.replace(p/name,stash/name)
+                atomic_json(stash/'meta.json',{k:meta[k] for k in ('ai','width','height') if k in meta})
+                try:
+                    if meta.get('cropOf'):
+                        # A photo made from a crop keeps its crop: rebuild that base from the original decode.
+                        crop=meta['cropOf']
+                        w,h=engine.write_base(p,BACKGROUND_WORKER.bake(p/meta['original'],{**meta['edit'],**crop['framing']},use_ai=False))
+                        with LOCK:
+                            meta=json.loads((p/'meta.json').read_text())
+                            meta['ai']={'ops':[{'op':'crop','time':time.time()}],'width':w,'height':h,'originalWidth':(meta.get('ai') or {}).get('originalWidth',w),'originalHeight':(meta.get('ai') or {}).get('originalHeight',h)}
+                            meta['width'],meta['height']=w,h
+                            atomic_json(p/'meta.json',meta)
+                    else:
+                        with LOCK:
+                            meta=json.loads((p/'meta.json').read_text());info=meta.pop('ai',None)
+                            engine.clear_base(p)
+                            if info:meta['width'],meta['height']=info['originalWidth'],info['originalHeight']
+                            atomic_json(p/'meta.json',meta)
+                except BaseException:
                     with LOCK:
-                        meta=json.loads((p/'meta.json').read_text())
-                        meta['ai']={'ops':[{'op':'crop','time':time.time()}],'width':w,'height':h,'originalWidth':(meta.get('ai') or {}).get('originalWidth',w),'originalHeight':(meta.get('ai') or {}).get('originalHeight',h)}
-                        meta['width'],meta['height']=w,h
-                        atomic_json(p/'meta.json',meta)
-                else:
-                    with LOCK:
-                        meta=json.loads((p/'meta.json').read_text());info=meta.pop('ai',None)
-                        engine.clear_base(p)
-                        if info:meta['width'],meta['height']=info['originalWidth'],info['originalHeight']
-                        atomic_json(p/'meta.json',meta)
+                        for name in (engine.AI_BASE,engine.AI_PROXY):
+                            if (stash/name).exists():os.replace(stash/name,p/name)
+                    shutil.rmtree(stash,ignore_errors=True);raise
+                self.refresh_preview(p,meta);return self.send({**meta,'undo':token})
+            if action=='unrevert':
+                req=self.read_json();p=asset_path(str(req.get('id','')));token=str(req.get('undo',''))
+                stash=trash_dir()/f'revert-{p.name}-{token}'
+                if not re.fullmatch('[a-f0-9]{32}',token) or not (stash/'meta.json').is_file():raise ValueError('That revert can no longer be undone.')
+                saved=json.loads((stash/'meta.json').read_text())
+                with LOCK:
+                    for name in (engine.AI_BASE,engine.AI_PROXY):   # a crop's rebuilt base goes; the old layer comes back
+                        if (stash/name).exists():os.replace(stash/name,p/name)
+                        else:(p/name).unlink(missing_ok=True)
+                    meta=json.loads((p/'meta.json').read_text());meta.pop('ai',None);meta.update(saved)
+                    atomic_json(p/'meta.json',meta)
+                shutil.rmtree(stash,ignore_errors=True)
                 self.refresh_preview(p,meta);return self.send(meta)
             if action=='run':
                 p=asset_path(query.get('id',''));op=query.get('op','')
@@ -757,6 +789,22 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:PICKED[token]=path.resolve()
             files.append({'pick':token,'name':path.name,'size':path.stat().st_size})
         return self.send({'files':files,'skipped':len(chosen)-len(files)})
+    def restore_photo(self,ident):
+        """Undo a removal: the photo's folder comes back from the library's trash, in its old place in the order."""
+        self.read_json();source=trash_dir()/ident
+        with LOCK:
+            if (LIB/ident).exists():raise ValueError('That photo is already back.')
+            if not (source/'meta.json').is_file():raise ValueError('That removal can no longer be undone.')
+            source.rename(LIB/ident)
+            record=json.loads((LIB/ident/'meta.json').read_text())
+        record['edit']=validate_recipe(record.get('edit',{}))
+        return self.send(record)
+    def empty_trash(self):
+        """Delete removed photos and reverted AI layers for good once their Undo has passed."""
+        for name in self.read_json().get('items',[]):
+            if isinstance(name,str) and re.fullmatch(r'[a-f0-9]{32}|revert-[a-f0-9]{32}-[a-f0-9]{32}',name):
+                shutil.rmtree(trash_dir()/name,ignore_errors=True)
+        return self.send({'emptied':True})
     def reveal_original(self):
         """Show original location: Explorer with the photo's source file selected. Falls back to the original Octane
         keeps in its library when the import recorded no source (dropped or older imports) or the file has moved."""
@@ -883,9 +931,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get('X-Turbo-Remove-Name')!=name:
                 return self.send({'error':'Photo removal needs a fresh confirmation. Reload Turbo and try again.'},409)
             second=BACKGROUND_WORKER.lock if BACKGROUND_WORKER is not INTERACTIVE_WORKER else nullcontext()
+            # Into the library's trash, so the page can offer Undo (/api/assets/<id>/restore). /api/trash/empty, when
+            # the undo bar closes, or the next start deletes it for good.
             with INTERACTIVE_WORKER.lock,second:
-                with LOCK:shutil.rmtree(photo)
-            self.send({'removed':True})
+                with LOCK:
+                    trash_dir().mkdir(exist_ok=True);shutil.rmtree(trash_dir()/photo.name,ignore_errors=True)
+                    photo.rename(trash_dir()/photo.name)
+            self.send({'removed':True,'undo':True})
         except (ValueError,OSError) as e:self.send({'error':str(e)},400)
 
 def choose_folder_dialog(prompt):
@@ -1007,6 +1059,7 @@ def start_server(data_dir=None,port=0,camera_root=None):
                 return None,existing,None
             except (OSError,ValueError,KeyError):time.sleep(.25)
         raise SystemExit('Octane is already starting. Try again shortly.')
+    shutil.rmtree(LIB/'.trash',ignore_errors=True)  # removals whose Undo passed while Octane was closing
     camera_profiles.open_store(LIB/'profiles')
     film.open_store(LIB/'luts')
     migrate_raw_defaults()

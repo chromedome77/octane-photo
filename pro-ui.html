@@ -943,12 +943,12 @@ section({id:'lutMood',tab:'effects',title:'LUT and Mood',keys:['lut','lutSpace',
     el('option',{value:'display',text:'Display (sRGB / Rec.709)'}),el('option',{value:'slog3',text:'Sony S-Log3 / S-Gamut3.Cine'}));
   const file=el('input',{type:'file',accept:'.cube',hidden:true});
   const imp=el('button',{type:'button',text:'Import .cube…'}),del=el('button',{type:'button',text:'Remove LUT'});
-  let luts=[],blockedNow=false;
+  let luts=[],blockedNow=false;const gone=new Set();  // LUTs removed while their UNDO is still on offer
   const fill=()=>{
-    const v=current?.edit?.lut||'';
-    pick.replaceChildren(el('option',{value:'',text:'None'}),...luts.map(l=>el('option',{value:l.id,text:l.name+' · '+l.size+'³'})));
-    if(v&&!luts.some(l=>l.id===v))pick.append(el('option',{value:v,text:'Missing LUT (removed)',disabled:true}));
-    pick.value=v;del.disabled=blockedNow||!luts.some(l=>l.id===v);
+    const v=current?.edit?.lut||'',shown=luts.filter(l=>!gone.has(l.id));
+    pick.replaceChildren(el('option',{value:'',text:'None'}),...shown.map(l=>el('option',{value:l.id,text:l.name+' · '+l.size+'³'})));
+    if(v&&!shown.some(l=>l.id===v))pick.append(el('option',{value:v,text:'Missing LUT (removed)',disabled:true}));
+    pick.value=v;del.disabled=blockedNow||!shown.some(l=>l.id===v);
   };
   const load=async()=>{try{luts=await(await api('/api/luts')).json()}catch(e){luts=[]}fill()};
   pick.onchange=()=>{if(!current)return;const l=luts.find(x=>x.id===pick.value);current.edit.lut=pick.value;if(l)current.edit.lutSpace=l.space;s.sync(current.edit);afterEdit(true)};
@@ -962,10 +962,15 @@ section({id:'lutMood',tab:'effects',title:'LUT and Mood',keys:['lut','lutSpace',
       status('LUT imported: '+l.name+(l.space==='slog3'?' (S-Log3 input)':''));
     }catch(e){status('LUT not imported: '+e.message)}
   };
-  del.onclick=async()=>{
+  // Remove LUT at once with UNDO on the bar; the LUT file is deleted when the bar closes.
+  del.onclick=()=>{
     const l=luts.find(x=>x.id===pick.value);if(!l)return;
-    if(!await nativeConfirm('Remove the LUT "'+l.name+'" from Octane? Photos that use it show without it until it is imported again.',{title:'LUT and Mood',danger:true}))return;
-    try{await api('/api/luts/'+l.id,{method:'DELETE'});G.forgetLut(l.id);if(current&&current.edit.lut===l.id){current.edit.lut='';afterEdit(true)}await load()}catch(e){status(e.message)}
+    const photo=current,used=photo?.edit?.lut===l.id;gone.add(l.id);
+    if(used){photo.edit.lut='';s.sync(photo.edit);afterEdit(true)}
+    fill();
+    OctaneUndo.show({text:'Removed LUT',name:l.name,
+      undo:()=>{gone.delete(l.id);if(used&&photo===current&&!photo.edit.lut){photo.edit.lut=l.id;photo.edit.lutSpace=l.space;s.sync(photo.edit);afterEdit(true)}fill()},
+      expire:async()=>{try{await api('/api/luts/'+l.id,{method:'DELETE'});G.forgetLut(l.id)}catch(e){status(e.message)}gone.delete(l.id);await load()}});
   };
   b.append(selectRow('LUT',pick),el('div',{class:'btn-row'},imp,del),file,selectRow('Input',space),sliderRow('lutAmount','Intensity'),divider(),
     sub('Tone Response'),sliderRow('filmResponse','Negative Film'),

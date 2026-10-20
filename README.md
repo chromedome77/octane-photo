@@ -14,6 +14,10 @@ is in [update_plans/goal.md](update_plans/goal.md).
 - Options: `--data-dir <folder>` (library location), `--browser` (use the default browser instead of the window), `--debug`.
 
 The library (imported working copies, edits, previews) is stored in `%LOCALAPPDATA%\Octane\Library`.
+Removing photos (and reverting AI edits, removing a LUT, an AI model or a GPU engine) happens at once, without a
+dialog: a slim bar drops from the window's top edge with the name and **UNDO** for 8 seconds (hover pauses it;
+Ctrl+Z undoes too). Removed photos wait in the library's `.trash` folder until then, and it is emptied at start.
+
 Originals are never modified. In the Export drawer, **Save** puts the file in `Pictures\Octane_Exports` (the
 Windows Pictures folder, wherever it lives; the first Save creates the folder) and never overwrites: a second
 copy is saved as `name (2)`. **Save As…** opens the Windows Save dialog for any folder and name.
