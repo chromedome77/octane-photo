@@ -18,6 +18,7 @@
 #aiTools .ai-tool[open]>summary::before{content:"▾"}
 #aiTools .ai-tool-body{padding:0 0 15px}
 #aiTools .ai-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#aiTools .ai-face{display:flex;gap:7px;align-items:center;font-size:11px;margin:2px 0 10px}
 #aiTools .ai-row select{width:auto;padding:7px}
 #aiTools button{font-size:10px;padding:7px 10px}
 #aiTools .ai-limit{display:flex;gap:7px;align-items:center;flex-wrap:wrap;font-size:11px;margin:0 0 14px;padding:10px 0;border-bottom:1px solid var(--line)}
@@ -62,7 +63,7 @@
   <details class="ai-tool" data-tool="sharpen"><summary>AI sharpen</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name">Strength</span><output id="aiSharpenV">60</output></span><input id="aiSharpen" type="range" min="10" max="100" value="60"></label><div class="ai-row"><button id="aiRunSharpen" type="button">Sharpen</button></div></div></details>
   <details class="ai-tool" data-tool="detail"><summary>Detail enhance</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name">Strength</span><output id="aiDetailV">60</output></span><input id="aiDetail" type="range" min="10" max="100" value="60"></label><div class="ai-row"><button id="aiRunDetail" type="button">Enhance detail</button></div></div></details>
   <details class="ai-tool" data-tool="denoise"><summary>AI noise reduction</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name">Strength</span><output id="aiDenoiseV">80</output></span><input id="aiDenoise" type="range" min="10" max="100" value="80"></label><div class="ai-row"><button id="aiRunDenoise" type="button">Reduce noise</button></div></div></details>
-  <details class="ai-tool" data-tool="enlarge"><summary>AI enlarge · adds detail</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name" title="Natural texture for skin and fabric (0 = raw network output)">Texture</span><output id="aiEnlargeTexV">70</output></span><input id="aiEnlargeTex" type="range" min="0" max="100" value="70"></label><div class="ai-row" id="aiEnlargeModelRow" hidden><select id="aiEnlargeModel" aria-label="AI enlarge model"></select></div><div class="ai-row"><select id="aiScale" aria-label="Enlarge factor" title="2× is recommended"><option value="2">2×</option><option value="4">4×</option></select><button id="aiRunEnlarge" type="button">Enlarge</button></div><p class="control-note" id="aiEnlargeNote" style="margin:8px 0 0"></p></div></details>
+  <details class="ai-tool" data-tool="enlarge"><summary>AI enlarge · adds detail</summary><div class="ai-tool-body"><label class="control"><span class="control-head"><span class="control-name" title="Natural texture for skin and fabric (0 = raw network output)">Texture</span><output id="aiEnlargeTexV">70</output></span><input id="aiEnlargeTex" type="range" min="0" max="100" value="70"></label><label class="ai-face" title="Pores on smooth skin and fine lashes along the upper lids, sized to each face (a small face gets none). Texture sets how strong. Uses a 0.2 MB face finder, downloaded once"><input type="checkbox" id="aiFaceTex" checked> Face texture: pores and lashes</label><div class="ai-row" id="aiEnlargeModelRow" hidden><select id="aiEnlargeModel" aria-label="AI enlarge model"></select></div><div class="ai-row"><select id="aiScale" aria-label="Enlarge factor" title="2× is recommended"><option value="2">2×</option><option value="4">4×</option></select><button id="aiRunEnlarge" type="button">Enlarge</button></div><p class="control-note" id="aiEnlargeNote" style="margin:8px 0 0"></p></div></details>
   <details class="ai-tool" data-tool="remove"><summary>Remove area</summary><div class="ai-tool-body"><p class="control-note" style="margin:0 0 8px">Paint over what to remove, then press Remove. Needs rotation and lens distortion at 0 (cropping is fine).</p><label class="control"><span class="control-head"><span class="control-name">Brush size</span><output id="aiBrushV">40</output></span><input id="aiBrush" type="range" min="6" max="200" value="40"></label><div class="ai-row"><button id="aiPaint" type="button" aria-pressed="false">Paint</button><button id="aiClearMask" type="button">Clear</button><button id="aiRunRemove" type="button">Remove</button></div></div></details>
   <div class="ai-prog" id="aiToolProg" hidden><progress value="0" max="1"></progress><div class="row"><span class="msg">…</span><button id="aiCancelRun" type="button">Cancel</button></div></div>
   <div class="ai-row" id="aiHistoryRow" hidden style="margin-top:6px"><span class="control-note" id="aiHistory" style="margin:0"></span><button id="aiRevert" type="button">↺ Revert AI edits</button></div>
@@ -73,7 +74,7 @@
 (()=>{
 const $$=id=>document.getElementById(id);
 let ai=null,polling=null,paintOn=false,drawing=false,maskDirty=false,lastPoint=null,busy=false;
-const fmtMB=b=>Math.round(b/1e6)+' MB';
+const fmtMB=b=>(b<1e6?(b/1e6).toFixed(1):Math.round(b/1e6))+' MB';
 
 // ---- placement
 const exportBtn=$$('export');
@@ -237,7 +238,9 @@ $$('aiRunDehaze').onclick=()=>run('dehaze',{strength:$$('aiDehaze').value});
 $$('aiRunSharpen').onclick=()=>run('sharpen',{strength:$$('aiSharpen').value});
 $$('aiRunDetail').onclick=()=>run('detail',{strength:$$('aiDetail').value});
 $$('aiRunDenoise').onclick=()=>run('denoise',{strength:$$('aiDenoise').value});
-$$('aiRunEnlarge').onclick=async()=>{const s=+$$('aiScale').value;if(!await nativeConfirm('Enlarge this photo '+s+'× with AI? This can take a minute or more. It can be reverted afterwards.',{title:'AI enlarge'}))return;run('enlarge',{scale:s,strength:$$('aiEnlargeTex').value,model:$$('aiEnlargeModel').value||'realesrgan'})};
+$$('aiRunEnlarge').onclick=async()=>{const s=+$$('aiScale').value;if(!await nativeConfirm('Enlarge this photo '+s+'× with AI? This can take a minute or more. It can be reverted afterwards.',{title:'AI enlarge'}))return;run('enlarge',{scale:s,strength:$$('aiEnlargeTex').value,model:$$('aiEnlargeModel').value||'realesrgan',faceTexture:$$('aiFaceTex').checked?1:0})};
+try{$$('aiFaceTex').checked=localStorage.getItem('octaneAiFaceTex')!=='0'}catch{}
+$$('aiFaceTex').onchange=()=>{try{localStorage.setItem('octaneAiFaceTex',$$('aiFaceTex').checked?'1':'0')}catch{}};
 $$('aiScale').onchange=gate;
 function lsGet(k){try{return localStorage.getItem(k)||''}catch{return ''}}
 $$('aiEnlargeModel').onchange=e=>{try{localStorage.setItem('octaneAiEnlargeModel',e.target.value)}catch{}gate()};

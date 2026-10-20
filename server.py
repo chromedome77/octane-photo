@@ -682,7 +682,7 @@ class Handler(BaseHTTPRequestHandler):
                 p=asset_path(query.get('id',''));op=query.get('op','')
                 if op not in ('denoise','detail','enlarge','remove','deblur','dehaze','sharpen'):raise ValueError('Unknown AI tool')
                 meta=json.loads((p/'meta.json').read_text())
-                params={'strength':float(query.get('strength',70)),'scale':int(query.get('scale',2)),'maxEdge':int(query.get('maxEdge',0)),'model':query.get('model','realesrgan')}
+                params={'strength':float(query.get('strength',70)),'scale':int(query.get('scale',2)),'maxEdge':int(query.get('maxEdge',0)),'model':query.get('model','realesrgan'),'faceTexture':query.get('faceTexture','1')!='0'}
                 if params['model'] not in ai.ENLARGE_BACKENDS:raise ValueError('Unknown AI enlarge model')
                 if not 0<=params['maxEdge']<=30000 or params['maxEdge']%1:raise ValueError('Invalid size limit')
                 if 0<params['maxEdge']<256:raise ValueError('Size limit must be at least 256 px')
@@ -711,7 +711,7 @@ class Handler(BaseHTTPRequestHandler):
                     result=ai.apply_op(INTERACTIVE_WORKER.engine,target,target/tmeta['original'],op,params,mask,job)
                     with LOCK:
                         current=json.loads((target/'meta.json').read_text())
-                        history=(current.get('ai') or {}).get('ops',[])+[{'op':op,'strength':params['strength'],'scale':params['scale'],'maxEdge':params['maxEdge'],'time':time.time(),**({'model':params['model']} if op=='enlarge' else {})}]
+                        history=(current.get('ai') or {}).get('ops',[])+[{'op':op,'strength':params['strength'],'scale':params['scale'],'maxEdge':params['maxEdge'],'time':time.time(),**({'model':params['model'],'faceTexture':params['faceTexture']} if op=='enlarge' else {})}]
                         keep=current.get('ai') or {}
                         current['ai']={'ops':history,'width':result['width'],'height':result['height'],
                                        'originalWidth':keep.get('originalWidth',result['originalWidth']),'originalHeight':keep.get('originalHeight',result['originalHeight'])}

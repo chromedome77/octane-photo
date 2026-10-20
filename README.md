@@ -330,7 +330,12 @@ display range, so highlight detail above sensor white is clipped in it. **Limit 
 first (as large as the 150 MP cap allows) and then reduces the finished picture, which is crisper than enlarging
 straight to the limit. AI enlarge also trims the outlines GAN upscalers draw (a dark line along a cheek, a
 bright ring around an eye): each pixel is held to the range of the source pixels around it, with a soft 5-level
-margin, so real detail stays. *Natural texture* restores fine texture after GAN upscaling.
+margin, so real detail stays. *Natural texture* restores fine texture after GAN upscaling. **Face texture** (on by
+default) adds what GAN enlargement leaves out of faces: pores about 1/180 of each face's width apart on smooth skin
+(not eyes, brows, lips, nostrils or hair) and fine lashes along each upper lid, snapped to the photo's lash line.
+Both are sized to the face in the final picture, so a face too small to show pores gets none, and lashes need an eye
+about 30 px wide. Luminance only; Natural texture sets the strength. Faces are found by YuNet (OpenCV Zoo, MIT,
+0.2 MB), which installs by itself the first time.
 Models are pinned to exact Hugging Face revisions (the optional faithful and person-mask models to GitHub release
 assets) and checked by size and SHA-256.
 

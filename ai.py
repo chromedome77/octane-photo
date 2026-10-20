@@ -79,6 +79,15 @@ MODELS = {
         about='Optional. Enlarges 2x or 4x while keeping the photo\'s own skin, hair and fabric detail instead of '
               'painting new detail. Several times slower than Real-ESRGAN. Downloaded from the author\'s GitHub '
               'release.'),
+    # Finds faces for AI enlarge's face texture (add_face_texture). OpenCV runs it (cv2.FaceDetectorYN), not ONNX
+    # Runtime; it installs by itself the first time AI enlarge adds face texture.
+    'face': dict(
+        title='AI enlarge · face finder', name='YuNet (OpenCV Zoo, 2023mar)', file='face_detection_yunet_2023mar.onnx',
+        url='https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx',
+        bytes=232589, sha256='8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4', license='MIT',
+        optional=True,
+        about='Optional. Finds faces so AI enlarge can add pores and lashes sized to each face. Installed by itself '
+              'the first time AI enlarge adds face texture.'),
     # AI masks (segment()): each is downloaded the first time that kind of mask is made. mask_input: the square
     # input size; logits: the output needs a sigmoid (U2-Net models output probabilities). dml_fusion=False: DirectML
     # runs the graph node by node (see _make_session); idle_release: its DirectML session closes after that many
@@ -1371,6 +1380,208 @@ def reduce_to(img, max_edge):
     return out
 
 
+# ------------------------------------------------------------------ face texture (pores, lashes)
+FACE_SCORE = 0.7          # YuNet confidence to accept a face
+FACE_DETECT_EDGE = 1600   # faces are found on a copy at most this long (px)
+PORE_SPACING = 1 / 180    # pore spacing as a fraction of the face width (about 0.8 mm on a 14 cm face)
+PORE_MIN_PX = 1.6         # below this spacing pores are finer than the grain natural texture already adds
+PORE_DEPTH = 0.07         # how much darker a pore centre is, at full strength (fraction of luminance)
+LASH_MIN_PX = 30          # eye width (final px) below which lashes are not drawn
+LASH_OPACITY = 0.45       # lash darkening at full strength (lines are anti-aliased, so thin ones stay lighter)
+
+
+def detect_faces(src, base_ev=0.0):
+    """Faces in a float32 sRGB picture with YuNet (OpenCV): [(x, y, w, h), landmarks (5 x 2: two eyes, nose tip,
+    two mouth corners), score] in source pixels. [] when the face model is not installed. A RAW photo's base is
+    shown base_ev brighter in the editor, so the detector sees it at that exposure."""
+    if not is_installed('face'):
+        return []
+    h, w = src.shape[:2]
+    k = min(1.0, FACE_DETECT_EDGE / max(h, w))
+    small = cv2.resize(src, (max(1, round(w * k)), max(1, round(h * k))), interpolation=cv2.INTER_AREA) if k < 1 else src
+    if base_ev:
+        lin = np.where(small <= 0.04045, small / 12.92, ((small + 0.055) / 1.055) ** 2.4) * 2.0 ** base_ev
+        small = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(np.minimum(lin, 1.0), 1 / 2.4) - 0.055)
+    bgr = np.ascontiguousarray(np.clip(small[..., ::-1] * 255 + 0.5, 0, 255).astype(np.uint8))
+    level = cv2.utils.logging.getLogLevel()
+    cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)   # its DNN notes unsupported targets on every call
+    try:
+        det = cv2.FaceDetectorYN.create(str(model_path('face')), '', (bgr.shape[1], bgr.shape[0]), FACE_SCORE, 0.3, 50)
+        _n, found = det.detect(bgr)
+    finally:
+        cv2.utils.logging.setLogLevel(level)
+    if found is None:
+        return []
+    return [(f[:4] / k, f[4:14].reshape(5, 2) / k, float(f[14])) for f in found]
+
+
+def _soft_ellipse(shape, centre, axes, angle, feather):
+    m = np.zeros(shape, np.float32)
+    cv2.ellipse(m, (round(centre[0]), round(centre[1])), (max(1, round(axes[0])), max(1, round(axes[1]))), angle, 0, 360, 1.0, -1, cv2.LINE_AA)
+    return cv2.GaussianBlur(m, (0, 0), max(0.5, feather)) if feather > 0 else m
+
+
+def _pore_field(shape, p, rng):
+    """Zero-mean pore texture: sparse dark dots (random depth) about p px apart, plus faint skin relief at that scale."""
+    hh, ww = shape
+    n = int(hh * ww / (p * p))
+    dots = np.zeros(shape, np.float32)
+    ys, xs = rng.integers(0, hh, n), rng.integers(0, ww, n)
+    np.add.at(dots, (ys, xs), rng.uniform(0.35, 1.0, n).astype(np.float32))
+    sig = max(0.45, 0.2 * p)
+    dots = cv2.GaussianBlur(dots, (0, 0), sig) * np.float32(2 * np.pi * sig * sig)   # each dot peaks at its depth
+    relief = rng.standard_normal(shape, dtype=np.float32)
+    relief = cv2.GaussianBlur(relief, (0, 0), 0.5 * p) - cv2.GaussianBlur(relief, (0, 0), 2.0 * p)
+    relief /= float(relief.std()) + 1e-6
+    t = -dots + 0.08 * relief
+    return t - float(t.mean())
+
+
+def _lashes(lum, centre, ew, outer, up, rng):
+    """Anti-aliased lash strands along one upper lid, as a coverage mask the size of `lum` (0 = none). The lid arc is
+    snapped to the darkest line near where it should be; None when no clear lid line is there."""
+    hh, ww = lum.shape
+    # The lash line is a thin dark line, so a black-hat (closing minus picture) lights it up and leaves the large dark
+    # iris out. The lid is the best smooth path through it from corner to corner (dynamic programming), searched
+    # from 0.3 eye widths below YuNet's eye point to 0.36 above (the point can sit off the pupil).
+    k = max(3, int(0.08 * ew) | 1)
+    ridge = cv2.morphologyEx(lum, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    t = np.linspace(-0.95, 0.95, 58)
+    heights = np.linspace(-0.3 * ew, 0.36 * ew, 67)
+    gx = centre[0] + outer[0] * 0.5 * ew * t[None] + up[0] * heights[:, None]
+    gy = centre[1] + outer[1] * 0.5 * ew * t[None] + up[1] * heights[:, None]
+    r = cv2.remap(ridge, np.clip(gx, 0, ww - 1).astype(np.float32), np.clip(gy, 0, hh - 1).astype(np.float32), cv2.INTER_LINEAR)
+    cost = r.copy()   # best total ridge strength of a path ending at (row, column)
+    back = np.zeros(r.shape, np.int32)
+    for c in range(1, len(t)):
+        prev = np.stack([np.roll(cost[:, c - 1], d) for d in (-1, 0, 1)])   # one row per column step at most
+        prev[0, -1] = prev[2, 0] = -np.inf
+        j = np.argmax(prev, 0)
+        cost[:, c] += prev[j, np.arange(len(heights))]
+        back[:, c] = j - 1
+    row = int(np.argmax(cost[:, -1]))
+    path = np.empty(len(t), np.int32)
+    for c in range(len(t) - 1, -1, -1):
+        path[c] = row
+        row = int(np.clip(row - back[row, c], 0, len(heights) - 1))
+    h = cv2.GaussianBlur(heights[path].astype(np.float32)[None], (0, 0), 2.0)[0]
+    strength = float(r[path, np.arange(len(t))].mean())
+    band = float(np.median(r))
+    middle, ends = float(h[20:38].mean()), 0.5 * float(h[:6].mean() + h[-6:].mean())
+    level = float(np.median(cv2.remap(lum, np.clip(gx, 0, ww - 1).astype(np.float32), np.clip(gy, 0, hh - 1).astype(np.float32), cv2.INTER_LINEAR)))
+    # no clear lash line (closed eye, glasses, hair, a profile), or one that does not arch over the eye
+    if strength < max(0.04 * level, 3.0 * band) or middle - ends < 0.02 * ew:
+        return None
+    lid = centre[None] + outer[None] * (0.5 * ew * t)[:, None] + up[None] * h[:, None]
+    ss = 4   # drawn at 4x, then reduced: sub-pixel, tapering strand widths
+    m = np.zeros((hh * ss, ww * ss), np.float32)
+    n = int(np.clip(ew * 0.45, 16, 80))
+    root_w = max(0.5, 0.0055 * ew) * ss   # strand width at the root, in drawing pixels
+    for _ in range(n):
+        u = float(np.clip(rng.beta(2.2, 1.4) * 1.9 - 0.95, -0.85, 0.95))   # more strands toward the outer corner
+        i = (u / 0.95 + 1) / 2 * (len(t) - 1)
+        i0 = int(min(len(t) - 2, i))
+        root = lid[i0] + (lid[i0 + 1] - lid[i0]) * (i - i0)
+        tangent = lid[i0 + 1] - lid[i0]
+        tangent /= np.linalg.norm(tangent) + 1e-6
+        normal = np.array([tangent[1], -tangent[0]])
+        if normal @ up < 0:
+            normal = -normal
+        w_out = (u + 1) / 2
+        length = ew * (0.06 + 0.11 * min(1.0, 1.4 * w_out)) * rng.uniform(0.6, 1.2)
+        tilt = np.deg2rad(5 + 32 * w_out + rng.normal(0, 9))          # leans toward the outer corner
+        d0 = np.cos(tilt) * normal + np.sin(tilt) * outer
+        curl = rng.uniform(0.35, 0.85)                                 # tips curl up
+        pts, p = [root.copy()], root.copy()
+        for k in range(6):
+            d = d0 + curl * (k + 1) / 6 * up
+            p = p + d / (np.linalg.norm(d) + 1e-6) * length / 6
+            pts.append(p.copy())
+        dark = rng.uniform(0.35, 0.9)
+        for k in range(6):   # taper: thinner and lighter toward the tip
+            q0, q1 = pts[k] * ss, pts[k + 1] * ss
+            width = max(1, int(round(root_w * (1 - 0.14 * k))))
+            cv2.line(m, (int(q0[0] * 16), int(q0[1] * 16)), (int(q1[0] * 16), int(q1[1] * 16)), float(dark * (1.0 - 0.12 * k)),
+                     width, cv2.LINE_AA, 4)
+    return np.clip(cv2.resize(m, (ww, hh), interpolation=cv2.INTER_AREA), 0, 1)
+
+
+def add_face_texture(out, src, amount, job, faces=None, final_scale=1.0):
+    """Pores and lashes sized to each face: GAN enlargement leaves skin waxy and eyes bald, and a fixed grain cannot
+    fit both a face across the frame and one in a crowd. Pores sit about PORE_SPACING of the face width apart, on
+    smooth skin only (not eyes, brows, mouth, nostrils, hair); faces too small for visible pores get none. Lashes are
+    drawn along each upper lid when the eye is at least LASH_MIN_PX wide. Changes luminance only (RGB scaled by
+    Y'/Y), in each face's box, in place. faces: from detect_faces(src) (source pixels); amount 0-1; final_scale: how
+    much a size limit will shrink `out` afterwards (sizes are judged in the final picture)."""
+    if amount <= 0:
+        return out
+    if faces is None:
+        faces = detect_faces(src, getattr(job, 'base_ev', 0.0))
+    if not faces:
+        return out
+    job.message = 'Adding face texture…'
+    sh, sw = src.shape[:2]
+    oh, ow = out.shape[:2]
+    s = ow / sw
+    is_int = out.dtype == np.uint16
+    for idx, (box, lm, _score) in enumerate(faces):
+        x, y, w, h = box * s
+        F = w
+        lm = lm * s
+        x0, y0 = max(0, int(x - 0.2 * w)), max(0, int(y - 0.25 * h))
+        x1, y1 = min(ow, int(x + 1.2 * w) + 1), min(oh, int(y + 1.15 * h) + 1)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            continue
+        rng = np.random.default_rng([20241020, idx, int(x), int(y)])
+        roi = out[y0:y1, x0:x1].astype(np.float32)
+        if is_int:
+            roi /= 65535.0
+        lum = roi @ np.float32([0.2126, 0.7152, 0.0722])
+        o = np.array([x0, y0], np.float32)
+        eyes = lm[:2] - o
+        eye_axis = eyes[1] - eyes[0]
+        roll = float(np.degrees(np.arctan2(eye_axis[1], eye_axis[0])))
+        uaxis = eye_axis / (np.linalg.norm(eye_axis) + 1e-6)
+        up = np.array([uaxis[1], -uaxis[0]], np.float32)
+        if up[1] > 0:
+            up = -up
+        factor = np.ones_like(lum)
+        p = F * PORE_SPACING
+        if p * final_scale >= PORE_MIN_PX:
+            shape = lum.shape
+            centre = np.array([x + 0.5 * w, y + 0.55 * h]) - o
+            skin = _soft_ellipse(shape, centre, (0.47 * w, 0.55 * h), roll, 0.05 * F)
+            cut = np.zeros(shape, np.float32)
+            for e in eyes:
+                cut = np.maximum(cut, _soft_ellipse(shape, e, (0.17 * F, 0.12 * F), roll, 0.03 * F))
+                cut = np.maximum(cut, _soft_ellipse(shape, e + up * 0.17 * F, (0.18 * F, 0.07 * F), roll, 0.03 * F))   # brow
+            mouth = lm[3:5] - o
+            cut = np.maximum(cut, _soft_ellipse(shape, mouth.mean(0), (0.5 * np.linalg.norm(mouth[1] - mouth[0]) + 0.06 * F, 0.1 * F), roll, 0.03 * F))
+            cut = np.maximum(cut, _soft_ellipse(shape, lm[2] - o - up * 0.03 * F, (0.12 * F, 0.07 * F), roll, 0.02 * F))   # nostrils
+            # smooth skin only: not hair over the face, not edges (relative gradient at a few pores' scale)
+            yb = cv2.GaussianBlur(lum, (0, 0), 1.5 * p)
+            gx, gy = cv2.Sobel(yb, cv2.CV_32F, 1, 0), cv2.Sobel(yb, cv2.CV_32F, 0, 1)
+            grad = np.sqrt(gx * gx + gy * gy) * (1.5 * p) / (yb + 0.03)
+            smooth = np.clip(1.0 - grad / 0.35, 0.0, 1.0)
+            mask = skin * (1 - cut) * smooth
+            factor += np.float32(PORE_DEPTH * amount) * _pore_field(shape, p, rng) * mask
+        ew = 0.46 * float(np.linalg.norm(eye_axis))   # eye width from the distance between the pupils
+        if ew * final_scale >= LASH_MIN_PX:
+            centre_x = x + 0.5 * w - o[0]
+            for e in eyes:
+                outer = uaxis * np.sign((e[0] - centre_x) * uaxis[0] + 1e-6)
+                lash = _lashes(lum, e, ew, outer, up, rng)
+                if lash is not None:
+                    factor *= 1.0 - np.float32(LASH_OPACITY * amount) * np.clip(lash, 0, 1)
+        roi *= factor[..., None]
+        if is_int:
+            np.clip(roi, 0.0, 1.0, out=roi)
+            roi *= 65535
+            roi += 0.5
+        out[y0:y1, x0:x1] = roi
+    return out
+
+
 def apply_op(eng, photo_dir, original, op, params, mask_png, job):
     """Run one neural tool on a photo and store the result as its new base layer."""
     import engine
@@ -1411,6 +1622,14 @@ def apply_op(eng, photo_dir, original, op, params, mask_png, job):
         # to the limit shrank every tile while the model ran and matched texture and grain at the small size: softer.
         big = min(scale, 0.999 * math.sqrt(MAX_OUTPUT_MP * 1e6 / (h * w))) if max_edge else scale
         out = restore_texture(suppress_halos(backend['run'](srgb, max(1.0, big), 0, job), srgb, job), srgb, strength, job)
+        if params.get('faceTexture', True):
+            if not is_installed('face'):
+                try:
+                    download_model('face', job)   # 0.2 MB, the first time
+                except AiError:
+                    pass                           # offline: enlarge without face texture
+            final = min(1.0, max_edge / max(out.shape[:2])) if max_edge else 1.0
+            out = add_face_texture(out, srgb, strength, job, final_scale=final)
     elif op == 'remove':
         if not mask_png:
             raise AiError('Paint over the area you want removed first.')
