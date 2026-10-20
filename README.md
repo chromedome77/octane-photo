@@ -322,7 +322,9 @@ strip); your edits, crop and exports apply on top, and **Revert AI edits** delet
 display range, so highlight detail above sensor white is clipped in it. **Limit AI results to N px long edge**
 (default 3000) shrinks stored results with an antialiased Lanczos filter. AI enlarge makes the full 2x / 4x result
 first (as large as the 150 MP cap allows) and then reduces the finished picture, which is crisper than enlarging
-straight to the limit. *Natural texture* restores fine texture after GAN upscaling.
+straight to the limit. AI enlarge also trims the outlines GAN upscalers draw (a dark line along a cheek, a
+bright ring around an eye): each pixel is held to the range of the source pixels around it, with a soft 5-level
+margin, so real detail stays. *Natural texture* restores fine texture after GAN upscaling.
 Models are pinned to exact Hugging Face revisions (the optional faithful and person-mask models to GitHub release
 assets) and checked by size and SHA-256.
 
