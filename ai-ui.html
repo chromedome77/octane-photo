@@ -148,7 +148,7 @@ function gate(){
     const cr=c.edit&&c.edit.crop,w=Math.round((c.width||0)*(cr?cr.w:1)),h=Math.round((c.height||0)*(cr?cr.h:1)),s=+$$('aiScale').value,lim=limitValue();
     let ow=w*s,oh=h*s;if(lim&&Math.max(ow,oh)>lim){const k=lim/Math.max(ow,oh);ow=Math.round(ow*k);oh=Math.round(oh*k)}
     const mp=ow*oh/1e6;
-    $$('aiEnlargeNote').textContent=w?`${w} × ${h} → ${ow} × ${oh} (${mp.toFixed(0)} MP)${lim?' · limited to '+lim+' px':''}${mp>150?' · too large, choose 2×':''}${cr?' · makes a new photo from the crop':''}`:'';
+    $$('aiEnlargeNote').textContent=w?`${w} × ${h} → ${ow} × ${oh} (${mp.toFixed(0)} MP)${lim&&Math.max(w,h)*s>lim?' · made at '+(w*h*s*s/1e6>150?'the largest size that fits':s+'×')+', then reduced to '+lim+' px so it stays crisp':lim?' · limited to '+lim+' px':''}${mp>150?' · too large, choose 2×':''}${cr?' · makes a new photo from the crop':''}`:'';
     if(mp>150)$$('aiRunEnlarge').disabled=true;
     const a=c.ai;$$('aiHistoryRow').hidden=!a;if(a)$$('aiHistory').textContent='AI applied: '+a.ops.map(o=>({denoise:'noise reduction',detail:'detail',deblur:'shake removal',dehaze:'haze removal',sharpen:'AI sharpen',enlarge:'enlarge '+o.scale+'×',remove:'area removal'}[o.op])).join(' → ');
     const e=c.edit||{};const blocked=(+e.rotation||0)!==0||(+e.distortion||0)!==0;

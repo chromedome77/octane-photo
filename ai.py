@@ -1017,8 +1017,9 @@ ENLARGE_BACKENDS = {}
 
 
 def register_enlarge_backend(name, label, run, available=lambda: True, note='', visible=lambda: True):
-    """run(srgb, scale, max_edge, job) -> enlarged sRGB float32 in [0, 1]. scale is 2 or 4; max_edge is the
-    long-edge limit in px (0 = none), so a backend can avoid computing pixels the limit will discard.
+    """run(srgb, scale, max_edge, job) -> enlarged sRGB float32 in [0, 1]. scale is 2 or 4 (lower when the full size
+    would pass MAX_OUTPUT_MP); max_edge is a long-edge limit in px (0 = none). apply_op passes 0 and reduces the
+    finished result to the limit itself, which keeps it crisper than enlarging straight to the limit.
     visible() False hides the backend from the menu (e.g. hardware this PC does not have)."""
     ENLARGE_BACKENDS[name] = {'label': label, 'run': run, 'available': available, 'note': note, 'visible': visible}
 
@@ -1306,6 +1307,27 @@ def _mask_from_png(png_bytes, size_hw, crop):
     return full
 
 
+def reduce_to(img, max_edge):
+    """Shrink an H x W x 3 picture (uint16, or float32 in [0, 1]) to max_edge px on the long edge with an antialiased
+    Lanczos-3 filter (Pillow, one channel per thread; it releases the GIL): crisper than OpenCV's area average, and
+    unlike OpenCV's Lanczos it widens the kernel when shrinking, so fine patterns do not alias."""
+    from PIL import Image
+    h, w = img.shape[:2]
+    k = max_edge / max(h, w)
+    size = (max(1, round(w * k)), max(1, round(h * k)))
+    out = np.empty((size[1], size[0], img.shape[2]), img.dtype)
+    top = 65535.0 if img.dtype == np.uint16 else 1.0
+
+    def plane(c):
+        small = Image.fromarray(np.ascontiguousarray(img[..., c], np.float32)).resize(size, Image.Resampling.LANCZOS, reducing_gap=3.0)
+        v = np.clip(np.asarray(small), 0.0, top)  # Lanczos rings slightly past black and white
+        out[..., c] = np.rint(v) if img.dtype == np.uint16 else v
+
+    with ThreadPoolExecutor(img.shape[2]) as pool:
+        list(pool.map(plane, range(img.shape[2])))
+    return out
+
+
 def apply_op(eng, photo_dir, original, op, params, mask_png, job):
     """Run one neural tool on a photo and store the result as its new base layer."""
     import engine
@@ -1341,7 +1363,11 @@ def apply_op(eng, photo_dir, original, op, params, mask_png, job):
             raise AiError('Unknown AI enlarge model.')
         if not backend['available']():
             raise AiError(backend['label'] + ' is not set up yet.')
-        out = restore_texture(backend['run'](srgb, scale, max_edge, job), srgb, strength, job)
+        # With a size limit, the full 2x / 4x result is made first (as large as MAX_OUTPUT_MP allows), natural texture
+        # is matched at that size, and only the finished picture is reduced to the limit, below. Enlarging straight
+        # to the limit shrank every tile while the model ran and matched texture and grain at the small size: softer.
+        big = min(scale, 0.999 * math.sqrt(MAX_OUTPUT_MP * 1e6 / (h * w))) if max_edge else scale
+        out = restore_texture(backend['run'](srgb, max(1.0, big), 0, job), srgb, strength, job)
     elif op == 'remove':
         if not mask_png:
             raise AiError('Paint over the area you want removed first.')
@@ -1351,8 +1377,7 @@ def apply_op(eng, photo_dir, original, op, params, mask_png, job):
         raise AiError('Unknown AI tool.')
     if max_edge and max(out.shape[:2]) > max_edge:
         job.message = f'Reducing to {max_edge} px long edge…'
-        s = max_edge / max(out.shape[:2])
-        out = cv2.resize(out, (max(1, round(out.shape[1] * s)), max(1, round(out.shape[0] * s))), interpolation=cv2.INTER_AREA)
+        out = reduce_to(out, max_edge)
     job.message = 'Saving result…'
     new_w, new_h = engine.write_base(photo_dir, out)
     return {'op': op, 'width': new_w, 'height': new_h, 'originalWidth': w, 'originalHeight': h,
