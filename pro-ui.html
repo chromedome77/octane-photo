@@ -338,6 +338,9 @@ body.pro #exportDialog #doExport{min-height:28px;padding:0 16px;background:var(-
 body.pro #exportDialog #doExport:hover:not(:disabled){background:#ff8f4a;border-color:#ff8f4a;color:#000}
 body.pro #exportDialog #doExport:active:not(:disabled){background:#e9671e;border-color:#e9671e}
 body.pro #exportDialog #doExport:disabled{background:var(--sel);color:#000;opacity:.45}
+/* Accent theme (page bar toggle): Octane's logo orange by default, DaVinci Resolve's red as the alternative */
+:root[data-accent=resolve]{--accent:#e2453c;--tab:#e2453c;--sel:#e0773a}
+.accent-toggle i{display:block;width:12px;height:12px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 1px #000a,inset 0 0 0 1px #ffffff40}
 body.pro #exportDialog .export-dest{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;font-size:12px;color:var(--faint)}
 body.pro #exportDialog .export-dest b{color:var(--text);font-weight:600}
 body.pro #exportDialog .export-dest button{min-height:22px;padding:0 10px;font-size:12px}
@@ -414,6 +417,11 @@ body.pro #exportGrayRow[hidden]{display:none}
 <script id="proScript">
 (()=>{
 'use strict';
+// Accent theme: Octane's orange (the logo's colour) or DaVinci Resolve's red, remembered on this PC.
+const ACCENTS={octane:'Octane orange',resolve:'Resolve red'};
+const accentName=()=>document.documentElement.dataset.accent==='resolve'?'resolve':'octane';
+function setAccent(name){if(name==='resolve')document.documentElement.dataset.accent='resolve';else delete document.documentElement.dataset.accent;try{localStorage.setItem('octane-accent',name)}catch{}const b=document.getElementById('accentToggle');if(b)b.title='Accent: '+ACCENTS[name]+' (click for '+ACCENTS[name==='resolve'?'octane':'resolve']+')'}
+try{if(localStorage.getItem('octane-accent')==='resolve')document.documentElement.dataset.accent='resolve'}catch{}
 const G=window.OctaneGPU,body=document.body,inspector=document.querySelector('.inspector'),workspace=document.querySelector('.workspace');
 const store={get(k,d){try{const v=localStorage.getItem('octane-r-'+k);return v===null?d:JSON.parse(v)}catch{return d}},set(k,v){try{localStorage.setItem('octane-r-'+k,JSON.stringify(v))}catch{}}};
 const el=(tag,attrs={},...kids)=>{const n=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(v===undefined||v===null||v===false)continue;if(k==='class')n.className=v;else if(k==='text')n.textContent=v;else if(k.startsWith('on'))n.addEventListener(k.slice(2),v);else n.setAttribute(k,v===true?'':v)}n.append(...kids.filter(x=>x!==null&&x!==undefined&&x!==false));return n};
@@ -469,7 +477,8 @@ const footer=document.querySelector('body>footer');
 const pageBtn=(mode,ic,label)=>el('button',{type:'button','data-page':mode,'aria-current':'false',title:label},icon(ic),document.createTextNode(label));
 const pages=el('div',{class:'pages'},pageBtn('import','plus','Media'),pageBtn('catalog','album','Photo Album'),pageBtn('edit','photo','Photo'),pageBtn('deliver','export','Deliver'));
 footer.replaceChildren(el('div',{class:'page-brand'},icon('brand'),el('b',{text:'Octane'}),el('small',{text:'Photo'})),pages,
-  el('div',{class:'page-right'},el('button',{type:'button',class:'vt-icon',title:'AI tools setup',onclick:()=>$('aiBtn')?.click()},icon('gear')),el('button',{type:'button',class:'vt-icon',title:'Photo Album',onclick:()=>setMode('catalog')},icon('home'))));
+  el('div',{class:'page-right'},el('button',{type:'button',class:'vt-icon accent-toggle',id:'accentToggle',onclick:()=>{setAccent(accentName()==='resolve'?'octane':'resolve');status('Accent: '+ACCENTS[accentName()])}},el('i')),el('button',{type:'button',class:'vt-icon',title:'AI tools setup',onclick:()=>$('aiBtn')?.click()},icon('gear')),el('button',{type:'button',class:'vt-icon',title:'Photo Album',onclick:()=>setMode('catalog')},icon('home'))));
+  setAccent(accentName());
 pages.addEventListener('click',e=>{const b=e.target.closest('[data-page]');if(!b)return;const m=b.dataset.page;if(m==='import')$('import').click();else if(m==='deliver')$('export').click();else setMode(m)});
 
 // ---------------------------------------------------------------- inspector skeleton
@@ -1422,7 +1431,7 @@ function drawZoneHistogram(x,bins,W,H,top){
     x.fillStyle=z%2?'#181818':'#121212';x.fillRect(l,top-22,r-l,y0-top+22);
     x.fillStyle=`rgb(${g},${g},${g})`;x.fillRect(l,y0+3,r-l,12);
     x.fillStyle=z===5?'#e0b030':'#9a9a9a';x.fillText(ROMAN[z],(l+r)/2,H-4);
-    if(G.zoneHover===z+1){x.fillStyle='#ff7a2c40';x.fillRect(l,top-22,r-l,y0-top+22)}
+    if(G.zoneHover===z+1){x.fillStyle=(getComputedStyle(document.documentElement).getPropertyValue('--accent').trim()||'#ff7a2c')+'40';x.fillRect(l,top-22,r-l,y0-top+22)}
   }
   x.fillStyle='#dcdcdc99';x.beginPath();x.moveTo(8,y0);for(let i=0;i<256;i++)x.lineTo(xx(i),y0-Math.min(1,lum[i]/max)*(y0-top));x.lineTo(W-8,y0);x.fill();
   x.strokeStyle='#f2f2f2';x.lineWidth=1.4;x.beginPath();for(let i=0;i<256;i++)i?x.lineTo(xx(i),y0-Math.min(1,lum[i]/max)*(y0-top)):x.moveTo(xx(i),y0-Math.min(1,lum[i]/max)*(y0-top));x.stroke();x.lineWidth=1;
