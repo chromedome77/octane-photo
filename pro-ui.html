@@ -190,10 +190,28 @@ body.pro .insp-search-clear:hover{background:#333;color:#fff}
 .row.wide select{width:100%}
 .row.check{grid-template-columns:38% minmax(0,1fr) 20px}
 .row.check label{display:flex;align-items:center;gap:7px;color:#cfcfcf}
-.row.wide.ratio-row{grid-template-columns:38% minmax(0,1fr) 24px}
+.row.wide.ratio-row{grid-template-columns:30% minmax(0,1fr) 24px}
 body.pro .ratio-flip{display:inline-grid;place-items:center;width:24px;height:24px;min-height:24px;padding:0;border:1px solid #3a3a3a;border-radius:3px;background:#1f1f1f;color:#cfcfcf;font-size:13px;line-height:1}
 body.pro .ratio-flip:hover{color:#fff;border-color:#5a5a5a}
-body.pro #cropActions select.crop-ratio-select{flex:0 1 200px;min-width:130px;width:auto;height:30px!important;min-height:30px!important;max-height:30px;line-height:28px!important;margin:0}
+/* Crop ratio picker: Custom + Instagram's shapes as buttons, the rest behind the More curtain */
+body.pro .ratio-picker{position:relative;display:flex;align-items:center;gap:3px;min-width:0}
+body.pro .ratio-chip{flex:none;height:24px;min-height:24px;padding:0 6px;border:1px solid #3a3a3a;border-radius:3px;background:#1f1f1f;color:#bdbdbd;font-size:11.5px;line-height:1;white-space:nowrap;box-shadow:none}
+body.pro .ratio-chip:hover{color:#fff;border-color:#5a5a5a}
+body.pro .ratio-chip[aria-pressed=true]{border-color:var(--sel);color:#fff}
+body.pro .ratio-more{display:inline-flex;align-items:center;gap:4px;flex:0 1 auto;min-width:28px;max-width:96px;overflow:hidden;text-overflow:ellipsis}  /* only More gives way, so ⇄ stays in view */
+body.pro .ratio-more::after{content:'';flex:none;width:5px;height:5px;margin-top:-3px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);transition:transform .15s ease}
+body.pro .ratio-more[aria-expanded=true]::after{margin-top:3px;transform:rotate(-135deg)}
+body.pro .ratio-curtain{display:grid;grid-template-rows:0fr;transition:grid-template-rows .18s ease}
+body.pro .ratio-curtain.open{grid-template-rows:1fr}
+body.pro .ratio-curtain>div{min-height:0;overflow:hidden}
+body.pro .ratio-curtain .ratio-group{display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:6px 0 2px}
+body.pro .ratio-curtain .ratio-group>span{flex:0 0 100%;color:var(--faint,#8a8a8a);font-size:11px;letter-spacing:.02em}
+body.pro .insp .ratio-curtain{grid-column:1/-1;margin:-2px 0 4px 30%}
+body.pro .ratio-curtain.floating{position:absolute;left:0;bottom:calc(100% + 16px);z-index:30;width:300px;padding:0 10px;background:#262626;border:1px solid #3c3c3c;border-radius:6px;box-shadow:0 14px 36px #000b}
+body.pro .ratio-curtain.floating.open{padding:4px 10px 8px}
+body.pro #cropActions .ratio-picker{flex:0 1 auto}
+body.pro #cropActions .ratio-chip{height:30px;min-height:30px;padding:0 10px;font-size:12px}
+body.pro #cropActions .ratio-more{max-width:120px}
 body.pro #cropActions .ratio-flip{width:30px;min-width:30px;padding:0}
 body.pro #cropActions .crop-keep{display:inline-flex;align-items:center;gap:6px;padding:0 4px;color:#cfcfcf;font-size:12px;white-space:nowrap;cursor:pointer}
 body.pro #cropActions .crop-keep input{appearance:auto;-webkit-appearance:checkbox;width:13px;height:13px;margin:0;accent-color:#bbb;border:0;background:none;box-shadow:none;transform:none}
@@ -617,7 +635,7 @@ section({id:'lens',tab:'raw',title:'Lens Corrections',keys:['distortion','lensVi
 // print, panorama and cinema. `r` is width / height as named. Print and panorama ratios follow the photo's
 // orientation, Instagram ones keep theirs; the swap button (X while cropping) turns any of them round.
 const CROP_RATIOS=[
-  ['',[{id:'free',label:'Free'},{id:'shot',label:'Original (As Shot)',shot:true}]],
+  ['',[{id:'free',label:'Custom'},{id:'shot',label:'Original (As Shot)',shot:true}]],
   ['Instagram',[{id:'ig-1x1',label:'Square 1:1',r:1,px:[1080,1080]},{id:'ig-4x5',label:'Portrait 4:5',r:4/5,px:[1080,1350]},
     {id:'ig-16x9',label:'Landscape 16:9',r:16/9,px:[1080,608]}]],
   ['Photo / print',[{id:'3x2',label:'3:2 (4×6)',r:3/2},{id:'4x3',label:'4:3',r:4/3},{id:'5x4',label:'5:4 (8×10)',r:5/4},{id:'7x5',label:'7:5 (5×7)',r:7/5},
@@ -663,16 +681,37 @@ function constrainCrop(c,mode,o,start){
 }
 function cropNote(w,h){const t=cropTarget();return t?` · Instagram ${t[0]} × ${t[1]}${w<t[0]?' (crop is smaller)':''}`:''}
 window.OctaneCrop={constrain:constrainCrop,note:cropNote};
-function ratioSelect(){
-  const s=el('select',{class:'crop-ratio-select','aria-label':'Crop ratio',title:'Crop ratio'});
-  for(const [group,list] of CROP_RATIOS){const opts=list.map(d=>el('option',{value:d.id,text:d.label}));if(group)s.append(el('optgroup',{label:group},...opts));else s.append(...opts)}
-  s.value=cropRatio.id;s.onchange=()=>setCropRatio(s.value,false);return s;
+// Crop ratio picker: Custom (free) and Instagram's three shapes are buttons up front; every other ratio waits behind
+// More, a curtain that opens inline in Source Cropping and as a panel over the viewer in the crop bar. With one of
+// those picked, More shows its name, so the current ratio is always in view.
+const QUICK_RATIOS={free:'Custom','ig-1x1':'1:1','ig-4x5':'4:5','ig-16x9':'16:9'};
+const shortRatio=d=>d.label.split(' ')[0];
+function ratioPicker(floating){
+  const quick=Object.entries(QUICK_RATIOS).map(([id,text])=>{const d=RATIO_BY_ID[id];
+    return el('button',{type:'button',class:'ratio-chip','data-ratio':id,text,title:id==='free'?'Custom: any shape':d.label+' · Instagram '+d.px.join(' × ')+' px',onclick:()=>setCropRatio(id,false)})});
+  const more=el('button',{type:'button',class:'ratio-chip ratio-more','aria-expanded':'false','aria-haspopup':'true',title:'More crop ratios: original, photo and print, panorama'});
+  const groups=CROP_RATIOS.map(([group,list])=>[group||'Original',list.filter(d=>!QUICK_RATIOS[d.id])]).filter(([,list])=>list.length);
+  const curtain=el('div',{class:'ratio-curtain'+(floating?' floating':'')},el('div',{},...groups.map(([group,list])=>el('div',{class:'ratio-group'},el('span',{text:group}),
+    ...list.map(d=>el('button',{type:'button',class:'ratio-chip','data-ratio':d.id,text:d.label,onclick:()=>{setCropRatio(d.id,false);if(floating)open(false)}}))))));
+  const open=v=>{curtain.classList.toggle('open',v);more.setAttribute('aria-expanded',String(v));if(!floating)store.set('ratioMore',v)};
+  more.onclick=e=>{e.stopPropagation();open(!curtain.classList.contains('open'))};
+  const picker=el('div',{class:'ratio-picker',role:'group','aria-label':'Crop ratio'},...quick,more);
+  picker.sync=()=>{
+    for(const b of [...quick,...curtain.querySelectorAll('[data-ratio]')])b.setAttribute('aria-pressed',String(b.dataset.ratio===cropRatio.id));
+    const hidden=!QUICK_RATIOS[cropRatio.id]&&RATIO_BY_ID[cropRatio.id];
+    more.textContent=hidden?shortRatio(hidden):'More';more.setAttribute('aria-pressed',String(!!hidden));
+  };
+  picker.curtain=curtain;picker.sync();
+  if(floating){picker.append(curtain);document.addEventListener('pointerdown',e=>{if(!picker.contains(e.target))open(false)});
+    picker.addEventListener('keydown',e=>{if(e.key==='Escape'&&curtain.classList.contains('open')){e.stopPropagation();open(false)}})}
+  else open(!!store.get('ratioMore',false));
+  return picker;
 }
 const flipButton=()=>el('button',{type:'button',class:'ratio-flip',title:'Swap portrait / landscape (X while cropping)','aria-label':'Swap portrait and landscape',onclick:flipCropRatio,text:'⇄'});
 // Pick a ratio: fit the crop to it (the viewer's draft while cropping, the photo's crop otherwise).
 function setCropRatio(id,flip){
   cropRatio={id:RATIO_BY_ID[id]?id:'free',flip:!!flip};store.set('cropRatio',cropRatio.id);
-  document.querySelectorAll('.crop-ratio-select').forEach(s=>s.value=cropRatio.id);
+  document.querySelectorAll('.ratio-picker').forEach(p=>p.sync());
   const r=cropAspect();
   if(r&&current){
     if(cropping&&cropDraft){cropDraft=fitAspect(cropDraft,r);cropUI()}
@@ -693,8 +732,8 @@ function syncCropTarget(){
   n.textContent=`Instagram post: ${t[0]} × ${t[1]} px. Export ${t[0]} px wide in sRGB. This crop is ${w} × ${h} px`+(w<t[0]?', smaller than Instagram’s size, so it will be scaled up.':'.');
 }
 section({id:'cropping',tab:'photo',title:'Source Cropping',keys:['crop','rotation'],build(b){
-  const ratio=ratioSelect();ratio.id='cropRatio';
-  const ratioRow=el('div',{class:'row wide ratio-row'},el('span',{class:'row-label',text:'Ratio'}),ratio,flipButton());
+  const ratio=ratioPicker(false);ratio.id='cropRatio';
+  const ratioRow=el('div',{class:'row wide ratio-row'},el('span',{class:'row-label',text:'Ratio'}),ratio,flipButton(),ratio.curtain);
   const lock=el('input',{type:'checkbox',id:'cropLock',checked:true});
   const sides=['Left','Right','Top','Bottom'].map(side=>{const input=el('input',{type:'range',min:'0',max:'1000',step:'1',value:'0'}),box=el('input',{class:'vbox',type:'text'}),reset=el('button',{type:'button',class:'reset-btn',title:'Reset crop '+side},icon('reset'));
     return {side,k:side[0].toLowerCase(),input,box,reset,row:el('div',{class:'row'},el('span',{class:'row-label',text:'Crop '+side}),input,box,reset)}});
@@ -1111,7 +1150,7 @@ function syncCropCopy(){document.querySelectorAll('.crop-copy').forEach(b=>b.dis
 function aiNoteText(a){if(!a)return '';if(hasFraming(a.edit))return 'This photo is cropped: AI tools make a new photo from the crop, so they work on just that area. The original keeps its crop box.';
   return a.versionOf||a.cropOf||a.ai?'AI edits apply to this copy; Revert AI edits undoes them.':'AI edits make a new photo, so this original stays exactly as it is.'}
 const cropCopyBtn=()=>el('button',{type:'button',class:'crop-copy',title:'Bake the crop, straighten and lens corrections into the pixels of a new photo (for AI tools on just that area); the original keeps its crop box',onclick:newPhotoFromCrop,text:'Bake crop into new photo'});
-$('cropClear').before(ratioSelect(),flipButton());
+$('cropClear').before(ratioPicker(true),flipButton());
 // Apply crop with "Keep original" on (the default): the crop is saved as a new photo, a version that shares the RAW
 // and keeps its crop non-destructive (re-crop or Ctrl+Z any time), and the photo you started from stays exactly as
 // it was. On a version, or with the switch off, Apply changes the photo itself (Ctrl+Z undoes it).
