@@ -109,7 +109,8 @@ const saveBrushes=()=>{for(const k in brushes)store.set('maskBrush'+k,brushes[k]
 const healSet={mode:'heal',size:40,feather:50,opacity:100,...(store.get('healTool',null)||{})};
 // tool: brush | linear | radial | heal | null. pending: what the next component makes ({mode: new | add | subtract | intersect}).
 const S={tool:null,pending:null,maskId:null,part:-1,spot:-1,slot:store.get('maskSlot','A'),overlay:store.get('maskOverlay',false),
-  style:store.get('maskOverlayStyle',0),hide:false,hover:null,drag:null,cursor:null,space:false,alt:false,blocked:false};
+  style:store.get('maskOverlayStyle',0),hide:false,hover:null,drag:null,cursor:null,space:false,alt:false,blocked:false,
+  next:{adjust:store.get('maskNext',{}),amount:100}};  // the look of the next new mask: Mask Adjustments edit it while no mask is selected
 const masks=()=>current?.edit?.masks||[];
 const mask=()=>masks().find(m=>m.id===S.maskId)||null;
 const part=()=>{const m=mask();return m&&m.parts[S.part]||null};
@@ -156,7 +157,7 @@ function nextName(base){const names=new Set(masks().map(m=>m.name));let n=1;whil
 function touch(){G.maskVersion++;invalidate()}
 function commit(settle=true){touch();UI.afterEdit(settle);if(settle)renderList()}
 function addMask(name,adjust){
-  const m={id:newId(),name:name&&!masks().some(x=>x.name===name)?name:nextName(name||'Mask'),on:true,invert:false,amount:100,adjust:{...(adjust||{})},parts:[]};
+  const m={id:newId(),name:name&&!masks().some(x=>x.name===name)?name:nextName(name||'Mask'),on:true,invert:false,amount:adjust?100:S.next.amount,adjust:{...(adjust||S.next.adjust)},parts:[]};
   current.edit.masks=[...masks(),m];S.maskId=m.id;S.part=-1;return m;
 }
 function makePart(type,mode,s,extra){
@@ -839,7 +840,7 @@ function reconcile(){
 
 // Brush settings: A, B and Erase, each with size, feather, flow, density and Auto Mask (kept between sessions).
 const brushSec=UI.section({id:'maskBrush',tab:'masks',title:'Brush',keys:[],toggle:false,build(b,s){
-  const seg=el('div',{class:'mk-seg',role:'group','aria-label':'Brush'},...SLOTS.map(([k,label])=>btn(label,label+(k==='E'?' (hold Alt while painting)':''),()=>{S.slot=k;store.set('maskSlot',k);syncBrush();invalidate()},null,{'data-slot':k})));
+  const seg=el('div',{class:'mk-seg',role:'group','aria-label':'Brush'},...SLOTS.map(([k,label])=>btn(label,label+(k==='E'?' (hold Alt while painting)':''),()=>{S.slot=k;store.set('maskSlot',k);syncBrush();if(S.tool!=='brush')setTool('brush');invalidate()},null,{'data-slot':k})));
   const auto=el('input',{type:'checkbox'});auto.onchange=()=>{brush().auto=auto.checked;saveBrushes()};
   const rows=[
     row('Size (px)',{min:1,max:2000,log:true,def:BRUSH_DEFAULTS.A.size,get:()=>brush().size,set:v=>{brush().size=v;saveBrushes();invalidate()}}),
@@ -864,23 +865,24 @@ const ADJ=[['exposure','Exposure',-4,4,.01],['contrast','Contrast'],['highlights
 let syncAdjust=()=>{};
 UI.section({id:'maskAdjust',tab:'masks',title:'Mask Adjustments',keys:[],toggle:false,build(b,s){
   const effect=el('select',{'aria-label':'Effect preset'},...EFFECTS.map(([id,name])=>el('option',{value:id,text:name})));
-  effect.onchange=()=>{const m=mask(),fx=EFFECTS.find(x=>x[0]===effect.value);if(!m||!fx?.[2])return syncAll();m.adjust={...fx[2]};commit(true);syncAll()};
+  // The selected mask, else the look the next new mask starts with (painting, a gradient or an AI mask creates it).
+  const target=()=>mask()||S.next,saveNext=()=>{if(!mask())store.set('maskNext',S.next.adjust)},apply=settle=>{if(mask())commit(settle);else saveNext()};
+  effect.onchange=()=>{const fx=EFFECTS.find(x=>x[0]===effect.value);if(!fx?.[2])return syncAll();target().adjust={...fx[2]};apply(true);syncAll()};
   const swatch=el('span',{class:'mk-swatch'});
-  const amount=row('Amount %',{min:0,max:200,def:100,get:()=>mask()?.amount??100,set:(v,settle)=>{const m=mask();if(m){m.amount=v;commit(settle)}}});
-  const rows=ADJ.map(a=>a&&row(a[1],{min:a[2]??-100,max:a[3]??100,step:a[4]??1,hue:!!a[5],get:()=>mask()?.adjust?.[a[0]]??0,
-    set:(v,settle)=>{const m=mask();if(!m)return;const adj={...m.adjust};if(v)adj[a[0]]=v;else delete adj[a[0]];m.adjust=adj;commit(settle);syncEffect()}}));
+  const amount=row('Amount %',{min:0,max:200,def:100,get:()=>target().amount??100,set:(v,settle)=>{target().amount=v;apply(settle)}});
+  const rows=ADJ.map(a=>a&&row(a[1],{min:a[2]??-100,max:a[3]??100,step:a[4]??1,hue:!!a[5],get:()=>target().adjust?.[a[0]]??0,
+    set:(v,settle)=>{const t=target(),adj={...t.adjust};if(v)adj[a[0]]=v;else delete adj[a[0]];t.adjust=adj;apply(settle);syncEffect()}}));
   const head=el('p',{class:'note'});
   b.append(head,selectRow('Effect',effect),amount.el,divider(),...rows.map(r=>r?r.el:divider()),
-    el('div',{class:'btn-row'},btn('Reset sliders','Set this mask\'s sliders to 0',()=>{const m=mask();if(!m)return;m.adjust={};m.amount=100;commit(true);syncAll()})),
+    el('div',{class:'btn-row'},btn('Reset sliders','Set the sliders to 0',()=>{const t=target();t.adjust={};t.amount=100;apply(true);syncAll()})),
     note('These add to the photo\'s own sliders where the mask covers it, in the same scene-referred stages. Sharpness below 0 softens; Noise smooths fine luminance noise.'));
   rows.find(r=>r&&r.el.querySelector('.hue-track'))?.el.querySelector('.row-label').append(swatch);
-  function syncEffect(){const m=mask(),a=m?.adjust||{};const fx=EFFECTS.find(([,,v])=>v&&Object.keys({...v,...a}).every(k=>(v[k]||0)===(a[k]||0)));effect.value=fx?fx[0]:'custom'}
+  function syncEffect(){const a=target().adjust||{};const fx=EFFECTS.find(([,,v])=>v&&Object.keys({...v,...a}).every(k=>(v[k]||0)===(a[k]||0)));effect.value=fx?fx[0]:'custom'}
   function syncAll(){
-    const m=mask(),off=!m||S.blocked;
-    head.textContent=m?'Editing “'+m.name+'”'+(m.on?'':' (hidden)'):'Select or create a mask to edit its sliders.';
+    const m=mask(),off=S.blocked;
+    head.textContent=m?'Editing “'+m.name+'”'+(m.on?'':' (hidden)'):'No mask selected: these sliders set the look of the next mask. Pick Brush A and paint, drag a Linear or Radial gradient, or add an AI mask.';
     [amount,...rows.filter(Boolean)].forEach(r=>{r.sync();r.disable(off)});effect.disabled=off;
-    if(!m){rows.filter(Boolean).forEach(r=>{r.el.querySelector('input[type=range]').value=0;r.el.querySelector('.vbox').value=''})}
-    const a=m?.adjust||{};swatch.style.background=a.colorSat?`hsl(${a.colorHue||0} ${Math.round(40+a.colorSat*.6)}% 50%)`:'transparent';
+    const a=target().adjust||{};swatch.style.background=a.colorSat?`hsl(${a.colorHue||0} ${Math.round(40+a.colorSat*.6)}% 50%)`:'transparent';
     syncEffect();
   }
   syncAdjust=syncAll;s.sync=syncAll;s.controls=()=>syncAll();
