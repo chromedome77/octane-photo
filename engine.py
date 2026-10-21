@@ -869,6 +869,18 @@ FRAME_COLORS = {'white': (1.0, 1.0, 1.0), 'paper': (0xf2 / 255, 0xee / 255, 0xe4
 # Fine JPEG exports: quality per kind inside the 85-92 range, where higher quality costs size without visible gain.
 FINE_JPEG_QUALITY = {'color': 92, 'gray': 90}
 
+# Instagram export: an sRGB JPEG exactly 1080 px wide (Instagram ignores most colour management and resizes any other
+# width). A height within 2 px of one of its post sizes snaps to it: a 16:9 crop is 1080 x 607.5, Instagram's 608.
+INSTAGRAM_WIDTH = 1080
+INSTAGRAM_HEIGHTS = (1080, 1350, 608, 566)  # 1:1, 4:5, 16:9, and 1.91:1, the widest an Instagram Original may be
+
+
+def instagram_size(w, h):
+    """(width, height) of the Instagram export of a w x h picture."""
+    out = max(1, round(INSTAGRAM_WIDTH * h / w))
+    snap = min(INSTAGRAM_HEIGHTS, key=lambda t: abs(t - out))
+    return INSTAGRAM_WIDTH, snap if abs(snap - out) <= 2 else out
+
 
 def fine_grain(disp, sigma=0.8, seed=20261018):
     """Faint luminance grain (sigma in 8-bit levels, ~0.7 px) only where the picture is smooth (skies, backdrops, fog),
@@ -2175,8 +2187,14 @@ class Engine:
             disp = add_frame(disp, req['frame'])  # the photo's decorative frame (export option)
         if action == 'jpegCapped' and limit > 0 and max(disp.shape[:2]) > limit:
             disp = resize_to(disp, limit)  # the frame counts toward the long edge
+        if action == 'jpegInstagram':
+            # The base came out about 1080 px wide; rounding and the frame are fixed here, to exactly 1080 px.
+            size = instagram_size(disp.shape[1], disp.shape[0])
+            if size != (disp.shape[1], disp.shape[0]):
+                shrink = size[0] * size[1] < disp.shape[0] * disp.shape[1]
+                disp = np.clip(cv2.resize(disp, size, interpolation=cv2.INTER_AREA if shrink else cv2.INTER_CUBIC), 0, 1)
         gray8 = None
-        if action in ('jpegFine', 'jpegCapped'):
+        if action in ('jpegFine', 'jpegCapped', 'jpegInstagram'):
             if action == 'jpegFine' and req.get('fine') == 'gray':
                 # One grey channel: smaller, and no faint colour tints in neutral tones. A neutral render gives its own
                 # grey; anything else (a colour photo, or toning, which this drops) uses Rec.709 luminance.
@@ -2209,7 +2227,7 @@ class Engine:
                 self._write(out, '.jpg', disp8, [cv2.IMWRITE_JPEG_QUALITY, 94])
             elif action == 'jpegCapped':
                 result['jpegQuality'] = self._write_jpeg_capped(disp8, out)
-            elif action == 'jpegFine':
+            elif action in ('jpegFine', 'jpegInstagram'):
                 q = FINE_JPEG_QUALITY['gray' if gray8 is not None else 'color']
                 buf = io.BytesIO()
                 if gray8 is not None:
@@ -2220,7 +2238,7 @@ class Engine:
                 result.update(jpegQuality=q, grayscale=gray8 is not None)
             else:
                 self._write(out, '.png', disp8, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        if limit == 0 and action in ('render', 'compactHEIF') and not result.get('grayscale'):
+        if (limit == 0 and action in ('render', 'compactHEIF') or action == 'jpegInstagram') and not result.get('grayscale'):
             self._tag_space(out, space)
         result['colorSpace'] = space
         if action == 'preview' or limit == 1600:

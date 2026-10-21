@@ -716,7 +716,11 @@ function constrainCrop(c,mode,o,start){
   return {x,y,w:Math.max(w,.005),h:Math.max(h,.005)};
 }
 function cropNote(w,h){const t=cropTarget();return t?` · Instagram ${t[0]} × ${t[1]}${w<t[0]?' (crop is smaller)':''}`:''}
-window.OctaneCrop={constrain:constrainCrop,note:cropNote};
+// The Instagram size when the photo's crop is held to the picked Instagram ratio, or null (Export then opens on the
+// Instagram JPEG). The ratio is a UI setting shared by all photos, so the crop itself has to match it. No crop is the
+// whole photo: Original on a photo already inside 4:5 to 1.91:1 (or 1:1 on a square one) needs none.
+function instagramCrop(){const t=cropTarget(),c=current?.edit?.crop||{w:1,h:1};if(!t||!current)return null;const a=c.w*(current.width||1)/(c.h*(current.height||1));return Math.abs(a/cropAspect()-1)<.01?t:null}
+window.OctaneCrop={constrain:constrainCrop,note:cropNote,instagram:instagramCrop};
 // Crop ratio picker: Custom (free) and Instagram's three shapes are buttons up front; every other ratio waits behind
 // More, a curtain that opens inline in Source Cropping and as a panel over the viewer in the crop bar. With one of
 // those picked, More shows its name, so the current ratio is always in view.
@@ -766,7 +770,7 @@ function flipCropRatio(){
 function syncCropTarget(){
   const n=$('cropTarget');if(!n)return;const t=cropTarget();n.hidden=!t;if(!t||!current)return;
   const c=current.edit.crop||{x:0,y:0,w:1,h:1},w=Math.round(c.w*(current.width||1)),h=Math.round(c.h*(current.height||1));
-  n.textContent=`Instagram post: ${t[0]} × ${t[1]} px. Export ${t[0]} px wide in sRGB. This crop is ${w} × ${h} px`+(w<t[0]?', smaller than Instagram’s size, so it will be scaled up.':'.');
+  n.textContent=`Instagram post: ${t[0]} × ${t[1]} px. Export → Instagram JPEG writes it ${t[0]} px wide in sRGB. This crop is ${w} × ${h} px`+(w<t[0]?', smaller than Instagram’s size, so it will be scaled up.':'.');
 }
 section({id:'cropping',tab:'photo',title:'Source Cropping',keys:['crop','rotation'],build(b){
   const ratio=ratioPicker(false);ratio.id='cropRatio';

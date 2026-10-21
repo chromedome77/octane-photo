@@ -394,10 +394,10 @@ class Handler(BaseHTTPRequestHandler):
                 req=self.read_json();p=asset_path(req['id']);recipe=validate_recipe(req.get('edit',{}))
                 meta=json.loads((p/'meta.json').read_text())
                 format=req.get('format','png')
-                if format not in ('png','compactHEIF','jpeg','webJpeg','fineColor','fineGray','ultraHdr','hdrAvif','hdrJxl'):raise ValueError('Invalid export format')
+                if format not in ('png','compactHEIF','jpeg','webJpeg','fineColor','fineGray','instagram','ultraHdr','hdrAvif','hdrJxl'):raise ValueError('Invalid export format')
                 space=req.get('space','srgb')
                 if space not in ('srgb','p3'):raise ValueError('Invalid export colour space')
-                if format in ('jpeg','webJpeg','fineColor','fineGray'):space='srgb'  # the JPEG exports are plain sRGB
+                if format in ('jpeg','webJpeg','fineColor','fineGray','instagram'):space='srgb'  # the JPEG exports are plain sRGB
                 gray=req.get('gray') is True and format=='png'  # untoned B&W -> one-channel grayscale PNG (mono.py)
                 # HDR (hdr.py): Ultra HDR JPEG (SDR base in the chosen space + gain map), or the HDR rendition in BT.2020 PQ
                 # as AVIF / JPEG XL (developed in Display P3 on the way, so P3 colours survive). headroom: stops above SDR white.
@@ -409,10 +409,15 @@ class Handler(BaseHTTPRequestHandler):
                     if format!='ultraHdr':space='p3'
                 # Every single-photo format can carry the photo's own decorative frame (Frame section) or none.
                 frame=recipe.get('frame') if req.get('frame') is True and (recipe.get('frame') or {}).get('style') in ('white','paper','instant') else None
-                extension={'compactHEIF':'heic','jpeg':'jpg','webJpeg':'jpg','fineColor':'jpg','fineGray':'jpg','ultraHdr':'jpg','hdrAvif':'avif','hdrJxl':'jxl'}.get(format,'png')
+                extension={'compactHEIF':'heic','jpeg':'jpg','webJpeg':'jpg','fineColor':'jpg','fineGray':'jpg','instagram':'jpg','ultraHdr':'jpg','hdrAvif':'avif','hdrJxl':'jxl'}.get(format,'png')
                 # webJpeg: 3000 px on the long edge (frame included), the highest JPEG quality that fits in 4 MB.
                 # fineColor / fineGray: full-resolution JPEG at the perceptual sweet spot (colour q92 4:4:4, B&W one grey channel q90).
                 size,action={'webJpeg':(3000,'jpegCapped'),'fineColor':(0,'jpegFine'),'fineGray':(0,'jpegFine')}.get(format,(0,{'compactHEIF':'compactHEIF','jpeg':'jpeg'}.get(format,'hdr' if hdr else 'render')))
+                if format=='instagram':
+                    # Instagram: sRGB-tagged q92 JPEG exactly 1080 px wide (frame included). The base is developed at the
+                    # long edge that makes the cropped photo about 1080 px wide; the engine resizes to exactly 1080.
+                    c=recipe.get('crop') or {'w':1,'h':1};w=(meta.get('width') or 1)*c['w'];h=(meta.get('height') or 1)*c['h']
+                    size,action=math.ceil(engine.INSTAGRAM_WIDTH*max(w,h)/w),'jpegInstagram'
                 filename=req.get('filename','Turbo-photo.'+extension)
                 if not isinstance(filename,str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,150}\.'+extension,filename):
                     raise ValueError('Invalid export filename')

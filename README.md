@@ -481,17 +481,20 @@ The Export drawer has a **Colour space** choice for the engine-rendered formats 
 display-space steps use P3 primaries (`outputSpace` in `develop.wgsl`; same sRGB transfer curve), and the matching ICC
 profile is embedded by `display_color.py`. A P3 export fails rather than going out untagged if that module is missing.
 Converting a P3 export back to sRGB through its embedded profile matches the sRGB export (median 0, 95th percentile 2
-levels). The live preview stays sRGB; the JPEG and filmstrip exports are sRGB.
+levels). The live preview stays sRGB; the JPEG and filmstrip exports are sRGB. The **Instagram JPEG** is always sRGB
+with the sRGB profile embedded (the Colour space choice is locked for it): Instagram ignores most colour management,
+so a P3 file would look dull or shifted in the app.
 
 **Exports tuned to how photos are seen** (Export dialog, one photo, always developed once from the RAW master):
 - **JPEG · Fine (colour):** full resolution, quality 92 (inside the 85-92 range: above ~92-95 the file grows a lot with no visible gain), full 4:4:4 colour detail, sRGB.
 - **JPEG · Fine (B&W):** one grey channel at quality 90: about 14% smaller than the same picture in RGB and free of faint colour tints in neutral tones. An untoned black & white photo gives its own grey; a colour photo is converted from luminance; a toned photo would lose its toning, so the dialog warns and suggests Fine (colour).
 - **JPEG · 3000 px · up to 4 MB:** 3000 px on the long edge (frame included) at the highest quality up to 92 that fits in 4 MB, found by bisection.
+- **Instagram JPEG · 1080 px wide:** exactly 1080 px wide (a frame counts toward it), the height from the crop's aspect: 1080 × 1080 (1:1), 1080 × 1350 (4:5), 1080 × 608 (16:9), or for Original the photo's own shape between 1080 × 566 (1.91:1) and 1080 × 1350 (4:5). Quality 92, 4:4:4, tagged sRGB. The base is developed at the size that makes the crop about 1080 px wide and then resized to exactly 1080 (`jpegInstagram` in `engine.py`); a height within 2 px of an Instagram size snaps to it, so a 16:9 crop (607.5 px) gives Instagram's 608 and a 1.91:1 crop (565.4 px) its 566.
 - **Compact HEIF · up to 3 MB** (sRGB or Display P3).
 - **Ultra HDR JPEG · gain map**, **HDR AVIF · PQ, 10-bit** and **HDR JPEG XL · PQ, 16-bit**, with an **HDR headroom**
   of 2, 3 (default) or 4 stops: see *HDR export* below.
 
-Opening Export picks Fine (B&W) for an untoned black & white photo and Fine (colour) otherwise. All JPEGs are 8-bit, so smooth gradients (skies, studio backdrops, fog) could band; the engine adds faint grain (0.8 of an 8-bit level, ~0.7 px) only where the picture is smooth. Measured on a gradient: a plain 8-bit JPEG leaves a 0.3-level staircase (the output dither does not survive JPEG compression); with the grain it drops to 0.03, below visibility. The 16-bit PNG export was removed from the menu.
+Opening Export picks Fine (B&W) for an untoned black & white photo and Fine (colour) otherwise, or the Instagram JPEG when the photo's crop is held to one of the Instagram crop ratios (Photo → Source Cropping). All JPEGs are 8-bit, so smooth gradients (skies, studio backdrops, fog) could band; the engine adds faint grain (0.8 of an 8-bit level, ~0.7 px) only where the picture is smooth. Measured on a gradient: a plain 8-bit JPEG leaves a 0.3-level staircase (the output dither does not survive JPEG compression); with the grain it drops to 0.03, below visibility. The 16-bit PNG export was removed from the menu.
 
 **Frame or no frame:** every single-photo export comes with or without the photo's own frame (Effects → Frame: white, paper or instant, 1–12% of the width), via **Add the photo's frame** in the Export dialog. The switch follows the photo (on when it has a frame) until you change it, and is off when the photo has none.
 
