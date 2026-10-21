@@ -460,10 +460,10 @@ body.classList.add('pro');
 // ---------------------------------------------------------------- shell: top bar, media pool, viewer bars, page bar
 const header=document.querySelector('header.topbar');
 const tbBtn=(id,ic,label,title)=>el('button',{type:'button',class:'tb-btn',id,title:title||label,'aria-pressed':'false'},icon(ic),label?document.createTextNode(label):null);
-const poolBtn=tbBtn('poolToggle','pool','Media Pool'),fxBtn=tbBtn('fxToggle','effects','Effects','Looks library (L)'),albumBtn=tbBtn('albumToggle','album','Photo Album','Photo Album (G)');
+const poolBtn=tbBtn('poolToggle','pool','Media Pool','Media Pool (Tab hides the side panels)'),fxBtn=tbBtn('fxToggle','effects','Effects','Looks library (L)'),albumBtn=tbBtn('albumToggle','album','Photo Album','Photo Album (G)');
 const bwBtn=tbBtn('bwModeToggle','mono','B&W','Black & white mode (V)');
 const title=el('div',{class:'tb-title',text:'Octane'});
-const metaBtn=tbBtn('metaToggle','meta','Metadata'),inspBtn=tbBtn('inspToggle','inspector','Inspector');
+const metaBtn=tbBtn('metaToggle','meta','Metadata'),inspBtn=tbBtn('inspToggle','inspector','Inspector','Inspector (Tab hides the side panels)');
 // Save | Save as (top bar, Ctrl+S / Ctrl+Shift+S): the current photo is exported at once in the Export drawer's
 // single-photo format (Fine colour or Fine B&W unless another one is picked there), without opening the drawer. Save puts
 // it in Pictures\Octane_Exports, Save as asks with the Windows Save dialog; a slim notice under the top edge says where it
@@ -488,7 +488,7 @@ async function quickSave(as){
 }
 saveBtn.onclick=()=>quickSave(false);saveAsBtn.onclick=()=>quickSave(true);
 for(const [id,ic] of [['undoEdit','undo'],['redoEdit','redo'],['paletteOpen','search'],['criticalToggle','critical']]){const b=$(id);b.className='tb-btn';b.replaceChildren(icon(ic))}
-const importBtn=$('import');importBtn.className='tb-btn';importBtn.replaceChildren(icon('plus'),document.createTextNode('Import'));
+const importBtn=$('import');importBtn.className='tb-btn';importBtn.title='Import photos (Ctrl+Shift+I)';importBtn.replaceChildren(icon('plus'),document.createTextNode('Import'));
 const usbBtn=$('cameraImport');usbBtn.className='tb-btn';usbBtn.replaceChildren(icon('usb'),document.createTextNode('USB'));
 const aiBtn=$('aiBtn');if(aiBtn)aiBtn.classList.add('tb-btn');
 header.replaceChildren(
@@ -503,7 +503,7 @@ const poolBin=el('div',{class:'pool-bin',text:'Master'});
 const looksLib=el('div',{class:'looks-lib',hidden:true});
 const poolBody=el('div',{class:'pool-body'},poolBin,$('gallery'),looksLib);
 const poolFoot=el('div',{class:'pool-foot'},el('div',{class:'row-f'},$('rawCount'),$('selectionCount')),el('div',{class:'row-f'},$('selectAll'),$('selectNone'),$('togglePairedJpeg'),$('moveLeft'),$('moveRight'),$('remove')));
-pool.append(el('div',{class:'pool-head'},poolTitle,el('button',{type:'button',title:'Import photos',onclick:()=>$('import').click()},icon('plus'))),poolBody,poolFoot);
+pool.append(el('div',{class:'pool-head'},poolTitle,el('button',{type:'button',title:'Import photos (Ctrl+Shift+I)',onclick:()=>$('import').click()},icon('plus'))),poolBody,poolFoot);
 document.querySelector('main.layout').prepend(pool);
 
 // Viewer header: zoom left, file name centre, view tools right; tool bar and EXIF strip below the viewer.
@@ -514,8 +514,8 @@ $('compare').textContent='Compare';$('cropToggle').textContent='Crop';
 const lookSelect=el('select',{id:'lookSelect','aria-label':'Look'});
 const viewerTools=el('div',{class:'viewer-tools'},
   el('div',{class:'left'},
-    el('button',{type:'button',class:'vt-icon',title:'Crop and straighten',onclick:()=>$('cropToggle').click()},icon('crop')),
-    el('button',{type:'button',class:'vt-icon',id:'vtCompare',title:'Compare with original (\\)',onclick:()=>$('compare').click()},icon('compare')),
+    el('button',{type:'button',class:'vt-icon',title:'Crop and straighten (R)',onclick:()=>$('cropToggle').click()},icon('crop')),
+    el('button',{type:'button',class:'vt-icon',id:'vtCompare',title:'Compare with original (\\ or Y)',onclick:()=>$('compare').click()},icon('compare')),
     el('button',{type:'button',class:'vt-icon',title:'Full-screen viewer (F)',onclick:()=>setFullscreen(!body.classList.contains('fs'))},icon('full'))),
   el('div',{class:'mid'},el('button',{type:'button',class:'auto-balance',id:'autoBalance',title:'Auto white balance and exposure'},el('i'),document.createTextNode('Auto Balance')),lookSelect,
     el('button',{type:'button',class:'reset-btn',title:'Reset all adjustments',onclick:()=>$('reset').click()},icon('reset'))),
@@ -524,8 +524,8 @@ const metaLine=el('div',{class:'meta'});
 workspace.append(viewerTools,el('div',{class:'infobar'},metaLine,$('dimensions'),$('status')));
 
 const footer=document.querySelector('body>footer');
-const pageBtn=(mode,ic,label)=>el('button',{type:'button','data-page':mode,'aria-current':'false',title:label},icon(ic),document.createTextNode(label));
-const pages=el('div',{class:'pages'},pageBtn('import','plus','Media'),pageBtn('catalog','album','Photo Album'),pageBtn('edit','photo','Photo'),pageBtn('deliver','export','Deliver'));
+const pageBtn=(mode,ic,label,title)=>el('button',{type:'button','data-page':mode,'aria-current':'false',title:title||label},icon(ic),document.createTextNode(label));
+const pages=el('div',{class:'pages'},pageBtn('import','plus','Media','Import photos (Ctrl+Shift+I)'),pageBtn('catalog','album','Photo Album','Photo Album (G)'),pageBtn('edit','photo','Photo','Photo page (E or D)'),pageBtn('deliver','export','Deliver','Export (Ctrl+Shift+E)'));
 footer.replaceChildren(el('div',{class:'page-brand'},icon('brand'),el('b',{text:'Octane'}),el('small',{text:'Photo'})),pages,
   el('div',{class:'page-right'},el('button',{type:'button',class:'vt-icon accent-toggle',id:'accentToggle',onclick:()=>{setAccent(accentName()==='resolve'?'octane':'resolve');status('Accent: '+ACCENTS[accentName()])}},el('i')),el('button',{type:'button',class:'vt-icon',title:'AI tools setup',onclick:()=>$('aiBtn')?.click()},icon('gear')),el('button',{type:'button',class:'vt-icon',title:'Photo Album',onclick:()=>setMode('catalog')},icon('home'))));
   setAccent(accentName());
@@ -566,7 +566,7 @@ function sliderRow(key,label,opts={}){
   if(opts.hue)input.classList.add('hue-track');
   const box=el('input',{class:'vbox',type:'text',inputmode:'decimal','aria-label':label+' value'});
   const reset=el('button',{type:'button',class:'reset-btn',title:'Reset '+label},icon('reset'));
-  const row=el('div',{class:'row','data-key':key},el('span',{class:'row-label',text:label,title:label}),input,box,reset);
+  const row=el('div',{class:'row','data-key':key},el('span',{class:'row-label',text:label,title:label+' · double-click to reset'}),input,box,reset);
   const r={key,input:real,box,mirror,row};
   const apply=v=>{real.value=Math.min(+real.max,Math.max(+real.min,v));real.dispatchEvent(new Event('input'));real.dispatchEvent(new Event('change'));syncAll(key)};
   box.addEventListener('change',()=>{const v=parseFloat(box.value);if(isFinite(v))apply(v);else syncRow(r)});
@@ -1295,7 +1295,7 @@ const scopeHead=el('div',{class:'sec-head',title:'Click to collapse or expand'},
 scopes.append(scopeHead,
   el('canvas',{id:'scopeCanvas',width:'720',height:'360'}),
   el('div',{class:'scope-opts'},el('select',{id:'scopeSpace','aria-label':'Scope space'},el('option',{value:'display',text:'Display'}),el('option',{value:'scene',text:'Scene (log)'})),
-    el('label',{},el('input',{type:'checkbox',id:'gamutWarn'}),document.createTextNode('Gamut')),el('label',{},el('input',{type:'checkbox',id:'clipWarn'}),document.createTextNode('Clipping'))),
+    el('label',{},el('input',{type:'checkbox',id:'gamutWarn'}),document.createTextNode('Gamut')),el('label',{title:'Clipping warning on the photo (J)'},el('input',{type:'checkbox',id:'clipWarn'}),document.createTextNode('Clipping'))),
   el('div',{class:'readout',id:'readout',text:'Hover the photo for scene and display values.'}));
 let scopeMode=store.get('scope','histogram');scopeSel.value=scopeMode;
 scopeSel.onchange=()=>{scopeMode=scopeSel.value;store.set('scope',scopeMode);queueRender()};
@@ -1405,10 +1405,12 @@ $('compare').addEventListener('click',()=>setTimeout(()=>$('vtCompare').setAttri
 const palette=el('div',{id:'palette',hidden:true,role:'dialog','aria-label':'Search tools and actions'});
 const paletteInput=el('input',{type:'search',placeholder:'Search tools and actions…','aria-label':'Search tools and actions'}),paletteList=el('div',{class:'palette-list',role:'listbox'});
 palette.append(el('div',{class:'palette-box'},paletteInput,paletteList));document.body.append(palette);
-const ACTIONS=[['Import photos','',()=>$('import').click()],['Save photo','Ctrl+S',()=>saveBtn.click()],['Save photo as…','Ctrl+Shift+S',()=>saveAsBtn.click()],['Export…','',()=>$('export').click()],['Crop and straighten','',()=>$('cropToggle').click()],
- ['Compare with original','\\',()=>$('compare').click()],['Auto Balance','',()=>$('autoBalance').click()],['Auto exposure','',()=>$('autoExposure').click()],['Undo','Ctrl+Z',()=>step(-1)],['Redo','Ctrl+Shift+Z',()=>step(1)],
+const ACTIONS=[['Import photos','Ctrl+Shift+I',()=>$('import').click()],['Save photo','Ctrl+S',()=>saveBtn.click()],['Save photo as…','Ctrl+Shift+S',()=>saveAsBtn.click()],['Export…','Ctrl+Shift+E',()=>$('export').click()],['Crop and straighten','R',()=>$('cropToggle').click()],
+ ['Compare with original','\\ or Y',()=>$('compare').click()],['Auto Balance','',()=>$('autoBalance').click()],['Auto exposure','',()=>$('autoExposure').click()],['Undo','Ctrl+Z',()=>step(-1)],['Redo','Ctrl+Shift+Z',()=>step(1)],
  ['Scopes','S',()=>setScopes(scopes.classList.contains('collapsed'))],['Colour-critical mode','C',()=>setCritical(!body.classList.contains('critical'))],['Full-screen viewer','F',()=>setFullscreen(!body.classList.contains('fs'))],
- ['Photo Album','G',()=>setMode('catalog')],['Photo page','E',()=>setMode('edit')],['Looks library','L',()=>setMode('looks')],['Media Pool','',()=>poolBtn.click()],['Inspector','',()=>inspBtn.click()],
+ ['Photo Album','G',()=>setMode('catalog')],['Photo page','E or D',()=>setMode('edit')],['Looks library','L',()=>setMode('looks')],['Media Pool','',()=>poolBtn.click()],['Inspector','',()=>inspBtn.click()],['Hide or show the side panels','Tab',()=>togglePanels()],
+ ['Previous photo','←',()=>stepPhoto(-1)],['Next photo','→',()=>stepPhoto(1)],['Copy edit style','Ctrl+Shift+C',copyStyle],['Paste edit style','Ctrl+Shift+V',pasteStyle],
+ ['Make a version (virtual copy)',"Ctrl+'",makeVersion],['Clipping warning','J',toggleClipping],
  ['Black & white mode','V',()=>setBwMode(!bwMode)],['Zone System map','Z',()=>{if(!bwMode)setBwMode(true);setZoneMap(!zoneMapOn)}],
  ['Reset all adjustments','',()=>$('reset').click()],['AI tools setup','',()=>$('aiBtn')?.click()],['Select all photos','Ctrl+A',()=>$('selectAll').click()]];
 let paletteIndex=0;
@@ -1565,21 +1567,77 @@ function upgradeCloseButtons(){
 upgradeCloseButtons();document.addEventListener('DOMContentLoaded',upgradeCloseButtons);
 
 // ---------------------------------------------------------------- keyboard
+// Lightroom Classic's keys wherever Octane has the feature (README, Keys). Octane's own L (Looks), C (colour-critical),
+// Z (zone map) and S (scopes) stay as they are, though Lightroom uses them for lights out, compare, zoom and soft proofing.
+// Left / Right: the previous / next photo in the Media Pool, as a click on it would (Shift extends the selection).
+let navAt=0;
+function stepPhoto(dir,shift=false){
+  const list=visibleAssets();if(!list.length||exportBusy)return;
+  const i=list.indexOf(current),a=list[i<0?(dir>0?0:list.length-1):Math.min(list.length-1,Math.max(0,i+dir))];
+  if(!a||a===current)return;
+  selectGalleryPhoto(a,{shiftKey:shift});
+  $('gallery').querySelector(`.thumb-card[data-id="${a.id}"]`)?.scrollIntoView({block:'nearest'});
+}
+// Tab: hide both side panels (Media Pool and Inspector), and bring back the ones it hid. That is when nothing has the
+// focus or a click put it where it is; focus that came by keyboard (Shift+Tab first) moves on with Tab as usual, so
+// every control can still be reached without a mouse. (Not :focus-visible: any key after a click makes a button match.)
+let tabHid=null,lastInput='',focusByPointer=false;
+document.addEventListener('pointerdown',()=>{lastInput='pointer'},true);
+document.addEventListener('keydown',()=>{lastInput='key'},true);
+document.addEventListener('focusin',()=>{focusByPointer=lastInput==='pointer'});
+const tabHidesPanels=()=>!document.activeElement||document.activeElement===body||focusByPointer;
+function togglePanels(){
+  const pool=store.get('pool',true),insp=store.get('insp',true);
+  if(pool||insp){tabHid={pool,insp};store.set('pool',false);store.set('insp',false)}
+  else{store.set('pool',tabHid?.pool??true);store.set('insp',tabHid?.insp??true);tabHid=null}
+  setPanels();
+}
+function toggleClipping(){const c=$('clipWarn');c.checked=!c.checked;c.dispatchEvent(new Event('change'));status('Clipping warning '+(c.checked?'on':'off'))}
+// Ctrl+Shift+C / Ctrl+Shift+V: the context menu's Copy / Paste edit style. In the Photo Album, paste goes to all the
+// selected photos; on the Photo page to the photo in the viewer.
+function copyStyle(){if(current&&!styleBusy&&!exportBusy)copyEditStyle(current)}
+function pasteStyle(){
+  if(!styleClipboard){status('Copy an edit style first (Ctrl+Shift+C)');return}
+  pasteEditStyle(body.dataset.mode==='catalog'&&gallerySelection.size>1?assets.filter(a=>gallerySelection.has(a.id)):current?[current]:[]);
+}
+// Ctrl+': a version of the photo (Lightroom's virtual copy): a new photo on the same original with this photo's edit,
+// named "<name> (copy)" and placed right after it. The photo itself is unchanged.
+let versionBusy=false;
+async function makeVersion(){
+  const a=current;if(!a||!connected||versionBusy||exportBusy||cropping)return;
+  versionBusy=true;status('Making a version…');
+  try{await flushSaves();const meta=await(await jsonPost('/api/assets/'+a.id+'/version',{edit:clone(a.edit),label:'copy'})).json();
+    UI.addPhoto(meta,a.id);status('Version “'+meta.name+'” made · the original is unchanged')}
+  catch(e){status(e.message);nativeAlert(e.message,{level:'error',title:'Make a version'})}
+  finally{versionBusy=false}
+}
+// Double-click a slider's label to reset it, as its reset button does (Inspector and Masks rows).
+document.addEventListener('dblclick',e=>{
+  const label=e.target instanceof Element&&e.target.closest('.row>.row-label'),reset=label&&label.parentElement.querySelector(':scope>.reset-btn');
+  if(reset&&!reset.disabled){getSelection()?.removeAllRanges();reset.click()}
+});
 document.addEventListener('keydown',e=>{
   if(e.isComposing||document.querySelector('.drawer.open'))return;
   const ctrl=e.ctrlKey||e.metaKey,k=e.key.toLowerCase();
   if(ctrl&&k==='k'){e.preventDefault();palette.hidden?openPalette():closePalette();return}
   if(ctrl&&k==='f'&&!e.shiftKey&&!e.altKey&&palette.hidden&&!cropping){e.preventDefault();focusSearch();return}
-  if(cropping&&palette.hidden&&k==='x'&&!ctrl&&!e.altKey&&!e.repeat&&!(e.target instanceof Element&&e.target.closest('input:not([type=range]):not([type=checkbox]),textarea,select'))){e.preventDefault();flipCropRatio();return}
+  if(cropping&&palette.hidden&&(k==='x'||k==='r')&&!ctrl&&!e.altKey&&!e.repeat&&!(e.target instanceof Element&&e.target.closest('input:not([type=range]):not([type=checkbox]),textarea,select'))){  // X swaps the ratio; R again applies, as Enter does
+    e.preventDefault();if(k==='x')flipCropRatio();else if(cropDraft&&!cropDrag&&!$('cropActions').hidden)$('cropApply').click();return}
   if(!palette.hidden||cropping)return;
   const typing=e.target instanceof Element&&e.target.closest('input:not([type=range]):not([type=checkbox]),textarea,select,[contenteditable=true]');
   if(ctrl&&!e.altKey&&(k==='z'||k==='y')){if(typing)return;e.preventDefault();step(k==='y'||e.shiftKey?1:-1);return}
   if(ctrl&&!e.altKey&&k==='s'){e.preventDefault();if(!e.repeat)(e.shiftKey?saveAsBtn:saveBtn).click();return}  // Save / Save as
+  if(ctrl&&e.shiftKey&&!e.altKey&&!typing&&['c','v','e','i'].includes(k)){e.preventDefault();if(!e.repeat)({c:copyStyle,v:pasteStyle,e:()=>$('export').click(),i:()=>$('import').click()})[k]();return}
+  if(ctrl&&!e.shiftKey&&!e.altKey&&!typing&&(e.key==="'"||e.code==='Quote')){e.preventDefault();if(!e.repeat)makeVersion();return}
   if(typing||ctrl||e.altKey)return;
   if(e.key==='Escape'&&body.classList.contains('fs')){e.preventDefault();setFullscreen(false);return}
   if(e.key==='Tab'&&body.classList.contains('fs')){e.preventDefault();body.classList.toggle('fs-panel');return}
+  if(e.key==='Tab'&&!e.shiftKey&&tabHidesPanels()){e.preventDefault();if(!e.repeat)togglePanels();return}
+  if((e.key==='ArrowLeft'||e.key==='ArrowRight')&&!e.defaultPrevented&&contextMenu.hidden&&!(e.target instanceof Element&&e.target.closest('input,[role=slider],[role=menu],[role=tablist],[role=radiogroup]'))){
+    e.preventDefault();const now=performance.now();if(e.repeat&&now-navAt<150)return;navAt=now;stepPhoto(e.key==='ArrowRight'?1:-1,e.shiftKey);return}
   if(e.repeat)return;
-  const run={v:()=>setBwMode(!bwMode),z:()=>{if(bwMode)setZoneMap(!zoneMapOn)},e:()=>setMode('edit'),l:()=>setMode('looks'),g:()=>setMode('catalog'),s:()=>setScopes(scopes.classList.contains('collapsed')),c:()=>setCritical(!body.classList.contains('critical')),f:()=>setFullscreen(!body.classList.contains('fs')),'\\':()=>$('compare').click()}[e.key==='\\'?'\\':k];
+  const run={v:()=>setBwMode(!bwMode),z:()=>{if(bwMode)setZoneMap(!zoneMapOn)},e:()=>setMode('edit'),d:()=>setMode('edit'),l:()=>setMode('looks'),g:()=>setMode('catalog'),s:()=>setScopes(scopes.classList.contains('collapsed')),c:()=>setCritical(!body.classList.contains('critical')),f:()=>setFullscreen(!body.classList.contains('fs')),'\\':()=>$('compare').click(),y:()=>$('compare').click(),
+    r:()=>{if(body.dataset.mode!=='edit')setMode('edit');$('cropToggle').click()},j:toggleClipping}[e.key==='\\'?'\\':k];
   if(run){e.preventDefault();run()}
 });
 

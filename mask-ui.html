@@ -666,7 +666,7 @@ function row(label,{min,max,step=1,def=0,get,set,fmt,hue=false,log=false}){
   const reset=el('button',{type:'button',class:'reset-btn',title:'Reset '+label},icon('reset'));
   const toSlider=v=>log?Math.round(Math.log(v/min)/Math.log(max/min)*1000):v,fromSlider=v=>log?min*Math.pow(max/min,v/1000):v;
   const snap=v=>{v=lim(v,min,max);return log?Math.round(v):Math.round(v/step)*step};
-  const r={el:el('div',{class:'row'},el('span',{class:'row-label',text:label,title:label}),input,box,reset),
+  const r={el:el('div',{class:'row'},el('span',{class:'row-label',text:label,title:label+' · double-click to reset'}),input,box,reset),
     sync(){const v=get();if(v==null)return;input.value=toSlider(v);if(document.activeElement!==box)box.value=show(v)},
     disable(d){input.disabled=box.disabled=reset.disabled=d}};
   const apply=(v,settle)=>{set(+snap(v).toFixed(dec),settle);r.sync()};

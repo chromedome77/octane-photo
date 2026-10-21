@@ -250,14 +250,29 @@ Modelled on the DaVinci Resolve Photo page:
   "hue sat", "vignette"), across all four tabs, opening the matches; Esc or a tab click brings the tab back. Every section collapses
   (chevron, click the header bar), has a red **enable switch** (switching off stashes its values in the recipe and
   restores them when switched back on) and a **reset**. Rows are Resolve-style: right-aligned label, slider, value
-  box (type a value, or drag on it to scrub; Shift for fine) and a per-row reset.
+  box (type a value, or drag on it to scrub; Shift for fine) and a per-row reset (or double-click the label).
 - **Scopes:** a Lightroom-style histogram (red, green and blue overlaid additively, smoothed, with shadow and
   highlight clipping triangles), waveform, RGB parade and an Oklab vectorscope with a
   skin-tone line, in display or scene (log, −8…+4 EV) space; gamut and clipping overlays; a readout of scene-linear,
   EV, display and OkLCh values under the cursor. All computed on the GPU.
-- **Page bar:** Media (import), Photo Album, Photo, Deliver (export).
-- **Keys:** Ctrl+K search, Ctrl+F section search, Ctrl+Z / Ctrl+Shift+Z undo/redo, E Photo page, G Photo Album, L Looks, S scopes,
-  C colour-critical, F full-screen viewer (Tab floats the Inspector over the photo), `\` compare.
+- **Page bar:** Media (import, Ctrl+Shift+I), Photo Album (G), Photo (E or D), Deliver (export, Ctrl+Shift+E).
+- **Keys** (Lightroom Classic's, wherever Octane has the feature; the tooltips and the Ctrl+K list show them too):
+  - *Pages and panels:* E or D Photo page, G Photo Album, L Looks, F full-screen viewer (Esc leaves), Tab hides both
+    side panels and brings them back (in full screen it floats the Inspector over the photo; while a control has
+    keyboard focus, Tab moves the focus as usual), S scopes, C colour-critical.
+  - *Photos:* ← / → previous / next photo in the Media Pool, on the Photo page and in the Photo Album (Shift extends
+    the selection; not while a slider, text box or drawer has the keys), Ctrl+A or Shift+A select all, Esc clears the
+    selection, Ctrl+Shift+I import, Ctrl+Shift+E Export drawer, Ctrl+S / Ctrl+Shift+S Save / Save as, Ctrl+' make a
+    version (Lightroom's virtual copy: a new photo named "… (copy)" on the same original, with this photo's edit).
+  - *Editing:* Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z undo / redo; Ctrl+Shift+C / Ctrl+Shift+V copy / paste the edit style
+    (crop, rotation and lens corrections stay; in the Photo Album, paste goes to all the selected photos); `\` or Y
+    compare with the original; R crop (R again or Enter applies, Esc cancels, X swaps the ratio); V black & white;
+    Z zone map (B&W only); J clipping warning; double-click a slider's label to reset it. Masks and healing keys
+    (K, M, Shift+M, Q, O, H, `[` `]`, …) are under *Masks and healing*.
+  - *Octane's own:* Ctrl+K search tools and actions, Ctrl+F section search.
+  - *Not Lightroom's:* L, C, Z and S keep Octane's meanings (Lightroom: lights out, compare view, zoom, soft proofing),
+    and so do E (Lightroom's Loupe view), Ctrl+S (Save Metadata to File) and Ctrl+K / Ctrl+F (keywords, Library
+    filter). Octane has no ratings, flags or white-balance eyedropper, so 0–5, P / X / U and W do nothing.
 - **Materials:** Mica on the title bar; frosted surfaces only on floating things (search, menus, full-screen
   Inspector). **Colour-critical mode** turns all translucency off and puts the photo on a neutral mid-grey surround.
 - **Look:** compact 22–24 px controls with 3 px corners and small round handles; Segoe UI Variable for the interface,
@@ -431,7 +446,8 @@ named "*name* (crop)", "(crop 2)"... placed right after the photo you cropped, w
 version shares the RAW (a hard link, so no extra disk space; previews are its own) and carries all your edits, with
 the crop and straighten as ordinary non-destructive settings: re-crop it, widen it back out or Ctrl+Z at any time.
 Deleting either photo leaves the other intact. Cropping a version changes that version (Ctrl+Z undoes it); untick
-Keep original to crop a photo in place.
+Keep original to crop a photo in place. **Ctrl+'** makes the same kind of version without cropping (Lightroom's
+virtual copy), named "*name* (copy)", "(copy 2)"...
 
 **Bake crop into new photo** (Inspector → Photo → Source Cropping) is different: it bakes the crop, straighten,
 perspective and lens corrections into the pixels of a new photo at full resolution, for AI tools that should work on

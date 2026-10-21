@@ -388,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
                 p=asset_path(m[1]);req=self.read_json()
                 if not isinstance(req.get('edit'),dict):raise ValueError('Missing edit')
                 meta=json.loads((p/'meta.json').read_text())
-                _,new=make_version(p,meta,req['edit'])
+                _,new=make_version(p,meta,req['edit'],'copy' if req.get('label')=='copy' else 'crop')  # Ctrl+' / Apply crop
                 return self.send(new)
             if parsed.path=='/api/export/prepare':
                 req=self.read_json();p=asset_path(req['id']);recipe=validate_recipe(req.get('edit',{}))
