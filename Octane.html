@@ -408,20 +408,25 @@ provia:{contrast:5,vibrance:5},vivid:{contrast:18,vibrance:35,saturation:10,high
 document.querySelectorAll('[data-preset]').forEach(b=>b.onclick=()=>{if(!current)return;const old=current.edit;current.edit={...defaults(),temperature:old.temperature,...clone(presets[b.dataset.preset]),exposure:old.exposure,...Object.fromEntries(LOOK_KEEP.map(k=>[k,clone(old[k])])),frame:clone(frameSettings())};values();setLook(b.textContent.trim().replace(/^\d+\s+/, '').toUpperCase());document.querySelectorAll('[data-preset]').forEach(x=>x.classList.toggle('active',x===b));save(current);queueRender()});
 $('reset').onclick=()=>{if(!current)return;current.edit=developDefaults();comparing=false;$('compare').classList.remove('active');$('compare').setAttribute('aria-pressed','false');values();controls();setLook('ORIGINAL');document.querySelectorAll('[data-preset]').forEach(b=>b.classList.remove('active'));save(current);queueRender()};
 $('compare').onclick=()=>{comparing=!comparing;$('compare').classList.toggle('active',comparing);$('compare').setAttribute('aria-pressed',String(comparing));controls();queueRender()};
+// After an import (drop, Import photos…, USB / card) the viewer opens the first new photo as soon as it is in, even
+// when another photo is open (a RAW rather than its paired JPEG), and the Media Pool scrolls to it. A batch of
+// duplicates shows the copy already in the library instead.
+function showImported(a){a=rawCounterpart(a)||a;gallerySelection=new Set([a.id]);selectionAnchor=a.id;
+ void choose(a).then(()=>$('gallery').querySelector(`.thumb-card[data-id="${a.id}"]`)?.scrollIntoView({block:'nearest'})).catch(e=>status(e.message))}
 async function importFiles(files){
  if(!connected){status('Restart Octane to enable local photo processing.');return}
  if(importBusy||exportBusy||cropping){status('Finish the current operation before importing.');return}
  const input=Array.from(files),raws=input.filter(f=>rawPattern.test(f.name)).sort((a,b)=>Number(/\.(?:jpe?g|jpe)$/i.test(a.name))-Number(/\.(?:jpe?g|jpe)$/i.test(b.name))),skipped=input.length-raws.length;
  if(!raws.length){status('Choose RAW, JPEG, PNG, TIFF, GIF or PDF files. Other formats are skipped.');return}
  importBusy=true;controls();beginImportProgress(raws.length);
- let added=0,duplicates=0,failed=[],last=null,lastRaw=null;
+ let added=0,duplicates=0,failed=[],last=null,lastRaw=null,shown=null,firstDuplicate=null;
  for(let i=0;i<raws.length;i++){
   const f=raws[i];updateImportProgress(i+1,raws.length,f.name,i);status(`Importing photo ${i+1}/${raws.length} • ${f.name}`);
-  try{const r=f.pick?await api('/api/import?pick='+f.pick,{method:'POST'}):await api('/api/import?name='+encodeURIComponent(f.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});const a=await r.json();let existing=assets.find(x=>x.id===a.id);if(existing){duplicates++;last=existing}else{a.edit={...defaults(),...a.edit};a.selected=true;assets.push(a);added++;last=a}if(isRaw(existing||a))lastRaw=existing||a;if(!current&&!cropping)void choose(existing||a).catch(e=>status(e.message));else gallery()}
+  try{const r=f.pick?await api('/api/import?pick='+f.pick,{method:'POST'}):await api('/api/import?name='+encodeURIComponent(f.name),{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:f});const a=await r.json();let existing=assets.find(x=>x.id===a.id);if(existing){duplicates++;last=existing;firstDuplicate??=existing}else{a.edit={...defaults(),...a.edit};a.selected=true;assets.push(a);added++;last=a}if(isRaw(existing||a))lastRaw=existing||a;if(!existing&&!shown&&!cropping){shown=a;showImported(a)}else gallery()}
   catch(e){failed.push(f.name+': '+e.message)}
   finally{updateImportProgress(i+1,raws.length,f.name,i+1)}
  }
- importBusy=false;preferRawSelection();controls();gallery();if(!current&&!cropping&&last)await choose(lastRaw||rawCounterpart(last)||last);
+ importBusy=false;preferRawSelection();controls();gallery();if(!shown&&firstDuplicate&&!cropping)showImported(firstDuplicate);else if(!current&&!cropping&&last)await choose(lastRaw||rawCounterpart(last)||last);
  const report=`${added} photos imported${duplicates?' • '+duplicates+' duplicates skipped':''}${skipped?' • '+skipped+' unsupported files skipped':''}${failed.length?' • '+failed.length+' failed: '+failed.join('; '):''}`;
  status(report);finishImportProgress(raws.length,report,failed.length>0);if(failed.length)console.warn(report);
 }
@@ -460,16 +465,16 @@ $('doCameraImport').onclick=async()=>{
  cameraBusy=importBusy=true;$('cameraDialog').close();controls();cameraSelectionUI();beginImportProgress(files.length,true);
  $('closeCamera').disabled=$('refreshCamera').disabled=$('chooseCameraDestination').disabled=true;
  $('cameraSource').disabled=$('cameraPreferred').disabled=$('cameraRaw').disabled=$('cameraAll').disabled=true;
- let added=0,duplicates=0,failed=[],last=null,lastRaw=null;
+ let added=0,duplicates=0,failed=[],last=null,lastRaw=null,shown=null,firstDuplicate=null;
  for(let i=0;i<files.length;i++){
   const file=files[i];updateImportProgress(i+1,files.length,file.name,i);$('cameraStatus').textContent=`Importing ${i+1}/${files.length} · ${file.name}`;
-  try{const result=await(await jsonPost('/api/camera/import',{fileId:file.id,destinationId:cameraDestination.id})).json();const existing=assets.find(a=>a.id===result.id);if(existing){duplicates++;last=existing}else{result.edit={...defaults(),...result.edit};result.selected=true;assets.push(result);added++;last=result}if((existing||result).format!=='JPEG')lastRaw=existing||result;if(!current&&!cropping)void choose(existing||result).catch(e=>status(e.message));else gallery()}
+  try{const result=await(await jsonPost('/api/camera/import',{fileId:file.id,destinationId:cameraDestination.id})).json();const existing=assets.find(a=>a.id===result.id);if(existing){duplicates++;last=existing;firstDuplicate??=existing}else{result.edit={...defaults(),...result.edit};result.selected=true;assets.push(result);added++;last=result}if((existing||result).format!=='JPEG')lastRaw=existing||result;if(!existing&&!shown&&!cropping){shown=result;showImported(result)}else gallery()}
   catch(e){failed.push(file.name+': '+e.message)}
   finally{updateImportProgress(i+1,files.length,file.name,i+1)}
  }
  cameraBusy=importBusy=false;$('closeCamera').disabled=$('refreshCamera').disabled=$('chooseCameraDestination').disabled=false;
  $('cameraSource').disabled=$('cameraPreferred').disabled=$('cameraRaw').disabled=$('cameraAll').disabled=false;
- preferRawSelection();controls();cameraSelectionUI();gallery();if(!current&&!cropping&&last)await choose(lastRaw||rawCounterpart(last)||last);
+ preferRawSelection();controls();cameraSelectionUI();gallery();if(!shown&&firstDuplicate&&!cropping)showImported(firstDuplicate);else if(!current&&!cropping&&last)await choose(lastRaw||rawCounterpart(last)||last);
  const report=`${added} imported${duplicates?' · '+duplicates+' duplicates skipped':''}${failed.length?' · '+failed.length+' failed: '+failed.slice(0,3).join('; '):''}`;
  $('cameraStatus').textContent=report;status(report);finishImportProgress(files.length,report,failed.length>0);
 };

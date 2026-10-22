@@ -25,6 +25,10 @@ copy is saved as `name (2)`. **Save As…** opens the Windows Save dialog for an
 drawer's single-photo format (Fine colour or Fine B&W unless another one is picked there), and a slim notice says
 where it went; **Deliver** opens the drawer for filmstrips, collages and the other formats.
 
+**Importing** (drag-and-drop, Import photos…, USB / card): the viewer opens the first new photo as soon as it
+is in, even when another photo is open (a RAW rather than its paired JPEG), and the Media Pool scrolls to it. A
+photo already in the library is skipped, and then the viewer shows that copy.
+
 **What it opens:** camera RAWs and JPEG, plus PNG, TIFF, GIF and PDF. These are display-referred like a JPEG
 (standard view, no RAW baseline exposure) and open at full resolution, so 100% zoom shows their own pixels: 16-bit
 PNG and TIFF keep 16 bits, a 32-bit float TIFF is read as linear light, and transparent areas show on white. An
