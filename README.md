@@ -1,5 +1,9 @@
 # Octane for Windows
 
+**OLD AND DEPRECIATED**
+
+I plan to resume updates. No date is set yet.
+
 A pro RAW editor for tone and colour control, Sony-first, built for one machine (Core Ultra 7 265KF, RTX 5080,
 64 GB, Windows 11). Nothing leaves the PC; the photo service listens on `127.0.0.1` only. The single, off-by-default
 exception is the opt-in *Cloud AI* source in Output Check, which sends a 1024 px preview through your Codex login. The product direction
