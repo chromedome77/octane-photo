@@ -1,13 +1,24 @@
-# Octane for Windows
+<img align="right" src="assets/octane-icon.png" width="84" alt="Octane Photo">
 
-**OLD AND DEPRECIATED**
+# Octane Photo for Windows
 
-I plan to resume updates. No date is set yet.
+A GPU-accelerated RAW editor for Windows 11, built around Sony files and the NVIDIA RTX 5080. Adjust tone and colour, try a film look and export several versions from one original.
 
-A pro RAW editor for tone and colour control, Sony-first, built for one machine (Core Ultra 7 265KF, RTX 5080,
-64 GB, Windows 11). Nothing leaves the PC; the photo service listens on `127.0.0.1` only. The single, off-by-default
-exception is the opt-in *Cloud AI* source in Output Check, which sends a 1024 px preview through your Codex login. The product direction
-is in [update_plans/goal.md](update_plans/goal.md).
+[Download source ZIP](https://github.com/chromedome77/octane-photo/archive/refs/heads/main.zip) · [Run](#run) · [Target system](#target-system) · [Interface](#interface) · [Test notes](#verified-2026-10-16)
+
+> Development is paused. I plan to resume work, with no date set.
+
+![Octane imports a working copy, keeps edits separate and exports a new file. Your original stays untouched.](assets/workflow.svg)
+
+## Try one photo
+
+1. Drag a RAW file or JPEG into the **Media Pool**. Octane opens a working copy.
+2. Adjust exposure, then open **Effects** and try [film emulation](#film-emulation-effects-tab). [Crop](#cropping-keeps-the-original) the frame without losing the edges of the original.
+3. Review the image in [Output Check](#output-check-and-ai-suggestions). Pick an [export colour space](#export-colour-space) and choose **Save** in the Export drawer. For an HDR display, see [HDR export](#hdr-export).
+
+Processing runs locally by default. If you enable **Cloud AI** in Output Check, a 1024 px preview goes through your Codex login. [iCloud upload](#upload-to-icloud) is a separate tool.
+
+The [project plan](update_plans/goal.md) describes where the editor is headed.
 
 ## Run
 
@@ -288,7 +299,7 @@ Modelled on the DaVinci Resolve Photo page:
 
 ## Target system
 
-Built for the machine above with no fallbacks: the RTX 5080 is the only render target (WebView2 is started with
+The target is a Core Ultra 7 265KF with 64 GB of RAM. The RTX 5080 is the only render target (WebView2 is started with
 `--force_high_performance_gpu`; the export renderer picks the discrete NVIDIA adapter), Windows 11 x64 only.
 Numba and its CPU kernels are gone.
 

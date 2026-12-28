@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="294" viewBox="0 0 1100 294" role="img" aria-labelledby="title desc">
+  <title id="title">From camera to export in Octane Photo</title>
+  <desc id="desc">The Media Pool holds a copy. Develop and Effects adjust the copy. Export saves a separate file while the original stays untouched.</desc>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#756398"/><stop offset=".65" stop-color="#f58a68"/><stop offset="1" stop-color="#ffcf78"/>
+    </linearGradient>
+    <linearGradient id="tone">
+      <stop stop-color="#888ddd"/><stop offset=".54" stop-color="#da8b9a"/><stop offset="1" stop-color="#ffc26d"/>
+    </linearGradient>
+  </defs>
+  <rect width="1100" height="294" rx="18" fill="#12141b"/>
+  <g stroke="#333743" fill="none"><path d="M279 37V257M552 37V257M825 37V257"/></g>
+  <g fill="none" stroke="#ffc26d" stroke-linecap="round" stroke-linejoin="round" stroke-width="3">
+    <path d="M263 145h26l-9-9m9 9-9 9M536 145h26l-9-9m9 9-9 9M809 145h26l-9-9m9 9-9 9"/>
+  </g>
+  <g font-family="DejaVu Sans, sans-serif" text-anchor="middle" fill="#faf5ed" font-size="23" font-weight="bold">
+    <text x="141" y="207">Original</text><text x="414" y="207">Media Pool</text><text x="687" y="207">Develop</text><text x="960" y="207">Export</text>
+    <g fill="#b8bdca" font-size="18" font-weight="normal">
+      <text x="141" y="241">Keep the camera file</text><text x="414" y="241">Import a copy</text><text x="687" y="241">Adjust light and colour</text><text x="960" y="241">Save a new file</text>
+    </g>
+  </g>
+  <g stroke="#b4b8c6" stroke-width="3" stroke-linejoin="round">
+    <path fill="#222532" d="M91 153V43h75l25 25v85z"/><path fill="#393e4c" d="M166 43v25h25z"/>
+    <rect x="346" y="44" width="119" height="83" rx="6" fill="#252835"/>
+    <rect x="354" y="56" width="119" height="83" rx="6" fill="#363845"/>
+    <rect x="362" y="68" width="119" height="83" rx="6" fill="#252835"/>
+  </g>
+  <text x="141" y="120" font-family="DejaVu Sans Mono, monospace" font-size="30" font-weight="bold" fill="#ffd085" text-anchor="middle">RAW</text>
+  <circle cx="447" cy="93" r="11" fill="#d1d6e1"/>
+  <path fill="#818695" d="M371 142v-13l29-33 30 32 19-16 23 22v8z"/>
+  <g stroke="#373b4c" fill="none">
+    <path d="M612 47H762V151H612zM612 82H762M612 117H762M662 47V151M712 47V151"/>
+    <path stroke="#707587" stroke-dasharray="4 5" d="M612 151L762 47"/>
+  </g>
+  <path d="M612 151C711 143 674 62 762 47" fill="none" stroke="url(#tone)" stroke-width="5" stroke-linecap="round"/>
+  <g fill="#12141b" stroke="#fbd594" stroke-width="3"><circle cx="649" cy="143" r="5"/><circle cx="715" cy="65" r="5"/></g>
+  <rect x="880" y="45" width="160" height="106" rx="7" fill="url(#sky)"/>
+  <circle cx="994" cy="92" r="20" fill="#fff2bf"/>
+  <path d="M880 121l35-30 33 23 18-11 23 10 30-21 21 16v37q0 6-7 6H887q-7 0-7-6z" fill="#624465"/>
+  <path d="M880 136l53-17 30 8 48-17 29 10v25q0 6-7 6H887q-7 0-7-6z" fill="#292b46"/>
+</svg>
